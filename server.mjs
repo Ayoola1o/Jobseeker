@@ -162,7 +162,7 @@ function createEmptyWorkspace(name = '', service = '') {
       avatarUrl: '',
       persona: 'web_dev',
       addedTools: [],
-      autoEnrichDiscovery: false,
+      autoEnrichDiscovery: true,
       defaultFollowUpDays: 4,
       templates: defaultTemplates
     },
@@ -2811,36 +2811,35 @@ async function searchPlatformAndStackWeb(cleanIndustry, subCity, targetPlatform 
     }
   };
 
-  for (const q of queries) {
+  await Promise.allSettled(queries.map(async q => {
     if (process.env.TAVILY_API_KEY?.trim()) {
       try { pushUnique(await tavilyDiscovery(q, cleanIndustry, subCity || 'Online')); } catch {}
     } else if (process.env.SERPER_API_KEY?.trim()) {
       try { pushUnique(await googleDiscovery(q, cleanIndustry, subCity || 'Online')); } catch {}
     }
 
-    const [rssItems, ddgItems] = await Promise.all([
-      searchBingRss(q, cleanIndustry, subCity || 'Online', 1, 1, ['Etsy Shop', 'Faire Brand', 'eBay Store'].includes(targetPlatform)),
-      searchDuckDuckGoLite(q, cleanIndustry, subCity || 'Online', 1, ['Etsy Shop', 'Faire Brand', 'eBay Store'].includes(targetPlatform))
-    ]);
-    pushUnique(rssItems);
-    pushUnique(ddgItems);
-
-    try {
-      const webUrl = `https://www.bing.com/search?q=${encodeURIComponent(q)}&first=1&count=15`;
-      const response = await fetch(webUrl, {
+    const isMarketplace = ['Etsy Shop', 'Faire Brand', 'eBay Store'].includes(targetPlatform);
+    const [rssItems, ddgItems, webRes] = await Promise.all([
+      searchBingRss(q, cleanIndustry, subCity || 'Online', 1, 1, isMarketplace).catch(() => []),
+      searchDuckDuckGoLite(q, cleanIndustry, subCity || 'Online', 1, isMarketplace).catch(() => []),
+      fetch(`https://www.bing.com/search?q=${encodeURIComponent(q)}&first=1&count=15`, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
           Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
           'Accept-Language': 'en-US,en;q=0.9'
         },
-        signal: AbortSignal.timeout(7500)
-      });
-      if (response.ok) {
-        const html = await response.text();
+        signal: AbortSignal.timeout(5500)
+      }).catch(() => null)
+    ]);
+    pushUnique(rssItems);
+    pushUnique(ddgItems);
+    if (webRes && webRes.ok) {
+      try {
+        const html = await webRes.text();
         pushUnique(parseBingWebSearchHtml(html, cleanIndustry, subCity || 'Online', 1, 1, q));
-      }
-    } catch {}
-  }
+      } catch {}
+    }
+  }));
   return discovered;
 }
 
@@ -3174,7 +3173,480 @@ async function runUnifiedOmnichannelSweep({ cleanIndustry, cleanCity, emitBusine
   }
 }
 
-async function streamSearch(res, industry, city, rankMode = 'all', reserveResults, onFailure, tierLevel = 5, extraOpts = {}) {
+export const SCRAPE_CHUNK_BUDGET_MS = 35000;
+
+export function createScrapeContinuationToken(payload = {}) {
+  return sealCookie({
+    purpose: 'scrape_relay',
+    uid: String(payload.uid || ''),
+    industry: String(payload.industry || '').trim(),
+    city: String(payload.city || '').trim(),
+    rankMode: String(payload.rankMode || 'all'),
+    sourceType: String(payload.sourceType || 'all'),
+    tierLevel: Number(payload.tierLevel) || 1,
+    omnichannelAllowed: Boolean(payload.omnichannelAllowed),
+    nonStop: payload.nonStop !== false,
+    exp: Date.now() + 45 * 60 * 1000
+  });
+}
+
+export function verifyScrapeContinuationToken(token = '', expectedUserId = '') {
+  const data = unsealCookie(String(token || ''));
+  if (!data || data.purpose !== 'scrape_relay') return null;
+  if (!data.exp || Date.now() > Number(data.exp)) return null;
+  if (expectedUserId && String(data.uid) !== String(expectedUserId)) return null;
+  return data;
+}
+
+function queryB2bIndexForLiveSearch(cleanIndustry = '', cleanCity = '') {
+  const indLower = String(cleanIndustry || '').toLowerCase();
+  const isOnline = /^(online|global|worldwide|remote|any)$/i.test(cleanCity);
+  const cityLower = isOnline ? '' : String(cleanCity || '').toLowerCase().split(',')[0].trim();
+  const matches = [];
+  for (const rec of Object.values(store.b2bIndex?.records || {})) {
+    if (!rec || !rec.name) continue;
+    const recHay = `${rec.industry || ''} ${rec.name || ''} ${(rec.techStack || []).join(' ')}`.toLowerCase();
+    if (indLower && !recHay.includes(indLower)) continue;
+    if (cityLower && !String(rec.city || '').toLowerCase().includes(cityLower)) continue;
+    matches.push({
+      id: `b2b-${Buffer.from(rec.key || rec.name).toString('base64url').slice(0, 20)}`,
+      name: rec.name,
+      industry: rec.industry || cleanIndustry,
+      city: rec.city || cleanCity,
+      website: rec.website || '',
+      email: rec.emailStatus === 'bounced' ? '' : (rec.email || ''),
+      emailStatus: rec.emailStatus || 'unverified',
+      mxValid: Boolean(rec.mxValid),
+      phone: rec.phone || '',
+      roleTitle: rec.roleTitle || '',
+      platform: rec.platform || '',
+      techStack: Array.isArray(rec.techStack) ? rec.techStack : [],
+      discoveryProvider: 'Job Hunta B2B Index',
+      source: rec.website || 'Job Hunta B2B Index'
+    });
+    if (matches.length >= 60) break;
+  }
+  return matches;
+}
+
+export function buildScrapeStagePlan({
+  cleanIndustry,
+  cleanCity,
+  rankMode = 'all',
+  tierLevel = 1,
+  sourceType = 'all',
+  omnichannelAllowed = false,
+  subLocations = null,
+  extraOpts = {},
+  nonStop = true
+}) {
+  const stages = [];
+  const isOnlineOnlyCity = /^(online|global|worldwide|remote|any)$/i.test(cleanCity);
+  const geoFilter = isOnlineOnlyCity ? '' : cleanCity;
+
+  if (sourceType === 'directory') {
+    const packKey = Object.hasOwn(SOCIAL_DIRECTORY_PACKS, extraOpts.directoryPack) ? extraOpts.directoryPack : 'link_in_bio';
+    const pack = SOCIAL_DIRECTORY_PACKS[packKey];
+    stages.push({
+      id: 'directory-pack',
+      label: `Scanning ${pack.label} for "${cleanIndustry}" businesses…`,
+      run: async ({ emitBusinesses }) => {
+        const items = await searchSocialAndDirectoryLeads(cleanIndustry, cleanCity, packKey);
+        if (items.length) await emitBusinesses(items);
+      }
+    });
+    return stages;
+  }
+
+  if (sourceType === 'launches') {
+    const launchMode = Object.hasOwn(LAUNCH_DOMAIN_MODES, extraOpts.launchMode) ? extraOpts.launchMode : 'both';
+    if (launchMode === 'crt_sh' || launchMode === 'both') {
+      stages.push({
+        id: 'launches-crtsh',
+        label: `Querying live Certificate Transparency logs (crt.sh) for newly registered "${cleanIndustry}" domains…`,
+        run: async ({ emitBusinesses }) => {
+          const items = await searchCrtShNewDomains(cleanIndustry, cleanCity);
+          if (items.length) await emitBusinesses(items);
+        }
+      });
+    }
+    if (launchMode === 'product_launch' || launchMode === 'both') {
+      stages.push({
+        id: 'launches-ph',
+        label: `Scanning Product Hunt, Kickstarter & Indie Hackers for "${cleanIndustry}" launches…`,
+        run: async ({ emitBusinesses }) => {
+          const items = await searchProductLaunches(cleanIndustry, cleanCity);
+          if (items.length) await emitBusinesses(items);
+        }
+      });
+    }
+    return stages;
+  }
+
+  if (sourceType === 'reddit') {
+    const packKey = Object.hasOwn(REDDIT_SUBREDDIT_PACKS, extraOpts.redditPack) ? extraOpts.redditPack : 'hiring';
+    const pack = REDDIT_SUBREDDIT_PACKS[packKey];
+    if (pack.kind === 'job_boards') {
+      stages.push({
+        id: 'reddit-job-boards',
+        label: `Scanning Greenhouse, Lever, Workable & Ashby job boards for companies hiring "${cleanIndustry}"…`,
+        run: async ({ emitBusinesses }) => {
+          const items = await searchJobBoardCompanies(cleanIndustry, cleanCity);
+          if (items.length) await emitBusinesses(items);
+        }
+      });
+      return stages;
+    }
+    if (pack.kind === 'ad_funnels') {
+      stages.push({
+        id: 'reddit-ad-funnels',
+        label: `Scanning active paid-traffic & promo landing pages for "${cleanIndustry}"…`,
+        run: async ({ emitBusinesses }) => {
+          const items = await searchAdFunnelSpenders(cleanIndustry, cleanCity);
+          if (items.length) await emitBusinesses(items);
+        }
+      });
+      return stages;
+    }
+    const customSubs = searchList(extraOpts.subreddits || '', 6).map(s => s.replace(/^r\//i, '').replace(/[^a-zA-Z0-9_]/g, '')).filter(Boolean);
+    const subreddits = customSubs.length ? customSubs : pack.subreddits;
+    const intentFilter = extraOpts.redditIntent === 'hiring' ? 'hiring' : 'all_buyers';
+    for (let i = 0; i < subreddits.length; i += 2) {
+      const pair = subreddits.slice(i, i + 2);
+      stages.push({
+        id: `reddit-subs-${i}`,
+        label: `Scanning Reddit ${pair.map(s => 'r/' + s).join(' & ')} for "${cleanIndustry}" buyer & hiring posts…`,
+        run: async ({ emitBusinesses }) => {
+          const batches = await Promise.allSettled(pair.map(sub => searchRedditSubreddit(sub, cleanIndustry, intentFilter, geoFilter)));
+          const merged = batches.flatMap(b => b.status === 'fulfilled' ? b.value : []);
+          if (merged.length) await emitBusinesses(merged);
+        }
+      });
+    }
+    return stages;
+  }
+
+  if (sourceType === 'platform') {
+    const targetPlatform = Object.hasOwn(platformDomains, extraOpts.targetPlatform) ? extraOpts.targetPlatform : 'Shopify';
+    const locs = Array.isArray(subLocations) && subLocations.length ? subLocations : (isOnlineOnlyCity ? [''] : [cleanCity]);
+    locs.forEach((subCity, locIdx) => {
+      const locLabel = subCity || 'Global Web';
+      stages.push({
+        id: `platform-${locIdx}`,
+        label: `Searching Multi-Engine Web & Maps for ${targetPlatform} "${cleanIndustry}" leads (${locLabel})…`,
+        run: async ({ emitBusinesses, isStopped }) => {
+          const webItems = await searchPlatformAndStackWeb(cleanIndustry, subCity, targetPlatform);
+          if (webItems.length) await emitBusinesses(webItems);
+          if (!isStopped() && subCity && ['Shopify', 'WooCommerce', 'BigCommerce', 'Wix', 'Squarespace'].includes(targetPlatform)) {
+            const mapItems = await searchBingMaps(cleanIndustry, subCity, 'shopify');
+            if (mapItems.length) await emitBusinesses(mapItems);
+          }
+        }
+      });
+    });
+    return stages;
+  }
+
+  const buildOmnichannelStages = () => {
+    if (!omnichannelAllowed) return [];
+    return [
+      {
+        id: 'omni-wave-1',
+        label: `Omnichannel Wave 1/3: Scanning crt.sh New Domains, Hiring Job Boards & Reddit Buyers for "${cleanIndustry}"…`,
+        run: async ({ emitBusinesses, isStopped }) => {
+          const runCol = async p => {
+            if (isStopped()) return;
+            try {
+              const items = await p;
+              if (!isStopped() && Array.isArray(items) && items.length) await emitBusinesses(items);
+            } catch {}
+          };
+          await Promise.allSettled([
+            runCol(searchCrtShNewDomains(cleanIndustry, cleanCity)),
+            runCol(searchJobBoardCompanies(cleanIndustry, cleanCity)),
+            runCol(searchRedditSubreddit('forhire', cleanIndustry, 'hiring', geoFilter)),
+            runCol(searchRedditSubreddit('smallbusiness', cleanIndustry, 'all_buyers', geoFilter))
+          ]);
+        }
+      },
+      {
+        id: 'omni-wave-2',
+        label: `Omnichannel Wave 2/3: Scanning Shopify, WooCommerce, Klaviyo & Etsy/Faire Marketplaces for "${cleanIndustry}"…`,
+        run: async ({ emitBusinesses, isStopped }) => {
+          const runCol = async p => {
+            if (isStopped()) return;
+            try {
+              const items = await p;
+              if (!isStopped() && Array.isArray(items) && items.length) await emitBusinesses(items);
+            } catch {}
+          };
+          await Promise.allSettled([
+            runCol(searchShopifySiteWeb(cleanIndustry, geoFilter)),
+            runCol(searchPlatformAndStackWeb(cleanIndustry, geoFilter, 'WooCommerce')),
+            runCol(searchPlatformAndStackWeb(cleanIndustry, geoFilter, 'Klaviyo')),
+            runCol(searchPlatformAndStackWeb(cleanIndustry, geoFilter, 'Etsy Shop')),
+            runCol(searchPlatformAndStackWeb(cleanIndustry, geoFilter, 'Faire Brand'))
+          ]);
+        }
+      },
+      {
+        id: 'omni-wave-3',
+        label: `Omnichannel Wave 3/3: Scanning Link-in-Bio, Booking/Trade Directories, Chambers, Product Launches & Ad Funnels…`,
+        run: async ({ emitBusinesses, isStopped }) => {
+          const runCol = async p => {
+            if (isStopped()) return;
+            try {
+              const items = await p;
+              if (!isStopped() && Array.isArray(items) && items.length) await emitBusinesses(items);
+            } catch {}
+          };
+          await Promise.allSettled([
+            runCol(searchSocialAndDirectoryLeads(cleanIndustry, cleanCity, 'link_in_bio')),
+            runCol(searchSocialAndDirectoryLeads(cleanIndustry, cleanCity, 'booking_beauty')),
+            runCol(searchSocialAndDirectoryLeads(cleanIndustry, cleanCity, 'home_b2b')),
+            ...(isOnlineOnlyCity ? [] : [runCol(searchChamberDirectories(cleanIndustry, cleanCity))]),
+            runCol(searchProductLaunches(cleanIndustry, cleanCity)),
+            runCol(searchAdFunnelSpenders(cleanIndustry, cleanCity))
+          ]);
+        }
+      }
+    ];
+  };
+
+  if (isOnlineOnlyCity) {
+    stages.push({
+      id: 'online-fast-start',
+      label: `Scanning B2B Index & Global Multi-Engine Pages 1–4 for "${cleanIndustry}"…`,
+      run: async ({ emitBusinesses }) => {
+        const b2bMatches = queryB2bIndexForLiveSearch(cleanIndustry, cleanCity);
+        if (b2bMatches.length) await emitBusinesses(b2bMatches);
+        const globalOffsets = getSearchOffsets(rankMode, false, tierLevel).slice(0, 4);
+        const globalQuery = `"${cleanIndustry}" -jobs -vacancies -yelp -tripadvisor -yellowpages`;
+        const batches = await Promise.allSettled([
+          ...globalOffsets.map(({ first }) => searchBingRss(globalQuery, cleanIndustry, 'Online', first, first)),
+          searchDuckDuckGoLite(globalQuery, cleanIndustry, 'Online', 1)
+        ]);
+        const merged = batches.flatMap(b => b.status === 'fulfilled' ? b.value : []);
+        if (merged.length) await emitBusinesses(merged);
+      }
+    });
+    stages.push(...buildOmnichannelStages());
+    const remainingGlobal = getSearchOffsets(rankMode, false, tierLevel).slice(4, Math.max(8, getMaxSearchPagesForTier(tierLevel)));
+    for (let i = 0; i < remainingGlobal.length; i += 4) {
+      const slice = remainingGlobal.slice(i, i + 4);
+      stages.push({
+        id: `online-pages-${slice[0].page}-${slice[slice.length - 1].page}`,
+        label: `Deep Global Web Sweep Pages ${slice[0].page}–${slice[slice.length - 1].page} for "${cleanIndustry}"…`,
+        run: async ({ emitBusinesses }) => {
+          const globalQuery = `"${cleanIndustry}" -jobs -vacancies -yelp -tripadvisor -yellowpages`;
+          const batches = await Promise.allSettled(slice.map(({ first, page }) =>
+            searchBingRss(globalQuery, cleanIndustry, 'Online', first, first).then(arr => arr.map(x => ({ ...x, searchPage: page })))
+          ));
+          const merged = batches.flatMap(b => b.status === 'fulfilled' ? b.value : []);
+          if (merged.length) await emitBusinesses(merged);
+        }
+      });
+    }
+    if (nonStop !== false) {
+      const onlineVariations = [
+        `"${cleanIndustry} company" OR "${cleanIndustry} agency" -jobs -yelp`,
+        `"${cleanIndustry} store" OR "${cleanIndustry} brand" contact -jobs -yelp`
+      ];
+      stages.push({
+        id: 'online-query-expansion',
+        label: `Non-Stop Multi-Angle Expansion: "${cleanIndustry}" companies, brands & storefronts…`,
+        run: async ({ emitBusinesses }) => {
+          const batches = await Promise.allSettled(onlineVariations.flatMap(vq => [
+            searchBingRss(vq, cleanIndustry, 'Online', 81, 1),
+            searchDuckDuckGoLite(vq, cleanIndustry, 'Online', 81)
+          ]));
+          const merged = batches.flatMap(b => b.status === 'fulfilled' ? b.value : []);
+          if (merged.length) await emitBusinesses(merged);
+        }
+      });
+    }
+    return stages;
+  }
+
+  const locs = Array.isArray(subLocations) && subLocations.length ? subLocations : [cleanCity];
+  const isStateBreakdown = locs.length > 1;
+  const offsetConfigs = getSearchOffsets(rankMode === 'shopify' ? 'low' : rankMode, isStateBreakdown, tierLevel);
+  const pageBatchSize = 3;
+  let omniQueued = false;
+
+  const fetchMapAndWebBatch = async (subCity, sliceOffsets, mapQuery, rssWebQuery, coordShift = null) => {
+    const cityCoords = await resolveCityCoords(subCity);
+    const lat = cityCoords ? cityCoords.lat + (coordShift?.dLat || 0) : null;
+    const lon = cityCoords ? cityCoords.lon + (coordShift?.dLon || 0) : null;
+    const cpParam = lat !== null && lon !== null ? `&cp=${lat.toFixed(4)}%7E${lon.toFixed(4)}&lvl=13.5` : '';
+
+    const pageSettled = await Promise.allSettled(sliceOffsets.map(async ({ first, page }) => {
+      const mapUrl = `https://www.bing.com/maps/overlaybfpr?q=${encodeURIComponent(mapQuery)}&count=20&first=${first}${cpParam}`;
+      const [mapRes, rssItems] = await Promise.all([
+        fetch(mapUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9'
+          },
+          signal: AbortSignal.timeout(9000)
+        }).catch(() => null),
+        rssWebQuery ? searchBingRss(rssWebQuery, cleanIndustry, subCity, first, first).catch(() => []) : Promise.resolve([])
+      ]);
+      let mapItems = [];
+      if (mapRes && mapRes.ok) {
+        try {
+          const html = await mapRes.text();
+          mapItems = parseBingMapsHtml(html, cleanIndustry, subCity, first, page);
+        } catch {}
+      }
+      for (const rItem of rssItems) rItem.searchPage = page;
+      return [...mapItems, ...rssItems];
+    }));
+
+    return pageSettled.flatMap(p => p.status === 'fulfilled' ? p.value : []);
+  };
+
+  locs.forEach((subCity, locIdx) => {
+    const mapQuery = `${cleanIndustry} in ${subCity}`;
+    const rssWebQuery = `"${cleanIndustry}" "${subCity}" -jobs -vacancies -yelp -tripadvisor -yellowpages`;
+
+    for (let i = 0; i < offsetConfigs.length; i += pageBatchSize) {
+      const slice = offsetConfigs.slice(i, i + pageBatchSize);
+      const firstPage = slice[0].page;
+      const lastPage = slice[slice.length - 1].page;
+      const includeInitialExtras = i === 0;
+
+      stages.push({
+        id: `loc-${locIdx}-pages-${firstPage}-${lastPage}`,
+        page: firstPage,
+        totalPages: offsetConfigs.length,
+        label: isStateBreakdown
+          ? `Scraping ${cleanCity} [${locIdx + 1}/${locs.length}: ${subCity} · Pages ${firstPage}–${lastPage}]…`
+          : `Scraping Local Maps & Web Pages ${firstPage}–${lastPage} (Rank #${slice[0].first}+) in ${subCity}…`,
+        run: async ({ emitBusinesses, isStopped }) => {
+          if (locIdx === 0 && includeInitialExtras) {
+            const b2bMatches = queryB2bIndexForLiveSearch(cleanIndustry, subCity);
+            if (b2bMatches.length) await emitBusinesses(b2bMatches);
+          }
+          if (!isStopped() && includeInitialExtras && process.env.SERPER_API_KEY?.trim() && !['low', 'deep_15', 'deep_19'].includes(rankMode)) {
+            const gMapItems = await searchSerperMaps(cleanIndustry, subCity).catch(() => []);
+            if (gMapItems.length) await emitBusinesses(gMapItems);
+          }
+          if (!isStopped()) {
+            const batchItems = await fetchMapAndWebBatch(subCity, slice, mapQuery, isStateBreakdown && i > 0 ? '' : rssWebQuery);
+            if (batchItems.length) await emitBusinesses(batchItems);
+          }
+        }
+      });
+
+      if (!omniQueued && omnichannelAllowed) {
+        omniQueued = true;
+        stages.push(...buildOmnichannelStages());
+      }
+    }
+
+    if (!isStateBreakdown || locIdx < 4) {
+      stages.push({
+        id: `loc-${locIdx}-ddg-weakseo`,
+        label: `Sweeping DuckDuckGo${tierLevel >= 2 ? ' & Weak-SEO WordPress/Wix footprints' : ''} in ${subCity}…`,
+        run: async ({ emitBusinesses }) => {
+          const ddgBase = searchDuckDuckGoLite(rssWebQuery, cleanIndustry, subCity, Math.max(41, offsetConfigs[0]?.first || 1)).catch(() => []);
+          const weakSeoPromises = tierLevel >= 2
+            ? [
+                searchBingRss(`intitle:"Home" "${cleanIndustry}" "${subCity}" -yelp -facebook`, cleanIndustry, subCity, 120, 1).catch(() => []),
+                searchBingRss(`"${cleanIndustry}" "${subCity}" ("powered by WordPress" OR "created with Wix" OR "Squarespace" OR "© 2021" OR "© 2022") -yelp`, cleanIndustry, subCity, 140, 1).catch(() => [])
+              ]
+            : [];
+          const extraBatches = await Promise.all([ddgBase, ...weakSeoPromises]);
+          const extraFlat = extraBatches.flat();
+          if (extraFlat.length) await emitBusinesses(extraFlat);
+        }
+      });
+    }
+  });
+
+  if (!isStateBreakdown && nonStop !== false) {
+    const primaryCity = locs[0];
+
+    stages.push({
+      id: 'nonstop-query-variations',
+      label: `Non-Stop Multi-Angle Sweep: "${cleanIndustry} services", "${cleanIndustry} company" & local specialists in ${primaryCity}…`,
+      run: async ({ emitBusinesses, isStopped }) => {
+        const variations = [
+          { mapQ: `${cleanIndustry} services in ${primaryCity}`, webQ: `"${cleanIndustry} services" "${primaryCity}" -yelp -jobs` },
+          { mapQ: `best ${cleanIndustry} ${primaryCity}`, webQ: `"${cleanIndustry}" "${primaryCity}" ("contact us" OR "call us" OR "book") -yelp -jobs` }
+        ];
+        for (const v of variations) {
+          if (isStopped()) break;
+          const [mapWeb, ddg] = await Promise.all([
+            fetchMapAndWebBatch(primaryCity, [{ first: 1, page: 12 }, { first: 21, page: 13 }], v.mapQ, v.webQ),
+            searchDuckDuckGoLite(v.webQ, cleanIndustry, primaryCity, 130).catch(() => [])
+          ]);
+          const combined = [...mapWeb, ...ddg];
+          if (combined.length) await emitBusinesses(combined);
+        }
+      }
+    });
+
+    const allZones = [
+      { label: `Downtown ${primaryCity}`, dLat: 0.012, dLon: -0.012 },
+      { label: `North ${primaryCity}`, dLat: 0.055, dLon: 0 },
+      { label: `South ${primaryCity}`, dLat: -0.055, dLon: 0 },
+      { label: `East ${primaryCity}`, dLat: 0, dLon: 0.065 },
+      { label: `West ${primaryCity}`, dLat: 0, dLon: -0.065 },
+      { label: `Central ${primaryCity}`, dLat: -0.02, dLon: 0.02 },
+      { label: `Midtown ${primaryCity}`, dLat: 0.032, dLon: 0.032 },
+      { label: `Greater ${primaryCity} Suburbs`, dLat: -0.08, dLon: -0.05 }
+    ];
+    const zoneCountByTier = tierLevel >= 5 ? 8 : tierLevel === 4 ? 5 : tierLevel >= 2 ? 3 : 2;
+    const activeZones = allZones.slice(0, zoneCountByTier);
+
+    for (let z = 0; z < activeZones.length; z += 2) {
+      const zonePair = activeZones.slice(z, z + 2);
+      stages.push({
+        id: `nonstop-zones-${z}`,
+        label: `Neighborhood & Shifted-Pin Sweep [${zonePair.map(zp => zp.label).join(' + ')}]…`,
+        run: async ({ emitBusinesses }) => {
+          const batches = await Promise.allSettled(zonePair.map(async zn => {
+            const zWebQ = `"${cleanIndustry}" "${zn.label}" -yelp -tripadvisor -jobs`;
+            const [shiftedMapItems, zoneDdg] = await Promise.all([
+              fetchMapAndWebBatch(primaryCity, [{ first: 1, page: 16 }], `${cleanIndustry} ${zn.label}`, zWebQ, { dLat: zn.dLat, dLon: zn.dLon }),
+              searchDuckDuckGoLite(zWebQ, cleanIndustry, primaryCity, 165).catch(() => [])
+            ]);
+            return [...shiftedMapItems, ...zoneDdg];
+          }));
+          const merged = batches.flatMap(b => b.status === 'fulfilled' ? b.value : []);
+          if (merged.length) await emitBusinesses(merged);
+        }
+      });
+    }
+  }
+
+  const osmTargetCity = locs[0];
+  const osmLimitByTier = tierLevel >= 5 ? 350 : tierLevel === 4 ? 260 : tierLevel === 3 ? 200 : tierLevel === 2 ? 140 : 80;
+  const osmRadiusByTier = tierLevel >= 5 ? 16000 : tierLevel === 4 ? 12000 : tierLevel === 3 ? 10000 : 7500;
+  stages.push({
+    id: 'osm-directory-sweep',
+    label: `OpenStreetMap Verified Local Business Sweep (${osmLimitByTier} max nodes around ${osmTargetCity})…`,
+    run: async ({ emitBusinesses }) => {
+      try {
+        const osmItems = await searchOverpassFallback(cleanIndustry, osmTargetCity, osmLimitByTier, osmRadiusByTier);
+        const tagged = osmItems.map((it, idx) => ({
+          ...it,
+          searchRank: it.searchRank || (150 + idx),
+          searchPage: it.searchPage || 18,
+          discoveryProvider: 'OpenStreetMap'
+        }));
+        if (tagged.length) await emitBusinesses(tagged);
+      } catch {}
+    }
+  });
+
+  return stages;
+}
+
+export async function streamSearch(res, industry, city, rankMode = 'all', reserveResults, onFailure, tierLevel = 5, extraOpts = {}) {
   const cleanIndustry = (industry || '').trim();
   const sourceType = ['all', 'local', 'platform', 'directory', 'launches', 'reddit'].includes(extraOpts.sourceType) ? extraOpts.sourceType : 'all';
   const cleanCity = (city || '').trim() || 'Online';
@@ -3185,6 +3657,14 @@ async function streamSearch(res, industry, city, rankMode = 'all', reserveResult
   const omnichannelAllowed = Boolean(extraOpts.omnichannelAllowed);
   const omnichannelCharged = Boolean(extraOpts.omnichannelCharged);
   const omnichannelReason = extraOpts.omnichannelReason || '';
+  const nonStop = extraOpts.nonStop !== false;
+  const startStage = Math.max(0, Number(extraOpts.startStage) || 0);
+  const chunkBudgetMs = Math.max(200, Number(extraOpts.chunkBudgetMs) || SCRAPE_CHUNK_BUDGET_MS);
+
+  try {
+    res.setTimeout?.(0);
+    res.socket?.setTimeout?.(0);
+  } catch {}
 
   res.writeHead(200, {
     'Content-Type': 'application/x-ndjson; charset=utf-8',
@@ -3200,436 +3680,176 @@ async function streamSearch(res, industry, city, rankMode = 'all', reserveResult
       res.write(JSON.stringify(payload) + '\n');
     }
   };
-  sendEvent({
-    type: 'meta',
-    tierLevel,
-    omnichannelActive: omnichannelAllowed,
-    omnichannelCharged
-  });
 
-  const seen = new Set();
-  const seenDomains = new Set();
-  let stopped = false;
-  const emitBusinesses = async items => {
-    const deduped = [];
-    for (const item of items) {
-      if (!item || seen.has(item.id)) continue;
-      const host = item.website ? websiteIdentity(publicWebsite(item.website)) : '';
-      if (host && seenDomains.has(host) && !item.redditMeta) continue;
-      seen.add(item.id);
-      if (host && !item.redditMeta) seenDomains.add(host);
-      deduped.push(item);
-    }
-    if (closed || !deduped.length) return 0;
-    let granted;
-    try {
-      granted = await reserveResults(deduped.length);
-    } catch (error) {
-      stopped = true;
-      sendEvent({ type: 'error', error: error.message || 'Usage is temporarily unavailable.' });
-      return 0;
-    }
-    for (const item of deduped.slice(0, granted)) {
-      upsertB2bCompanyRecord(item);
-      sendEvent({ type: 'business', item, totalFound: seen.size });
-    }
-    if (granted < deduped.length) {
-      stopped = true;
-      sendEvent({ type: 'limit', message: 'Daily search result limit reached. Your allowance resets at midnight UTC.' });
-    }
-    return granted;
-  };
+  const heartbeatTimer = setInterval(() => {
+    sendEvent({ type: 'heartbeat', ts: Date.now() });
+  }, 4000);
 
-  // MODE A0: SOCIAL & DIRECTORY-ONLY BUSINESSES (Link-in-Bio, Booksy/Fresha/Houzz/Clutch, Social Pages)
-  if (sourceType === 'directory') {
-    const packKey = Object.hasOwn(SOCIAL_DIRECTORY_PACKS, extraOpts.directoryPack) ? extraOpts.directoryPack : 'link_in_bio';
-    const pack = SOCIAL_DIRECTORY_PACKS[packKey];
-    sendEvent({
-      type: 'status',
-      page: 1,
-      totalPages: 1,
-      totalFound: seen.size,
-      message: `Scanning ${pack.label} for "${cleanIndustry}" businesses…`
+  try {
+    const isOnlineOnlyCity = /^(online|global|worldwide|remote|any)$/i.test(cleanCity);
+    let subLocations = isOnlineOnlyCity ? [''] : (Array.isArray(extraOpts.overrideSubLocations) ? extraOpts.overrideSubLocations : await resolveSearchLocations(cleanCity));
+    if (subLocations.length > 1 && tierLevel < 4) {
+      subLocations = [cleanCity];
+    }
+
+    const stages = Array.isArray(extraOpts.customStages)
+      ? extraOpts.customStages
+      : buildScrapeStagePlan({
+          cleanIndustry,
+          cleanCity,
+          rankMode,
+          tierLevel,
+          sourceType,
+          omnichannelAllowed,
+          subLocations,
+          extraOpts,
+          nonStop
+        });
+
+    const relayToken = extraOpts.relayToken || createScrapeContinuationToken({
+      uid: extraOpts.userId || '',
+      industry: cleanIndustry,
+      city: cleanCity,
+      rankMode,
+      sourceType,
+      tierLevel,
+      omnichannelAllowed,
+      nonStop
     });
-    const dirItems = await searchSocialAndDirectoryLeads(cleanIndustry, cleanCity, packKey);
-    if (dirItems.length) await emitBusinesses(dirItems);
-    if (seen.size === 0) await onFailure?.();
-    sendEvent({ type: 'done', totalFound: seen.size });
-    if (!res.writableEnded) res.end();
-    return;
-  }
 
-  // MODE A1: NEWLY REGISTERED DOMAINS (crt.sh) & PRODUCT LAUNCHES
-  if (sourceType === 'launches') {
-    const launchMode = Object.hasOwn(LAUNCH_DOMAIN_MODES, extraOpts.launchMode) ? extraOpts.launchMode : 'both';
-    if (launchMode === 'crt_sh' || launchMode === 'both') {
+    sendEvent({
+      type: 'meta',
+      tierLevel,
+      omnichannelActive: omnichannelAllowed,
+      omnichannelCharged: startStage === 0 ? omnichannelCharged : false,
+      startStage,
+      totalStages: stages.length,
+      chunkBudgetMs,
+      relayToken
+    });
+
+    const seen = new Set(Array.isArray(extraOpts.priorSeenIds) ? extraOpts.priorSeenIds : []);
+    const seenDomains = new Set(Array.isArray(extraOpts.priorSeenDomains) ? extraOpts.priorSeenDomains : []);
+    let emittedInChunk = 0;
+    const baseFoundCount = Math.max(0, Number(extraOpts.totalFoundSoFar) || 0);
+    let stopped = false;
+
+    const emitBusinesses = async items => {
+      const deduped = [];
+      for (const item of items) {
+        if (!item || seen.has(item.id)) continue;
+        const host = item.website ? websiteIdentity(publicWebsite(item.website)) : '';
+        if (host && seenDomains.has(host) && !item.redditMeta) continue;
+        seen.add(item.id);
+        if (host && !item.redditMeta) seenDomains.add(host);
+        deduped.push(item);
+      }
+      if (closed || !deduped.length) return 0;
+      let granted;
+      try {
+        granted = await reserveResults(deduped.length);
+      } catch (error) {
+        stopped = true;
+        sendEvent({ type: 'error', error: error.message || 'Usage is temporarily unavailable.' });
+        return 0;
+      }
+      for (const item of deduped.slice(0, granted)) {
+        emittedInChunk++;
+        upsertB2bCompanyRecord(item);
+        sendEvent({
+          type: 'business',
+          item,
+          totalFound: baseFoundCount + emittedInChunk
+        });
+      }
+      if (granted < deduped.length) {
+        stopped = true;
+        sendEvent({ type: 'limit', message: 'Daily search result limit reached. Your allowance resets at midnight UTC.' });
+      }
+      return granted;
+    };
+
+    if (startStage === 0 && subLocations.length > 1) {
       sendEvent({
         type: 'status',
-        page: 1,
-        totalPages: launchMode === 'both' ? 2 : 1,
-        totalFound: seen.size,
-        message: `Querying live Certificate Transparency logs (crt.sh) for newly registered "${cleanIndustry}" domains…`
+        stage: 1,
+        totalStages: stages.length,
+        totalFound: baseFoundCount,
+        message: `Breaking "${cleanCity}" into ${subLocations.length} cities/districts (${subLocations.slice(0, 4).map(s => s.split(',')[0]).join(', ')}…) for non-stop auto-relay…`
       });
-      const crtItems = await searchCrtShNewDomains(cleanIndustry, cleanCity);
-      if (crtItems.length) await emitBusinesses(crtItems);
-    }
-    if (!stopped && (launchMode === 'product_launch' || launchMode === 'both')) {
+    } else if (startStage === 0 && !omnichannelAllowed && omnichannelReason === 'daily_gold_used' && tierLevel === 3) {
       sendEvent({
         type: 'status',
-        page: launchMode === 'both' ? 2 : 1,
-        totalPages: launchMode === 'both' ? 2 : 1,
-        totalFound: seen.size,
-        message: `Scanning Product Hunt, Kickstarter & Indie Hackers for "${cleanIndustry}" launches…`
+        stage: 1,
+        totalStages: stages.length,
+        totalFound: baseFoundCount,
+        message: `Gold 1/day Omnichannel bonus already used today — running Multi-Stage Local, Query Expansion & Neighborhood Sweep…`
       });
-      const launchItems = await searchProductLaunches(cleanIndustry, cleanCity);
-      if (launchItems.length) await emitBusinesses(launchItems);
-    }
-    if (seen.size === 0) await onFailure?.();
-    sendEvent({ type: 'done', totalFound: seen.size });
-    if (!res.writableEnded) res.end();
-    return;
-  }
-
-  // MODE A: REDDIT, COMPANY JOB BOARDS & PAID-AD FUNNEL BUYER-INTENT ENGINE
-  if (sourceType === 'reddit') {
-    const packKey = Object.hasOwn(REDDIT_SUBREDDIT_PACKS, extraOpts.redditPack) ? extraOpts.redditPack : 'hiring';
-    const pack = REDDIT_SUBREDDIT_PACKS[packKey];
-
-    if (pack.kind === 'job_boards') {
-      sendEvent({
-        type: 'status',
-        page: 1,
-        totalPages: 1,
-        totalFound: seen.size,
-        message: `Scanning Greenhouse, Lever, Workable & Ashby job boards for companies hiring "${cleanIndustry}"…`
-      });
-      const jobItems = await searchJobBoardCompanies(cleanIndustry, cleanCity);
-      if (jobItems.length) await emitBusinesses(jobItems);
-      if (seen.size === 0) await onFailure?.();
-      sendEvent({ type: 'done', totalFound: seen.size });
-      if (!res.writableEnded) res.end();
-      return;
     }
 
-    if (pack.kind === 'ad_funnels') {
-      sendEvent({
-        type: 'status',
-        page: 1,
-        totalPages: 1,
-        totalFound: seen.size,
-        message: `Scanning active paid-traffic & promo landing pages for "${cleanIndustry}"…`
-      });
-      const funnelItems = await searchAdFunnelSpenders(cleanIndustry, cleanCity);
-      if (funnelItems.length) await emitBusinesses(funnelItems);
-      if (seen.size === 0) await onFailure?.();
-      sendEvent({ type: 'done', totalFound: seen.size });
-      if (!res.writableEnded) res.end();
-      return;
-    }
-    const customSubs = searchList(extraOpts.subreddits || '', 6).map(s => s.replace(/^r\//i, '').replace(/[^a-zA-Z0-9_]/g, '')).filter(Boolean);
-    const subreddits = customSubs.length ? customSubs : pack.subreddits;
-    const intentFilter = extraOpts.redditIntent === 'hiring' ? 'hiring' : 'all_buyers';
-    const geoFilter = /^(online|global|worldwide|remote|any)$/i.test(cleanCity) ? '' : cleanCity;
-
-    for (let i = 0; i < subreddits.length; i++) {
+    const chunkStartedAt = Date.now();
+    for (let s = startStage; s < stages.length; s++) {
       if (closed || stopped) break;
-      const sub = subreddits[i];
+      const stg = stages[s];
       sendEvent({
         type: 'status',
-        page: i + 1,
-        totalPages: subreddits.length,
-        totalFound: seen.size,
-        message: `Scanning Reddit r/${sub} for "${cleanIndustry}" buyer & hiring posts [${i + 1}/${subreddits.length}]…`
+        stage: s + 1,
+        totalStages: stages.length,
+        page: stg.page || (s + 1),
+        totalPages: stg.totalPages || stages.length,
+        totalFound: baseFoundCount + emittedInChunk,
+        message: `[Stage ${s + 1}/${stages.length}] ${stg.label}`
       });
-      const items = await searchRedditSubreddit(sub, cleanIndustry, intentFilter, geoFilter);
-      if (items.length) await emitBusinesses(items);
-    }
 
-    if (seen.size === 0) await onFailure?.();
-    sendEvent({ type: 'done', totalFound: seen.size });
-    if (!res.writableEnded) res.end();
-    return;
-  }
+      try {
+        await stg.run({
+          emitBusinesses,
+          sendEvent,
+          isStopped: () => closed || stopped,
+          getTotalFound: () => baseFoundCount + emittedInChunk
+        });
+      } catch {
+        // Individual stage errors never abort subsequent discovery stages
+      }
 
-  // MODE B: MULTI-ENGINE PLATFORM & EMAIL MARKETING STACK DISCOVERY
-  if (sourceType === 'platform') {
-    const targetPlatform = Object.hasOwn(platformDomains, extraOpts.targetPlatform) ? extraOpts.targetPlatform : 'Shopify';
-    const isGlobalOnline = /^(online|global|worldwide|remote|any)$/i.test(cleanCity);
-    let subLocations = isGlobalOnline ? [''] : await resolveSearchLocations(cleanCity);
-    if (subLocations.length > 1 && tierLevel < 4) subLocations = [cleanCity];
-
-    for (let locIdx = 0; locIdx < subLocations.length; locIdx++) {
       if (closed || stopped) break;
-      const subCity = subLocations[locIdx];
-      const locLabel = subCity || 'Global Web';
+
       sendEvent({
-        type: 'status',
-        page: locIdx + 1,
-        totalPages: subLocations.length,
-        totalFound: seen.size,
-        message: `Searching Bing RSS, DuckDuckGo & Web for ${targetPlatform} "${cleanIndustry}" leads (${locLabel})…`
+        type: 'stage_done',
+        completedStage: s,
+        nextStage: s + 1,
+        totalStages: stages.length,
+        relayToken
       });
-      const webItems = await searchPlatformAndStackWeb(cleanIndustry, subCity, targetPlatform);
-      if (webItems.length) await emitBusinesses(webItems);
 
-      if (!stopped && subCity && ['Shopify', 'WooCommerce', 'BigCommerce', 'Wix', 'Squarespace'].includes(targetPlatform)) {
+      const elapsed = Date.now() - chunkStartedAt;
+      if (s + 1 < stages.length && elapsed >= chunkBudgetMs) {
         sendEvent({
-          type: 'status',
-          page: locIdx + 1,
-          totalPages: subLocations.length,
-          totalFound: seen.size,
-          message: `Cross-checking Bing Maps stores for "${cleanIndustry}" in ${subCity}…`
+          type: 'continue',
+          nextStage: s + 1,
+          totalStages: stages.length,
+          elapsedMs: elapsed,
+          totalFound: baseFoundCount + emittedInChunk,
+          relayToken
         });
-        const mapItems = await searchBingMaps(cleanIndustry, subCity, 'shopify');
-        if (mapItems.length) await emitBusinesses(mapItems);
+        if (!res.writableEnded) res.end();
+        return;
       }
     }
 
-    if (seen.size === 0) await onFailure?.();
-    sendEvent({ type: 'done', totalFound: seen.size });
-    if (!res.writableEnded) res.end();
-    return;
-  }
-
-  // UNIFIED ALL-IN-ONE DISCOVERY: Runs every engine unlocked for the user's tier simultaneously
-  const isOnlineOnlyCity = /^(online|global|worldwide|remote|any)$/i.test(cleanCity);
-
-  // If city is "Online"/"Global"/"Remote", run Omnichannel (if unlocked) + Multi-Engine Global Web
-  if (isOnlineOnlyCity) {
-    if (omnichannelAllowed) {
-      await runUnifiedOmnichannelSweep({
-        cleanIndustry,
-        cleanCity,
-        emitBusinesses,
-        sendEvent,
-        isStopped: () => closed || stopped,
-        getTotalFound: () => seen.size
-      });
-    }
-    if (!closed && !stopped) {
-      const globalOffsets = getSearchOffsets(rankMode, false, tierLevel).slice(0, Math.min(8, getMaxSearchPagesForTier(tierLevel)));
-      const globalQuery = `"${cleanIndustry}" -jobs -vacancies -yelp -tripadvisor -yellowpages`;
-      for (const { first, page } of globalOffsets) {
-        if (closed || stopped) break;
-        sendEvent({
-          type: 'status',
-          page,
-          totalPages: globalOffsets.length,
-          totalFound: seen.size,
-          message: `Scanning Global Multi-Engine Web Page ${page} (Rank #${first}+) for "${cleanIndustry}"…`
-        });
-        const [rssPage, ddgPage] = await Promise.all([
-          searchBingRss(globalQuery, cleanIndustry, 'Online', first, first),
-          page === 1 ? searchDuckDuckGoLite(globalQuery, cleanIndustry, 'Online', 1) : Promise.resolve([])
-        ]);
-        await emitBusinesses([...rssPage, ...ddgPage]);
-      }
-    }
-    if (seen.size === 0) await onFailure?.();
-    sendEvent({ type: 'done', totalFound: seen.size });
-    if (!res.writableEnded) res.end();
-    return;
-  }
-
-  // MULTI-ENGINE LOCAL + OMNICHANNEL + PROGRESSIVE PAGE DEPTH (Basic 1–8, Silver 1–11, Gold 1–15, Premium 1–19, Diamond 1–25+ Full)
-  let subLocations = await resolveSearchLocations(cleanCity);
-  if (subLocations.length > 1 && tierLevel < 4) {
-    subLocations = [cleanCity];
-  }
-  const isStateBreakdown = subLocations.length > 1;
-  const offsetConfigs = getSearchOffsets(rankMode === 'shopify' ? 'low' : rankMode, isStateBreakdown, tierLevel);
-  const isDeepRankMode = ['low', 'deep_15', 'deep_19', 'deep_full'].includes(rankMode);
-  let omnichannelExecuted = false;
-
-  if (isStateBreakdown) {
-    sendEvent({
-      type: 'status',
-      totalFound: 0,
-      message: `Breaking "${cleanCity}" into ${subLocations.length} cities/districts (${subLocations.slice(0, 4).map(s => s.split(',')[0]).join(', ')}…) to scrape bit-by-bit…`
-    });
-  } else if (!omnichannelAllowed && omnichannelReason === 'daily_gold_used' && tierLevel === 3) {
-    sendEvent({
-      type: 'status',
-      totalFound: 0,
-      message: `Gold 1/day Omnichannel bonus already used today — running Pages 1–15 Local, Multi-Engine & Weak-SEO sweep…`
-    });
-  }
-
-  for (let locIndex = 0; locIndex < subLocations.length; locIndex++) {
-    if (closed || stopped) break;
-    const subCity = subLocations[locIndex];
-    const cityCoords = await resolveCityCoords(subCity);
-    const cpParam = cityCoords ? `&cp=${cityCoords.lat}%7E${cityCoords.lon}&lvl=13.5` : '';
-
-    // 1. Optional Google Maps via Serper (if configured)
-    if (process.env.SERPER_API_KEY?.trim() && !['low', 'deep_15', 'deep_19'].includes(rankMode) && !closed && !stopped) {
-      sendEvent({
-        type: 'status',
-        page: 1,
-        totalPages: offsetConfigs.length,
-        totalFound: seen.size,
-        message: `Querying Google Maps for "${cleanIndustry}" in ${subCity}…`
-      });
-      const gMapItems = await searchSerperMaps(cleanIndustry, subCity);
-      if (gMapItems.length) await emitBusinesses(gMapItems);
-    }
-
-    // 2. Multi-Page Bing Maps + Multi-Page Bing Web RSS Pagination (interleaving Omnichannel Sweep right after Page 1!)
-    const queries = [`${cleanIndustry} in ${subCity}`];
-    const rssWebQuery = `"${cleanIndustry}" "${subCity}" -jobs -vacancies -yelp -tripadvisor -yellowpages`;
-    let emptyStreak = 0;
-    const maxEmptyStreak = isDeepRankMode || tierLevel >= 4 ? 5 : 3;
-
-    for (const query of queries) {
-      for (let idx = 0; idx < offsetConfigs.length; idx++) {
-        if (closed || stopped) break;
-        const { first, page } = offsetConfigs[idx];
-        sendEvent({
-          type: 'status',
-          page,
-          totalPages: offsetConfigs.length,
-          totalFound: seen.size,
-          message: isStateBreakdown
-            ? `Scraping ${cleanCity} bit-by-bit [${locIndex + 1}/${subLocations.length}: ${subCity} · Page ${page}]…`
-            : `Scraping Local Maps & Web Page ${page} (Rank #${first}+) in ${subCity}…`
-        });
-        try {
-          const mapUrl = `https://www.bing.com/maps/overlaybfpr?q=${encodeURIComponent(query)}&count=20&first=${first}${cpParam}`;
-          const [mapRes, rssPageItems] = await Promise.all([
-            fetch(mapUrl, {
-              headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-                Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                'Accept-Language': 'en-US,en;q=0.9'
-              },
-              signal: AbortSignal.timeout(9500)
-            }).catch(() => null),
-            !isStateBreakdown
-              ? searchBingRss(rssWebQuery, cleanIndustry, subCity, first, first)
-              : Promise.resolve([])
-          ]);
-
-          let mapItems = [];
-          if (mapRes && mapRes.ok) {
-            const html = await mapRes.text();
-            mapItems = parseBingMapsHtml(html, cleanIndustry, subCity, first, page);
-          }
-          for (const rItem of rssPageItems) rItem.searchPage = page;
-
-          const combinedPageItems = [...mapItems, ...rssPageItems];
-          const addedOnPage = await emitBusinesses(combinedPageItems);
-
-          // Immediately after Page 1 delivers fast local leads, trigger ALL Omnichannel Engines if unlocked for this tier!
-          if (!omnichannelExecuted && omnichannelAllowed && !closed && !stopped) {
-            omnichannelExecuted = true;
-            await runUnifiedOmnichannelSweep({
-              cleanIndustry,
-              cleanCity,
-              emitBusinesses,
-              sendEvent,
-              isStopped: () => closed || stopped,
-              getTotalFound: () => seen.size
-            });
-          }
-
-          if (stopped) break;
-          if (addedOnPage === 0) {
-            emptyStreak++;
-            if (emptyStreak >= maxEmptyStreak) break;
-          } else {
-            emptyStreak = 0;
-          }
-        } catch {
-          break;
-        }
-      }
-    }
-
-    // Ensure Omnichannel still runs even if Page 1 threw a network timeout
-    if (!omnichannelExecuted && omnichannelAllowed && !closed && !stopped) {
-      omnichannelExecuted = true;
-      await runUnifiedOmnichannelSweep({
-        cleanIndustry,
-        cleanCity,
-        emitBusinesses,
-        sendEvent,
-        isStopped: () => closed || stopped,
-        getTotalFound: () => seen.size
-      });
-    }
-
-    // 3. DuckDuckGo Lite Sweep + Weak-SEO / Outdated-Website Dorks (Gold/Premium/Diamond automatically included!)
-    if (!closed && !stopped && !isStateBreakdown) {
-      sendEvent({
-        type: 'status',
-        totalFound: seen.size,
-        message: `Sweeping DuckDuckGo${tierLevel >= 3 ? ' & Weak-SEO footprints' : ''} for buried "${cleanIndustry}" websites in ${subCity}…`
-      });
-      const ddgBase = searchDuckDuckGoLite(rssWebQuery, cleanIndustry, subCity, Math.max(seen.size + 1, offsetConfigs[0]?.first || 1));
-      const weakSeoPromises = tierLevel >= 3
-        ? [
-            searchBingRss(`intitle:"Home" "${cleanIndustry}" "${subCity}" -yelp -facebook`, cleanIndustry, subCity, 120, 1),
-            searchBingRss(`"${cleanIndustry}" "${subCity}" ("powered by WordPress" OR "created with Wix" OR "© 2020" OR "© 2021") -yelp`, cleanIndustry, subCity, 140, 1)
-          ]
-        : [];
-      const extraBatches = await Promise.all([ddgBase, ...weakSeoPromises]);
-      const extraFlat = extraBatches.flat();
-      if (extraFlat.length) await emitBusinesses(extraFlat);
-    }
-
-    // 4. Diamond Automatic Deep Sweep: Intra-City Neighborhood Zone Slicing + 300-node 15km OpenStreetMap Sweep
-    if (!closed && !stopped && !isStateBreakdown && tierLevel >= 5) {
-      const zones = [`North ${subCity}`, `South ${subCity}`, `East ${subCity}`, `West ${subCity}`, `Downtown ${subCity}`];
-      for (let zIdx = 0; zIdx < zones.length; zIdx++) {
-        if (closed || stopped) break;
-        const zoneName = zones[zIdx];
-        sendEvent({
-          type: 'status',
-          totalFound: seen.size,
-          message: `Diamond Deep-Zone Sweep [${zIdx + 1}/${zones.length}: ${zoneName}] — uncovering buried neighborhood businesses…`
-        });
-        const zoneQuery = `"${cleanIndustry}" "${zoneName}" -yelp -tripadvisor -jobs`;
-        const [zoneRss, zoneDdg] = await Promise.all([
-          searchBingRss(zoneQuery, cleanIndustry, subCity, Math.max(201, seen.size + 1), 1),
-          searchDuckDuckGoLite(zoneQuery, cleanIndustry, subCity, Math.max(201, seen.size + 1))
-        ]);
-        const taggedZone = [...zoneRss, ...zoneDdg].map(it => ({ ...it, searchPage: Math.max(it.searchPage || 21, 21) }));
-        if (taggedZone.length) await emitBusinesses(taggedZone);
-      }
-
-      if (!closed && !stopped) {
-        sendEvent({
-          type: 'status',
-          totalFound: seen.size,
-          message: `Diamond 300-Node OpenStreetMap Deep Sweep (15km around ${subCity})…`
-        });
-        try {
-          const osmDeep = await searchOverpassFallback(cleanIndustry, subCity, 300, 15000);
-          const taggedOsm = osmDeep.map((it, idx) => ({
-            ...it,
-            searchRank: it.searchRank || (220 + idx),
-            searchPage: 23,
-            discoveryProvider: 'OpenStreetMap Deep'
-          }));
-          if (taggedOsm.length) await emitBusinesses(taggedOsm);
-        } catch {}
-      }
-    }
-  }
-
-  if (seen.size === 0 && !closed && !stopped) {
-    sendEvent({ type: 'status', message: 'Checking OpenStreetMap fallback…', totalFound: 0 });
-    try {
-      const fallbackItems = await searchOverpassFallback(cleanIndustry, cleanCity, tierLevel >= 5 ? 300 : 100, tierLevel >= 5 ? 15000 : 6000);
-      await emitBusinesses(fallbackItems);
-    } catch (error) {
+    const grandTotal = baseFoundCount + emittedInChunk;
+    if (startStage === 0 && grandTotal === 0 && !closed && !stopped) {
       await onFailure?.();
-      sendEvent({ type: 'error', error: error.message || 'Search unavailable.' });
     }
+    sendEvent({
+      type: 'done',
+      totalFound: grandTotal,
+      completedStages: stages.length
+    });
+    if (!res.writableEnded) res.end();
+  } finally {
+    clearInterval(heartbeatTimer);
   }
-
-  sendEvent({ type: 'done', totalFound: seen.size });
-  if (!res.writableEnded) res.end();
 }
 
 function discoveryOptions(values) {
@@ -5603,21 +5823,25 @@ export async function handleRequest(req, res) {
       await saveStore(targetUserId);
       return json({ ok: true });
     }
-    if (req.method === 'GET' && path === '/api/search') {
+    if ((req.method === 'GET' || req.method === 'POST') && path === '/api/search') {
       if (!session.userId) fail(401, 'Sign in to search for businesses.');
       const userRecord = await findUserById(session.userId);
       if (getUserAdminMeta(session.userId, userRecord?.email).status === 'suspended') {
         fail(403, 'Your account has been suspended by an administrator.');
       }
+      const bodyPayload = req.method === 'POST' ? await readJson(req).catch(() => ({})) : {};
+      const param = key => (bodyPayload[key] !== undefined && bodyPayload[key] !== null)
+        ? String(bodyPayload[key])
+        : (url.searchParams.get(key) || '');
+
       const quotaStatus = getUserQuotaStatus(userRecord);
       const tierLevel = quotaStatus.level || 1;
-      const requestedRankMode = url.searchParams.get('rankMode') || 'all';
-      const requestedSource = url.searchParams.get('sourceType') || 'all';
+      const requestedRankMode = param('rankMode') || 'all';
+      const requestedSource = param('sourceType') || 'all';
       const sourceType = ['all', 'local', 'platform', 'directory', 'launches', 'reddit'].includes(requestedSource)
         ? requestedSource
         : 'all';
 
-      // Gracefully clamp rankMode to the user's tier capabilities instead of rejecting the search
       const allowedModesByTier = {
         1: ['all'],
         2: ['all', 'low'],
@@ -5631,60 +5855,93 @@ export async function handleRequest(req, res) {
         ? 'all'
         : sourceType;
 
-      if (url.searchParams.get('expanded') === '1') return await streamDiscovery(res, url.searchParams, session.userId);
+      if (param('expanded') === '1') return await streamDiscovery(res, url.searchParams, session.userId);
 
-      const rawCity = (url.searchParams.get('city') || '').trim() || 'Online';
-      const rawIndustry = (url.searchParams.get('industry') || '').trim();
+      const rawCity = param('city').trim() || 'Online';
+      const rawIndustry = param('industry').trim();
       if (!rawIndustry) fail(400, 'Choose or enter an industry or niche keyword to search.');
 
-      // Charge 1 regular search first, then reserve Omnichannel capability ONLY if the user's tier allows it
-      const chargedOn = await consumeQuota(session.userId, 'search');
-      recordPlatformTelemetry('searches', 1, {
-        industry: rawIndustry,
-        city: rawCity,
-        actor: userRecord?.email || '',
-        eventSummary: `${userRecord?.email || 'User'} searched "${rawIndustry}" in ${rawCity}`
-      });
-      let advRes = { allowed: false, unlimited: false, chargedOn: null, reason: 'tier_locked' };
-      try {
-        advRes = await tryReserveOmnichannelQuota(session.userId, quotaStatus);
-      } catch {}
+      const startStage = Math.max(0, parseInt(param('stage') || '0', 10) || 0);
+      const relayToken = param('relayToken').trim();
+      const verifiedRelay = startStage > 0 && relayToken
+        ? verifyScrapeContinuationToken(relayToken, session.userId)
+        : null;
+      if (startStage > 0 && !verifiedRelay) {
+        fail(400, 'Scrape relay session expired. Start a fresh search.');
+      }
 
-      if (url.searchParams.get('stream') === '1') {
+      let chargedOn = null;
+      let advRes = { allowed: false, unlimited: false, chargedOn: null, reason: 'tier_locked' };
+
+      if (verifiedRelay) {
+        // Continuation chunk (stage > 0): zero extra search quota charged!
+        advRes = {
+          allowed: Boolean(verifiedRelay.omnichannelAllowed),
+          unlimited: tierLevel >= 4,
+          chargedOn: null,
+          reason: verifiedRelay.omnichannelAllowed ? 'relay_active' : 'tier_locked'
+        };
+      } else {
+        // Initial chunk (stage = 0): charge 1 regular search + reserve Omnichannel if unlocked
+        chargedOn = await consumeQuota(session.userId, 'search');
+        recordPlatformTelemetry('searches', 1, {
+          industry: rawIndustry,
+          city: rawCity,
+          actor: userRecord?.email || '',
+          eventSummary: `${userRecord?.email || 'User'} searched "${rawIndustry}" in ${rawCity}`
+        });
+        try {
+          advRes = await tryReserveOmnichannelQuota(session.userId, quotaStatus);
+        } catch {}
+      }
+
+      const priorSeenIds = Array.isArray(bodyPayload.seenIds) ? bodyPayload.seenIds.slice(0, 6000) : [];
+      const priorSeenDomains = Array.isArray(bodyPayload.seenDomains) ? bodyPayload.seenDomains.slice(0, 6000) : [];
+      const totalFoundSoFar = Math.max(0, parseInt(param('totalFoundSoFar') || '0', 10) || 0);
+      const nonStop = param('nonStop') !== '0' && bodyPayload.nonStop !== false;
+
+      if (param('stream') === '1') {
         return await streamSearch(
           res,
-          rawIndustry,
-          rawCity,
-          rankMode,
+          verifiedRelay ? verifiedRelay.industry : rawIndustry,
+          verifiedRelay ? verifiedRelay.city : rawCity,
+          verifiedRelay ? verifiedRelay.rankMode : rankMode,
           count => consumeQuota(session.userId, 'result', null, count),
           async () => {
-            await consumeQuota(session.userId, 'search', chargedOn).catch(console.error);
+            if (chargedOn) await consumeQuota(session.userId, 'search', chargedOn).catch(console.error);
             if (advRes.chargedOn) await tryReserveOmnichannelQuota(session.userId, quotaStatus, advRes.chargedOn).catch(() => {});
           },
           tierLevel,
           {
+            userId: session.userId,
+            startStage,
+            relayToken: verifiedRelay ? relayToken : '',
+            priorSeenIds,
+            priorSeenDomains,
+            totalFoundSoFar,
+            nonStop,
             sourceType: !advRes.allowed && ['platform', 'directory', 'launches', 'reddit'].includes(effectiveSourceType) ? 'all' : effectiveSourceType,
             omnichannelAllowed: advRes.allowed,
             omnichannelCharged: Boolean(advRes.chargedOn),
             omnichannelReason: advRes.reason || '',
-            targetPlatform: url.searchParams.get('targetPlatform') || 'Shopify',
-            directoryPack: url.searchParams.get('directoryPack') || 'link_in_bio',
-            launchMode: url.searchParams.get('launchMode') || 'both',
-            redditPack: url.searchParams.get('redditPack') || 'hiring',
-            redditIntent: url.searchParams.get('redditIntent') || 'all_buyers',
-            subreddits: url.searchParams.get('subreddits') || ''
+            targetPlatform: param('targetPlatform') || 'Shopify',
+            directoryPack: param('directoryPack') || 'link_in_bio',
+            launchMode: param('launchMode') || 'both',
+            redditPack: param('redditPack') || 'hiring',
+            redditIntent: param('redditIntent') || 'all_buyers',
+            subreddits: param('subreddits') || ''
           }
         );
       }
       try {
-        const businesses = await search(industry, city);
+        const businesses = await search(rawIndustry, rawCity);
         const unique = [...new Map(businesses.map(item => [item.id, item])).values()];
         if (!unique.length) return json([]);
         const granted = await consumeQuota(session.userId, 'result', null, unique.length);
         if (!granted) fail(429, 'Daily search result limit reached. Your allowance resets at midnight UTC.');
         return json(unique.slice(0, granted));
       } catch (error) {
-        await consumeQuota(session.userId, 'search', chargedOn).catch(console.error);
+        if (chargedOn) await consumeQuota(session.userId, 'search', chargedOn).catch(console.error);
         throw error;
       }
     }

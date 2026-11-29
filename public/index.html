@@ -207,6 +207,16 @@
               </label>
               <button type="submit" class="search-submit-btn" id="search-submit-btn">Search Businesses</button>
             </form>
+            <div class="nonstop-controls-row" id="nonstop-controls-row">
+              <label class="nonstop-pill">
+                <input type="checkbox" id="nonstop-toggle" checked>
+                <span>Non-Stop Auto-Relay (35s Chunks · Query &amp; Zone Expansion)</span>
+              </label>
+              <label class="nonstop-pill">
+                <input type="checkbox" id="autocomb-toggle" checked>
+                <span>Live Auto-Comb Websites for Emails &amp; Tech</span>
+              </label>
+            </div>
             <div class="discover-meta-bar" id="discover-meta-bar"></div>
             <div class="popular-chips" id="popular-chips-row">
               <span>Popular Searches:</span>
@@ -256,7 +266,7 @@
                 <option value="low">Low-ranked (Rank #21+ / Page 3+)</option>
                 <option value="ultra_low">Ultra-low ranked (Rank #81+ / Page 9+)</option>
               </select>
-              <button id="stop-search" class="danger" type="button" hidden>Stop</button>
+              <button id="stop-search" class="danger" type="button" hidden>Stop Scraping</button>
               <button id="save-all" class="btn-soft" type="button" hidden>Save all results</button>
               <button id="clear-results" class="secondary btn-clear-results" type="button" hidden>
                 <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>
@@ -266,7 +276,10 @@
           </div>
           <div id="scrape-banner" class="scrape-banner" role="status" aria-live="polite" hidden>
             <span><i class="pulse" aria-hidden="true"></i> <strong id="scrape-status">Scraping businesses…</strong></span>
-            <span id="scrape-metrics" class="small"></span>
+            <div class="scrape-banner-right">
+              <span id="scrape-metrics" class="small"></span>
+              <button id="banner-stop-search" class="danger btn-xs" type="button" hidden>Stop Scraping</button>
+            </div>
           </div>
           <div id="results" aria-live="polite"></div>
           <div id="results-pagination" class="pagination" hidden></div>

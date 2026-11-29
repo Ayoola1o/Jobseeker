@@ -1585,19 +1585,27 @@ function applyEnrichmentToItem(item, found) {
   }
 }
 
+function isAutoCombActive() {
+  const toggle = $('#autocomb-toggle');
+  if (toggle) return Boolean(toggle.checked);
+  return settings.autoEnrichDiscovery !== false;
+}
+
 function updateScrapeBanner() {
   const banner = $('#scrape-banner');
   const statusEl = $('#scrape-status');
   const metricsEl = $('#scrape-metrics');
   const stopBtn = $('#stop-search');
+  const bannerStopBtn = $('#banner-stop-search');
   if (!banner || !statusEl || !metricsEl) return;
 
   const scanningWebsites = results.filter(item => item.scanning).length;
   const pendingWebsites = results.filter(item => item.website && !item.email && !item.scanned && !item.scanning).length;
-  const activeEnrichment = scanningWebsites > 0 || (Boolean(settings.autoEnrichDiscovery) && (streamActive || activeWorkers > 0) && pendingWebsites > 0);
+  const activeEnrichment = scanningWebsites > 0 || (isAutoCombActive() && (streamActive || activeWorkers > 0) && pendingWebsites > 0);
   const isWorking = streamActive || activeEnrichment;
 
   if (stopBtn) stopBtn.hidden = !isWorking;
+  if (bannerStopBtn) bannerStopBtn.hidden = !isWorking;
   if (!results.length && !streamActive) {
     banner.hidden = true;
     return;
@@ -1612,9 +1620,9 @@ function updateScrapeBanner() {
   if (streamActive) {
     statusEl.textContent = currentScrapeStep || 'Scraping businesses in real time…';
   } else if (activeEnrichment) {
-    statusEl.textContent = `Scanning business websites for Shopify, emails & socials (${scanningWebsites + pendingWebsites} remaining)…`;
+    statusEl.textContent = `Auto-combing business websites for emails, MX status & tech stack (${scanningWebsites + pendingWebsites} remaining)…`;
   } else {
-    statusEl.textContent = `Scrape complete — ${results.length} businesses discovered.`;
+    statusEl.textContent = `Scrape & auto-comb complete — ${results.length} businesses discovered (${emailsFound} with email).`;
   }
 
   metricsEl.textContent = `${results.length} scraped · ${shopifyFound} Shopify · ${emailsFound} email${emailsFound === 1 ? '' : 's'} · ${socialsFound} social${socialsFound === 1 ? '' : 's'}`;
@@ -1630,6 +1638,8 @@ async function enrichItemEmail(item, triggerButton) {
     const found = await api('/api/enrich', { website: item.website });
     item.scanned = true;
     applyEnrichmentToItem(item, found);
+    const savedMatch = duplicate(item);
+    if (savedMatch && savedMatch !== item) applyEnrichmentToItem(savedMatch, found);
     persist();
     if (results.length) {
       renderResults();
@@ -1653,8 +1663,8 @@ async function enrichItemEmail(item, triggerButton) {
 
 let activeWorkers = 0;
 function triggerEnrichmentWorkers(generation) {
-  if (!settings.autoEnrichDiscovery) return;
-  const maxWorkers = 4;
+  if (!isAutoCombActive()) return;
+  const maxWorkers = 5;
   while (activeWorkers < maxWorkers && generation === searchGeneration) {
     const nextItem = results.find(item => item.website && !item.email && !item.scanned && !item.scanning);
     if (!nextItem) break;
@@ -1667,7 +1677,11 @@ function triggerEnrichmentWorkers(generation) {
         const found = await api('/api/enrich', { website: nextItem.website });
         if (generation !== searchGeneration) return;
         applyEnrichmentToItem(nextItem, found);
-        if (duplicate(nextItem)) persist();
+        const savedLead = duplicate(nextItem);
+        if (savedLead) {
+          if (savedLead !== nextItem) applyEnrichmentToItem(savedLead, found);
+          scheduleAutoPersist(false);
+        }
       } catch {
         // Ignore individual timeouts
       } finally {
@@ -6251,14 +6265,27 @@ async function enrichMissingEmails() {
   enrichingAll = true;
   renderLeads();
   let foundCount = 0;
+  let processed = 0;
+  let cursor = 0;
+  const concurrency = Math.min(4, targets.length);
+  const enrichBtn = $('#enrich-all');
   try {
-    for (const lead of targets) {
-      try {
-        const res = await api('/api/enrich', { website: lead.website });
-        applyEnrichmentToItem(lead, res);
-        if (res.email) foundCount++;
-      } catch {}
-    }
+    await Promise.all(Array.from({ length: concurrency }, async () => {
+      while (cursor < targets.length) {
+        const lead = targets[cursor++];
+        if (!lead) break;
+        try {
+          const res = await api('/api/enrich', { website: lead.website });
+          applyEnrichmentToItem(lead, res);
+          if (res.email) foundCount++;
+        } catch {}
+        processed++;
+        if (enrichBtn) {
+          enrichBtn.textContent = `Combing ${processed}/${targets.length} (${foundCount} found)…`;
+        }
+        if (processed % 8 === 0) scheduleAutoPersist(false);
+      }
+    }));
     persist();
     report(foundCount ? `Found emails for ${foundCount} of ${targets.length} business(es).` : `Scanned ${targets.length} website(s); no new public emails found.`);
   } finally {
@@ -6903,17 +6930,34 @@ for (const chip of document.querySelectorAll('.chip-pill')) {
   };
 }
 
-$('#stop-search').onclick = () => {
+function stopActiveSearch() {
   searchGeneration++;
   if (searchController) { searchController.abort(); searchController = null; }
   streamActive = false;
+  activeWorkers = 0;
   for (const item of results) { item.scanning = false; item.scanned = true; }
+  const submitBtn = $('#search-submit-btn');
+  if (submitBtn) submitBtn.disabled = false;
   if (results.length) {
     scheduleAutoPersist(true);
     scheduleDiscoveryPersist(true);
+    report(`Stopped scraping — kept all ${results.length} discovered business${results.length === 1 ? '' : 'es'} in Saved Leads.`);
   }
-  renderResults(); updateScrapeBanner();
-};
+  renderResults();
+  updateScrapeBanner();
+}
+
+$('#stop-search').onclick = stopActiveSearch;
+if ($('#banner-stop-search')) {
+  $('#banner-stop-search').onclick = stopActiveSearch;
+}
+if ($('#autocomb-toggle')) {
+  $('#autocomb-toggle').onchange = e => {
+    settings.autoEnrichDiscovery = Boolean(e.target.checked);
+    scheduleAutoPersist(false);
+    if (e.target.checked && results.length) triggerEnrichmentWorkers(searchGeneration);
+  };
+}
 
 if ($('#clear-results')) {
   $('#clear-results').onclick = clearSearchResults;
@@ -7206,12 +7250,24 @@ function renderDiscoverMetaBar() {
   bar.replaceChildren(leftPill, rightPill);
 }
 
+function normalizeClientDomainKey(urlStr = '') {
+  if (!urlStr) return '';
+  try {
+    const u = new URL(/^https?:\/\//i.test(urlStr) ? urlStr : 'https://' + urlStr);
+    return u.hostname.toLowerCase().replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+}
+
 $('#search').onsubmit = async event => {
   event.preventDefault();
   const form = event.currentTarget;
   const submit = form.querySelector('#search-submit-btn') || form.querySelector('button[type="submit"]');
   const formData = new FormData(form);
   const chosenMode = String(formData.get('rankMode') || 'all');
+  const industryVal = String(formData.get('industry') || '').trim();
+  const nonStopEnabled = $('#nonstop-toggle') ? Boolean($('#nonstop-toggle').checked) : true;
 
   if (searchController) searchController.abort();
   searchController = new AbortController();
@@ -7220,11 +7276,11 @@ $('#search').onsubmit = async event => {
   const previousResults = results.slice();
   const previousFolder = activeSearchFolder;
   const previousPage = resultsPage;
-  activeSearchFolder = buildSearchFolderName(formData.get('industry'), cityVal, chosenMode, 'all', '');
+  activeSearchFolder = buildSearchFolderName(industryVal, cityVal, chosenMode, 'all', '');
   activeWorkers = 0; results = []; resultsPage = 1; streamActive = true;
   currentScrapeStep = getUserTierLevel() >= 3
-    ? 'Launching unified Multi-Engine + Omnichannel search across all unlocked channels…'
-    : 'Connecting to Multi-Engine Local & Web search…';
+    ? 'Launching Non-Stop 35s Multi-Stage Relay across all unlocked channels…'
+    : 'Connecting to Non-Stop Multi-Stage Local & Web relay…';
   submit.disabled = true; report(); updateScrapeBanner();
   $('#save-all').hidden = true;
   if ($('#clear-results')) $('#clear-results').hidden = true;
@@ -7233,57 +7289,98 @@ $('#search').onsubmit = async event => {
   $('#results').replaceChildren(empty(
     'search',
     currentScrapeStep,
-    'Every search engine and discovery channel unlocked by your plan runs automatically in one stream.'
+    'Runs in healthy 35-second auto-continuing relays with zero timeouts until every channel finishes or you click Stop Scraping.'
   ));
 
   let autoSavedCount = 0;
-  try {
-    const params = new URLSearchParams();
-    params.set('industry', String(formData.get('industry') || '').trim());
-    params.set('city', cityVal);
-    params.set('rankMode', chosenMode);
-    params.set('sourceType', 'all');
-    params.set('stream', '1');
-    const response = await fetch('/api/search?' + params, { signal: searchController.signal });
-    if (!response.ok) {
-      const errData = await response.json().catch(() => ({}));
-      throw new Error(errData.error || 'Search failed.');
-    }
-    if (currentUser?.usage) {
-      currentUser.usage.searchesToday = (currentUser.usage.searchesToday || 0) + 1;
-      renderDiscoverMetaBar();
-      renderProfile();
-    }
+  let currentStage = 0;
+  let totalStages = 1;
+  let relayToken = '';
+  let chunkNumber = 1;
+  let unexpectedDropRetries = 0;
+  const seenIdsSet = new Set();
+  const seenDomainsSet = new Set();
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
+  try {
     while (generation === searchGeneration) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        let msg; try { msg = JSON.parse(line); } catch { continue; }
+      const response = await fetch('/api/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          stream: '1',
+          industry: industryVal,
+          city: cityVal,
+          rankMode: chosenMode,
+          sourceType: 'all',
+          nonStop: nonStopEnabled,
+          stage: currentStage,
+          relayToken,
+          totalFoundSoFar: results.length,
+          seenIds: [...seenIdsSet],
+          seenDomains: [...seenDomainsSet]
+        }),
+        signal: searchController.signal
+      });
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.error || 'Search failed.');
+      }
+      if (currentStage === 0 && currentUser?.usage) {
+        currentUser.usage.searchesToday = (currentUser.usage.searchesToday || 0) + 1;
+        renderDiscoverMetaBar();
+        renderProfile();
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let chunkDisposition = ''; // 'continue' | 'done' | 'limit'
+      let lastCompletedStage = currentStage - 1;
+
+      const processNdjsonLine = line => {
+        if (!line.trim()) return;
+        let msg; try { msg = JSON.parse(line); } catch { return; }
+        if (msg.type === 'heartbeat') return;
         if (msg.type === 'meta') {
-          if (msg.omnichannelCharged && currentUser?.usage) {
+          if (msg.relayToken) relayToken = msg.relayToken;
+          if (msg.totalStages) totalStages = msg.totalStages;
+          if (msg.omnichannelCharged && currentStage === 0 && currentUser?.usage) {
             currentUser.usage.advancedSearchesToday = (currentUser.usage.advancedSearchesToday || 0) + 1;
             renderDiscoverMetaBar();
             renderProfile();
           }
-        } else if (msg.type === 'status') { currentScrapeStep = msg.message; updateScrapeBanner(); }
-        else if (msg.type === 'business' && msg.item) {
+        } else if (msg.type === 'status') {
+          const relayBadge = chunkNumber > 1 ? `Relay #${chunkNumber} · ` : '';
+          currentScrapeStep = `${relayBadge}${msg.message}`;
+          updateScrapeBanner();
+        } else if (msg.type === 'stage_done') {
+          if (typeof msg.completedStage === 'number') lastCompletedStage = msg.completedStage;
+          if (msg.relayToken) relayToken = msg.relayToken;
+          if (msg.totalStages) totalStages = msg.totalStages;
+          unexpectedDropRetries = 0;
+        } else if (msg.type === 'business' && msg.item) {
+          seenIdsSet.add(msg.item.id);
+          const dKey = normalizeClientDomainKey(msg.item.website);
+          if (dKey && !msg.item.redditMeta) seenDomainsSet.add(dKey);
           if (!results.some(x => x.id === msg.item.id)) {
             msg.item.folder = activeSearchFolder;
             results.push(msg.item);
             if (upsertLeadIntoFolder(msg.item, activeSearchFolder)) autoSavedCount++;
             scheduleAutoPersist(false);
             scheduleDiscoveryPersist(false);
-            renderResults(); updateScrapeBanner(); triggerEnrichmentWorkers(generation);
+            renderResults();
+            updateScrapeBanner();
+            triggerEnrichmentWorkers(generation);
           }
+        } else if (msg.type === 'continue') {
+          chunkDisposition = 'continue';
+          currentStage = Number(msg.nextStage) || (lastCompletedStage + 1);
+          if (msg.relayToken) relayToken = msg.relayToken;
+          if (msg.totalStages) totalStages = msg.totalStages;
+        } else if (msg.type === 'done') {
+          chunkDisposition = 'done';
         } else if (msg.type === 'limit') {
+          chunkDisposition = 'limit';
           pushNotification({
             icon: 'barChart',
             tone: 'warn',
@@ -7292,15 +7389,55 @@ $('#search').onsubmit = async event => {
             targetHash: '#profile'
           });
           report(msg.message || 'Daily search result limit reached.', true);
-        } else if (msg.type === 'error') throw new Error(msg.error);
+        } else if (msg.type === 'error') {
+          throw new Error(msg.error);
+        }
+      };
+
+      while (generation === searchGeneration) {
+        const { value, done } = await reader.read();
+        if (done) {
+          if (buffer.trim()) processNdjsonLine(buffer);
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          processNdjsonLine(line);
+        }
       }
+
+      if (generation !== searchGeneration) break;
+
+      if (chunkDisposition === 'continue' && currentStage < totalStages && relayToken) {
+        chunkNumber++;
+        currentScrapeStep = `35s Relay Handoff → Continuing Chunk #${chunkNumber} at Stage ${currentStage + 1}/${totalStages} (${results.length} businesses saved so far)…`;
+        updateScrapeBanner();
+        continue;
+      }
+
+      // Unexpected proxy/network drop recovery: if stream closed without 'done'/'limit'/'continue', auto-resume!
+      if (!chunkDisposition && relayToken && (lastCompletedStage + 1) < totalStages && unexpectedDropRetries < 3) {
+        unexpectedDropRetries++;
+        currentStage = Math.max(currentStage, lastCompletedStage + 1);
+        chunkNumber++;
+        currentScrapeStep = `Refreshing stream connection → Auto-resuming at Stage ${currentStage + 1}/${totalStages} (${results.length} saved)…`;
+        updateScrapeBanner();
+        await new Promise(r => setTimeout(r, 400));
+        continue;
+      }
+
+      break;
     }
+
     if (generation === searchGeneration && !results.length) {
       saveDiscoverySession();
       $('#results').replaceChildren(empty('search', 'No matching businesses', 'Try a nearby city or another industry.'));
     } else if (generation === searchGeneration && results.length) {
       scheduleAutoPersist(true);
       scheduleDiscoveryPersist(true);
+      triggerEnrichmentWorkers(generation);
       const shopifyFound = results.filter(r => r.platform === 'Shopify').length;
       pushNotification({
         icon: 'search',
@@ -7333,7 +7470,9 @@ $('#search').onsubmit = async event => {
       } else if (!results.length) {
         $('#results').replaceChildren(empty('search', 'Search unavailable', error.message));
       } else {
-        report(error.message, true);
+        scheduleAutoPersist(true);
+        scheduleDiscoveryPersist(true);
+        report(`${error.message} — kept all ${results.length} discovered businesses.`, true);
       }
     }
   } finally {

@@ -948,3 +948,10 @@ dialog .heading{margin:0 0 16px}
 @media (max-width:560px){
   .b2b-filter-grid{grid-template-columns:1fr}
 }
+
+/* ---------------- NON-STOP AUTO-RELAY & AUTO-COMB CONTROLS ---------------- */
+.nonstop-controls-row{display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;margin-top:10px}
+.nonstop-pill{display:inline-flex;align-items:center;gap:7px;background:rgba(255,255,255,.13);border:1px solid rgba(255,255,255,.24);color:#ecfdf5;padding:6px 12px;border-radius:99px;font-size:12px;font-weight:600;cursor:pointer;user-select:none}
+.nonstop-pill input{width:15px;height:15px;accent-color:#10b981;margin:0}
+.scrape-banner-right{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.btn-xs{padding:5px 11px !important;font-size:12px !important;border-radius:8px !important}

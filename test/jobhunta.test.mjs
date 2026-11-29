@@ -59,6 +59,11 @@ import {
   computeAdminOverview,
   upsertB2bCompanyRecord,
   b2bRecordKey,
+  SCRAPE_CHUNK_BUDGET_MS,
+  createScrapeContinuationToken,
+  verifyScrapeContinuationToken,
+  buildScrapeStagePlan,
+  streamSearch,
   getUserQuotaStatus,
   getAdvancedSearchUsage,
   tryReserveOmnichannelQuota,
@@ -966,4 +971,117 @@ test('B2B Intelligence: signature & job-change extractor, Bombora/visitor intent
   assert.equal(rec2.emailStatus, 'verified_active');
   assert.equal(rec2.roleTitle, 'Owner');
   assert.ok(rec2.techStack.includes('WordPress') && rec2.techStack.includes('Google Analytics'));
+});
+
+test('Non-Stop 35s Auto-Relay: stage planner, encrypted relay token, and multi-chunk stream continuation work with zero duplicates', async () => {
+  assert.equal(SCRAPE_CHUNK_BUDGET_MS, 35000);
+
+  // 1. Sealed Relay Continuation Token round-trips and enforces userId ownership
+  const token = createScrapeContinuationToken({
+    uid: 'user-777',
+    industry: 'Dentists',
+    city: 'Houston',
+    rankMode: 'all',
+    sourceType: 'all',
+    tierLevel: 4,
+    omnichannelAllowed: true,
+    nonStop: true
+  });
+  const verified = verifyScrapeContinuationToken(token, 'user-777');
+  assert.ok(verified);
+  assert.equal(verified.industry, 'Dentists');
+  assert.equal(verified.omnichannelAllowed, true);
+  assert.equal(verifyScrapeContinuationToken(token, 'another-user'), null);
+  assert.equal(verifyScrapeContinuationToken('tampered.token.value', 'user-777'), null);
+
+  // 2. Stage Planner generates Local Batches, Omnichannel Waves 1–3, Query Variations, Shifted-Pin Zones & Active OSM Sweep
+  const stages = buildScrapeStagePlan({
+    cleanIndustry: 'Dentists',
+    cleanCity: 'Houston',
+    rankMode: 'all',
+    tierLevel: 5,
+    sourceType: 'all',
+    omnichannelAllowed: true,
+    subLocations: ['Houston'],
+    nonStop: true
+  });
+  const stageIds = stages.map(s => s.id);
+  assert.ok(stageIds.includes('omni-wave-1') && stageIds.includes('omni-wave-2') && stageIds.includes('omni-wave-3'));
+  assert.ok(stageIds.includes('nonstop-query-variations'));
+  assert.ok(stageIds.some(id => id.startsWith('nonstop-zones-')));
+  assert.ok(stageIds.includes('osm-directory-sweep'));
+  assert.ok(stages.length >= 10, `Expected >= 10 resumable stages, got ${stages.length}`);
+
+  // 3. Multi-Chunk Stream Handoff: emits {type: 'continue', nextStage} on chunk budget and finishes with {type: 'done'} on next chunk
+  const makeMockRes = () => {
+    const lines = [];
+    return {
+      lines,
+      writableEnded: false,
+      writeHead() {},
+      on() {},
+      write(str) { lines.push(...String(str).split('\n').filter(Boolean).map(l => JSON.parse(l))); },
+      end() { this.writableEnded = true; }
+    };
+  };
+
+  const mockStages = [
+    {
+      id: 's0',
+      label: 'Stage 0',
+      run: async ({ emitBusinesses }) => {
+        await emitBusinesses([
+          { id: 'lead-1', name: 'Alpha Dental', website: 'https://alphadental.com', industry: 'Dentists', city: 'Houston' },
+          { id: 'lead-2', name: 'Beta Dental', website: 'https://betadental.com', industry: 'Dentists', city: 'Houston' }
+        ]);
+        await new Promise(r => setTimeout(r, 230));
+      }
+    },
+    {
+      id: 's1',
+      label: 'Stage 1',
+      run: async ({ emitBusinesses }) => {
+        await emitBusinesses([
+          // Duplicate domain from Chunk #1 should be skipped cleanly!
+          { id: 'lead-dup', name: 'Alpha Dental Copy', website: 'https://www.alphadental.com/about', industry: 'Dentists', city: 'Houston' },
+          { id: 'lead-3', name: 'Gamma Orthodontics', website: 'https://gammaortho.com', industry: 'Dentists', city: 'Houston' }
+        ]);
+      }
+    }
+  ];
+
+  // Chunk #1 (startStage = 0, budget = 200ms) -> completes Stage 0 and hands off with 'continue' for nextStage = 1
+  const res1 = makeMockRes();
+  await streamSearch(res1, 'Dentists', 'Houston', 'all', async n => n, async () => {}, 4, {
+    userId: 'user-777',
+    startStage: 0,
+    chunkBudgetMs: 200,
+    overrideSubLocations: ['Houston'],
+    customStages: mockStages
+  });
+  const contEvt = res1.lines.find(e => e.type === 'continue');
+  assert.ok(contEvt, 'Expected Chunk #1 to emit a continue handoff event');
+  assert.equal(contEvt.nextStage, 1);
+  assert.ok(contEvt.relayToken);
+  const chunk1Biz = res1.lines.filter(e => e.type === 'business').map(e => e.item.id);
+  assert.deepEqual(chunk1Biz, ['lead-1', 'lead-2']);
+
+  // Chunk #2 (resuming at startStage = 1 with priorSeenIds + priorSeenDomains) -> skips duplicate & finishes with 'done'
+  const res2 = makeMockRes();
+  await streamSearch(res2, 'Dentists', 'Houston', 'all', async n => n, async () => {}, 4, {
+    userId: 'user-777',
+    startStage: contEvt.nextStage,
+    relayToken: contEvt.relayToken,
+    priorSeenIds: ['lead-1', 'lead-2'],
+    priorSeenDomains: ['alphadental.com', 'betadental.com'],
+    totalFoundSoFar: 2,
+    chunkBudgetMs: 200,
+    overrideSubLocations: ['Houston'],
+    customStages: mockStages
+  });
+  const chunk2Biz = res2.lines.filter(e => e.type === 'business').map(e => e.item.id);
+  assert.deepEqual(chunk2Biz, ['lead-3']);
+  const doneEvt = res2.lines.find(e => e.type === 'done');
+  assert.ok(doneEvt, 'Expected Chunk #2 to finish with done event');
+  assert.equal(doneEvt.totalFound, 3);
 });

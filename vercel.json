@@ -1,4 +1,9 @@
 {
+  "functions": {
+    "api/*.mjs": {
+      "maxDuration": 60
+    }
+  },
   "rewrites": [
     { "source": "/admin", "destination": "/admin.html" },
     { "source": "/admin/", "destination": "/admin.html" },
