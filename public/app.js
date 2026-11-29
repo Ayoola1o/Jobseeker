@@ -2,6 +2,14 @@ import { readBusinessCsv, writeBusinessCsv } from './csv.mjs';
 import { iconEl, iconSvg, planBadgeEl } from './icons.mjs';
 import { classifyRentedOrIntermediaryUrl } from './discovery.mjs';
 import {
+  extractSignatureDetails,
+  computeIntentSignals,
+  scoreLead,
+  SALES_SEQUENCES_CATALOG,
+  generateColdCallPlaybook,
+  STARTER_LEADGEN_TIPS
+} from './intelligence.mjs';
+import {
   generateClientOutreach,
   generateLeadSolutionPack,
   buildSolutionPackHtml,
@@ -99,6 +107,13 @@ let mobileContextOpen = false;
 let selectedBroadcastTplId = 'intro';
 let broadcastAudience = 'verified';
 let broadcastSending = false;
+let discoverMode = 'live';
+let b2bResults = [];
+let b2bTotalIndexed = 0;
+let b2bSelectedIds = new Set();
+let b2bLoading = false;
+let campaignView = 'sequences';
+let selectedSeqId = 'audit_call_closer';
 let searchGeneration = 0;
 let searchController = null;
 let streamActive = false;
@@ -1509,9 +1524,11 @@ function applyEnrichmentToItem(item, found) {
   if (Array.isArray(found.emails) && found.emails.length) {
     item.emails = [...new Set([...(item.emails || []), ...found.emails])];
   }
-  for (const fieldName of ['logoUrl', 'ogImage', 'contactPage', 'contactFormSource', 'phoneSource', 'robotsTxtUrl', 'sitemapXmlUrl', 'facebook', 'instagram', 'twitter', 'linkedin', 'youtube', 'tiktok', 'siteTitle', 'metaDescription', 'aboutSummary', 'platform']) {
+  for (const fieldName of ['logoUrl', 'ogImage', 'contactPage', 'contactFormSource', 'phoneSource', 'robotsTxtUrl', 'sitemapXmlUrl', 'facebook', 'instagram', 'twitter', 'linkedin', 'youtube', 'tiktok', 'siteTitle', 'metaDescription', 'aboutSummary', 'platform', 'roleTitle', 'emailStatus', 'mxHost']) {
     if (found[fieldName] && !item[fieldName]) item[fieldName] = found[fieldName];
   }
+  if (typeof found.mxValid === 'boolean') item.mxValid = found.mxValid;
+  if (found.emailStatus && item.emailStatus !== 'verified_active' && item.emailStatus !== 'bounced') item.emailStatus = found.emailStatus;
   if (found.logoUrl) item.logoUrl = found.logoUrl;
   if (found.ogImage) item.ogImage = found.ogImage;
   if (Array.isArray(found.siteImages) && found.siteImages.length) item.siteImages = found.siteImages;
@@ -2321,6 +2338,108 @@ function scheduleAutoPersist(immediate = false) {
   }, 1200);
 }
 
+function makeLeadScorePill(lead) {
+  const s = scoreLead(lead, settings, getUserTierLevel());
+  const tone = s.score >= 82 ? 'hot' : s.score >= 68 ? 'warm' : s.score >= 50 ? 'qual' : 'cold';
+  const pill = create('span', `${s.score} ${s.grade} · ${s.label}`, `score-pill ${tone}`);
+  if (s.reasons?.length) pill.title = s.reasons.join(' | ');
+  return { pill, scoreObj: s };
+}
+
+function openColdCallCockpit(lead, onAfterCall = null) {
+  const pb = generateColdCallPlaybook(lead, settings);
+  const box = create('div', '', 'stack');
+
+  const dialBar = create('div', '', 'promo-redeem-bar');
+  const phoneCopy = create('div');
+  phoneCopy.append(
+    create('strong', `${lead.name}${lead.roleTitle ? ` · ${lead.roleTitle}` : ''}`),
+    create('div', lead.phone ? `Direct Business Phone: ${lead.phone}` : 'No phone number saved yet — add phone in Edit Lead or check website.', 'small')
+  );
+  const dialActs = create('div', '', 'actions');
+  if (lead.phone) {
+    const telHref = 'tel:' + lead.phone.replace(/[^\d+]/g, '');
+    const telBtn = create('a', '', 'btn-soft');
+    telBtn.href = telHref;
+    telBtn.style.cssText = 'text-decoration:none;padding:9px 14px;border-radius:10px;font-weight:650;display:inline-flex;align-items:center;gap:6px';
+    telBtn.append(iconEl('phone', 15), document.createTextNode('1-Click Device / Softphone Call'));
+    dialActs.append(telBtn);
+
+    dialActs.append(btnWithIcon('zap', 'Dial via Twilio Bridge', async e => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      try {
+        await api('/api/calls/twilio-dial', { toPhone: lead.phone });
+        report(`Twilio is ringing your phone now to bridge ${lead.name}!`);
+      } catch (err) {
+        report(err.message, true);
+      } finally {
+        b.disabled = false;
+      }
+    }));
+  }
+  dialBar.append(phoneCopy, dialActs);
+
+  const scriptBox = create('div', '', 'call-script-box');
+  for (const [stepTitle, text] of [
+    ['1. Pattern-Interrupt Opener', pb.opener],
+    ['2. Specific Observation Hook', pb.hook],
+    ['3. Discovery Question', pb.qualifyQuestion],
+    ['4. 10-Min Screen-Share Close', pb.closeCta],
+    ['Voicemail Script (If No Answer)', pb.voicemail]
+  ]) {
+    const row = create('div', '', 'call-script-step');
+    row.append(create('small', stepTitle), create('div', text));
+    scriptBox.append(row);
+  }
+
+  const objTitle = create('strong', 'Live Objection-Handling Battlecards');
+  const objGrid = create('div', '', 'battlecard-grid');
+  for (const ob of pb.objections) {
+    const c = create('div', '', 'battlecard');
+    c.append(create('strong', ob.objection), create('div', ob.response));
+    objGrid.append(c);
+  }
+
+  const logTitle = create('strong', 'Log Call Outcome (Updates Phone Verification & Sequence)');
+  const notesIn = field('Call Notes (Optional)', 'callNotes', '', { placeholder: 'Spoke with manager, sending audit report for Thursday 2pm…' });
+  const outcomeBar = create('div', '', 'actions');
+  const outcomes = [
+    ['booked_meeting', 'Booked Meeting', ''],
+    ['connected_followup', 'Connected · Follow Up', 'btn-soft'],
+    ['voicemail', 'Left Voicemail', true],
+    ['no_answer', 'No Answer', true],
+    ['wrong_number', 'Wrong Number', 'danger']
+  ];
+  for (const [code, lbl, styleCls] of outcomes) {
+    outcomeBar.append(button(lbl, async () => {
+      if (!Array.isArray(lead.callHistory)) lead.callHistory = [];
+      lead.callHistory.unshift({
+        outcome: code,
+        label: lbl,
+        notes: notesIn.lastChild.value.trim(),
+        time: new Date().toISOString()
+      });
+      if (code === 'booked_meeting') lead.classification = 'interested';
+      if (code === 'wrong_number') lead.phoneStatus = 'invalid_phone';
+      else if (code === 'booked_meeting' || code === 'connected_followup') lead.phoneStatus = 'verified_phone';
+      await api('/api/calls/log', {
+        outcome: code,
+        phone: lead.phone || '',
+        website: lead.website || '',
+        name: lead.name || ''
+      }).catch(() => {});
+      persist();
+      dialog.close();
+      if (onAfterCall) onAfterCall(code);
+      report(`Logged call outcome (${lbl}) for ${lead.name}.`);
+    }, styleCls));
+  }
+
+  box.append(dialBar, scriptBox, objTitle, objGrid, logTitle, notesIn, outcomeBar);
+  show(`Cold Call Cockpit: ${lead.name}`, box);
+}
+
 function hasLinkedSocials(lead = {}) {
   return Boolean(lead.facebook || lead.instagram || lead.twitter || lead.linkedin || lead.youtube || lead.tiktok);
 }
@@ -2392,6 +2511,8 @@ function matchesOpportunityFilter(lead, mode) {
   if (mode === 'hiring-intent') {
     return Boolean(lead.redditMeta) || ['job_board', 'ad_funnel'].includes(lead.channelMeta?.channel);
   }
+  if (mode === 'visitor-hit') return (Array.isArray(lead.visitorHits) && lead.visitorHits.length > 0) || Number(lead.visitorCount) > 0;
+  if (mode === 'verified-email') return Boolean(lead.email) && (lead.emailStatus === 'verified_active' || lead.emailStatus === 'mx_valid' || lead.mxValid === true);
   if (mode === 'no-socials') return !hasLinkedSocials(lead);
   if (mode === 'no-lead-capture') return !lead.website || sig.hasBookingOrForm === false || sig.hasChatWidget === false;
   if (mode === 'low-rating') return !lead.rating || (!Number.isNaN(ratingNum) && ratingNum < 4.2);
@@ -2421,6 +2542,10 @@ function getFilteredLeads() {
 
   if (sortOrder === 'name') {
     filtered.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+  } else if (sortOrder === 'ai-score') {
+    filtered.sort((a, b) => scoreLead(b, settings, getUserTierLevel()).score - scoreLead(a, settings, getUserTierLevel()).score);
+  } else if (sortOrder === 'intent-surge') {
+    filtered.sort((a, b) => computeIntentSignals(b).surgeScore - computeIntentSignals(a).surgeScore);
   } else if (sortOrder === 'worst-rank') {
     filtered.sort((a, b) => (Number(b.searchRank) || 0) - (Number(a.searchRank) || 0));
   } else if (sortOrder === 'worst-audit') {
@@ -2691,12 +2816,22 @@ function renderLeads() {
     if (rankRow.childNodes.length) tdInd.append(rankRow);
 
     const tdStatus = create('td');
-    tdStatus.append(create('span', status, statusPillClass(status)));
+    const stGroup = create('div', '', 'actions');
+    const { pill: aiScorePill, scoreObj } = makeLeadScorePill(lead);
+    stGroup.append(aiScorePill, create('span', status, statusPillClass(status)));
+    if (scoreObj.intent.surgeLevel !== 'Baseline') {
+      stGroup.append(create('span', scoreObj.intent.signals[0]?.label || scoreObj.intent.surgeLevel, 'intent-pill'));
+    }
+    if (lead.emailStatus === 'verified_active') stGroup.append(create('span', 'Reply-Verified', 'verify-pill verified'));
+    else if (lead.mxValid || lead.emailStatus === 'mx_valid') stGroup.append(create('span', 'MX Valid', 'verify-pill verified'));
+    else if (lead.emailStatus === 'bounced' || lead.classification === 'bounced') stGroup.append(create('span', 'Bounced', 'verify-pill bounced'));
+    if (lead.jobChangeAlert) stGroup.append(create('span', 'Job Change Alert', 'verify-pill bounced'));
     if (lead.aiBrief) {
       const aiPill = create('span', '', 'pill');
       aiPill.append(iconEl('sparkles', 12), document.createTextNode('AI Pitch'));
-      tdStatus.append(aiPill);
+      stGroup.append(aiPill);
     }
+    tdStatus.append(stGroup);
 
     const tdPlat = create('td');
     const platWrap = create('div', '', 'actions');
@@ -2735,6 +2870,7 @@ function renderLeads() {
     actGroup.append(
       button('View', () => openBusinessPage(lead), 'btn-soft'),
       button('Email', () => compose(lead)),
+      button('Call', () => openColdCallCockpit(lead), 'btn-soft'),
       button('Edit', () => editLead(lead), true),
       button('Delete', () => deleteLead(lead), 'danger')
     );
@@ -2872,6 +3008,7 @@ function renderBusinessPage() {
     );
   }
   queueRight.append(
+    btnWithIcon('phone', 'Call & Script', () => openColdCallCockpit(lead), 'btn-soft'),
     btnWithIcon('mail', 'Draft Email', () => compose(lead)),
     button('Delete', () => deleteLead(lead), 'danger')
   );
@@ -3034,8 +3171,53 @@ function renderBusinessPage() {
       return h;
     };
 
+    // AI Lead Score, Buyer Intent & Contact Verification Banner inside Dossier Overview
+    const { pill: dossierScorePill, scoreObj: dScore } = makeLeadScorePill(lead);
+    const scoreBanner = create('article', '', 'surface dossier-card stack');
+    scoreBanner.style.marginBottom = '16px';
+    const sbHead = makeCardHead('trendingUp', 'AI Lead Score, Buyer-Intent Signals & Deliverability', '', dossierScorePill);
+    const sbPills = create('div', '', 'actions');
+    sbPills.append(
+      create('span', `ICP Fit: ${dScore.breakdown.icpFit}/30`, 'pill neutral'),
+      create('span', `Urgency: ${dScore.breakdown.painUrgency}/30`, 'pill neutral'),
+      create('span', `Intent Surge: ${dScore.intent.surgeScore}/100 (${dScore.intent.surgeLevel})`, 'intent-pill'),
+      create('span', `Reachability: ${dScore.breakdown.reachability}/15`, 'pill neutral')
+    );
+    if (lead.roleTitle) sbPills.append(create('span', `Role: ${lead.roleTitle}`, 'pill'));
+    if (lead.jobChangeAlert) sbPills.append(create('span', `Job Change: ${lead.jobChangeAlert}`, 'verify-pill bounced'));
+    for (const sigItem of dScore.intent.signals) {
+      sbPills.append(create('span', sigItem.label, 'intent-pill'));
+    }
+    const sbActs = create('div', '', 'actions');
+    if (lead.email) {
+      const verBadge = lead.emailStatus === 'verified_active'
+        ? create('span', 'Reply-Verified Active Email', 'verify-pill verified')
+        : lead.mxValid
+          ? create('span', `MX Verified (${lead.mxHost || 'Valid Mail Server'})`, 'verify-pill verified')
+          : lead.emailStatus === 'bounced'
+            ? create('span', 'Bounced / Invalid Email', 'verify-pill bounced')
+            : create('span', 'Email Unverified', 'pill neutral');
+      sbActs.append(verBadge);
+      sbActs.append(btnWithIcon('shieldCheck', 'Verify Email MX', async e => {
+        const b = e.currentTarget; b.disabled = true;
+        try {
+          const v = await api('/api/b2b/verify-email', { email: lead.email, website: lead.website, name: lead.name });
+          lead.mxValid = Boolean(v.mxValid);
+          lead.mxHost = v.mxHost || '';
+          lead.emailStatus = v.status || '';
+          persist();
+          renderBusinessPage();
+          report(v.mxValid ? `Verified live MX mail server (${v.mxHost}) for ${lead.email}!` : `Warning: No valid MX record found for ${lead.email}.`, !v.mxValid);
+        } catch (err) { report(err.message, true); }
+        finally { b.disabled = false; }
+      }, 'btn-soft', 13));
+    }
+    sbActs.append(btnWithIcon('phone', 'Open Cold Call Script & Battlecards', () => openColdCallCockpit(lead), 'btn-soft', 13));
+    scoreBanner.append(sbHead, sbPills, sbActs);
+
     // Figma 3-Column Overview Grid (Company Overview | Website Insights | AI Lead Intelligence)
     const ov3 = create('div', '', 'dossier-overview-grid');
+    contentWrap.append(scoreBanner);
 
     const ovCard = create('article', '', 'surface dossier-card');
     ovCard.append(makeCardHead('building', 'Company Overview'));
@@ -4122,14 +4304,232 @@ function editTemplateModal(tpl = null) {
   show(tpl ? `Edit Template: ${tpl.name}` : 'New Email Template', form);
 }
 
+function enrollLeadsIntoSequence(seqId, targetLeads) {
+  if (!Array.isArray(settings.sequences)) settings.sequences = [];
+  let added = 0;
+  for (const l of targetLeads) {
+    if (!l?.id) continue;
+    if (settings.sequences.some(e => e.leadId === l.id && e.seqId === seqId && e.status === 'active')) continue;
+    settings.sequences.unshift({
+      id: crypto.randomUUID(),
+      seqId,
+      leadId: l.id,
+      currentStep: 1,
+      status: 'active',
+      enrolledAt: Date.now(),
+      nextDueAt: Date.now()
+    });
+    added++;
+  }
+  if (added > 0) persist();
+  return added;
+}
+
+function advanceSequenceEnrollment(enrollment, seq) {
+  const nextStepNum = (enrollment.currentStep || 1) + 1;
+  const nextStepObj = seq.steps.find(s => s.step === nextStepNum);
+  const prevStepObj = seq.steps.find(s => s.step === enrollment.currentStep);
+  if (!nextStepObj) {
+    enrollment.status = 'completed';
+    enrollment.completedAt = Date.now();
+  } else {
+    const dayDiff = Math.max(1, (nextStepObj.dayOffset || nextStepNum) - (prevStepObj?.dayOffset || 0));
+    enrollment.currentStep = nextStepNum;
+    enrollment.nextDueAt = Date.now() + dayDiff * 86400000;
+  }
+  persist();
+}
+
 function renderBroadcast() {
   const container = $('#broadcast-content');
   if (!container) return;
 
   const top = create('div', '', 'heading section-title');
   const titleWrap = create('div');
-  titleWrap.append(create('h1', 'Email Broadcast'), create('p', 'Manage your email template cards and send personalised 1-to-1 Gmail campaigns.'));
-  top.append(titleWrap, btnWithIcon('plus', 'New Template', () => editTemplateModal(null)));
+  titleWrap.append(
+    create('h1', 'Multichannel Campaigns, Sequences & Cold Calls'),
+    create('p', 'Combine personalized cold emails, cold calls with battlecards, and social touchpoints to book up to 24% more meetings.')
+  );
+  const topActs = create('div', '', 'actions');
+  topActs.append(
+    btnWithIcon('search', 'Build List in B2B DB', () => {
+      discoverMode = 'b2b';
+      location.hash = '#discover';
+      syncDiscoverModeUi();
+    }, 'btn-soft'),
+    btnWithIcon('plus', 'New Email Template', () => editTemplateModal(null))
+  );
+  top.append(titleWrap, topActs);
+
+  const viewTabs = create('div', '', 'seq-tabs');
+  for (const [vKey, ico, lbl] of [
+    ['sequences', 'layers', '5 Multichannel Sequences (Email + Call + DM)'],
+    ['broadcast', 'send', '1-Click Email Broadcast'],
+    ['playbook', 'sparkles', 'Cold Email & Cold Call Playbook']
+  ]) {
+    const b = btnWithIcon(ico, lbl, () => { campaignView = vKey; renderBroadcast(); }, campaignView === vKey ? '' : 'btn-soft', 14);
+    viewTabs.append(b);
+  }
+
+  if (campaignView === 'sequences') {
+    const split = create('div', '', 'broadcast-grid');
+
+    // Left: 5 Pre-Built Multichannel Sequences
+    const seqCatalogCard = create('article', '', 'surface card-pad stack');
+    seqCatalogCard.append(create('h2', '5 Proven Multichannel Sequences'), create('p', 'Select a sequence, choose a target audience or folder, and enroll prospects.', 'small'));
+    const currentSeq = SALES_SEQUENCES_CATALOG.find(s => s.id === selectedSeqId) || SALES_SEQUENCES_CATALOG[0];
+    selectedSeqId = currentSeq.id;
+
+    for (const seq of SALES_SEQUENCES_CATALOG) {
+      const active = seq.id === selectedSeqId;
+      const card = create('div', '', 'tpl-card' + (active ? ' active' : ''));
+      card.onclick = () => { selectedSeqId = seq.id; renderBroadcast(); };
+      const h = create('div', '', 'heading');
+      h.style.margin = '0 0 6px';
+      h.append(create('strong', seq.name), create('span', seq.badge, 'pill'));
+      card.append(h, create('p', seq.targetFit, 'small'));
+      const stepsWrap = create('div', '', 'stack');
+      stepsWrap.style.gap = '6px';
+      if (active) {
+        for (const st of seq.steps) {
+          const sr = create('div', '', 'seq-step-row');
+          sr.append(
+            create('span', String(st.step), 'seq-step-num'),
+            create('div', `Day ${st.dayOffset} · [${st.channel.toUpperCase()}] ${st.title}`)
+          );
+          stepsWrap.append(sr);
+        }
+        card.append(stepsWrap);
+      }
+      seqCatalogCard.append(card);
+    }
+
+    // Right: Enroll Leads + Execute Due Multichannel Touchpoints
+    const rightCol = create('div', '', 'stack');
+    const enrollCard = create('article', '', 'surface card-pad stack');
+    enrollCard.append(create('h2', `Enroll Leads in "${currentSeq.name}"`));
+
+    const hotLeads = leads.filter(l => scoreLead(l, settings, getUserTierLevel()).score >= 68 && l.classification !== 'bounced' && l.classification !== 'unsubscribe');
+    const allContactable = leads.filter(l => (l.email || l.phone) && l.classification !== 'bounced' && l.classification !== 'unsubscribe');
+    const folderNames = [...new Set(leads.map(l => (l.folder || '').trim()).filter(Boolean))];
+    const audOpts = {
+      hot: `Hot & Warm Leads — AI Score 68+ (${hotLeads.length})`,
+      all_contactable: `All Contactable Leads — Email or Phone (${allContactable.length})`,
+      ...Object.fromEntries(folderNames.map(f => [`folder:${f}`, `Folder: ${f} (${leads.filter(l => (l.folder || '').trim() === f).length})`]))
+    };
+    const audSel = selectField('Target Prospect List', 'seqAud', audOpts, 'hot');
+    const enrollBtn = btnWithIcon('zap', 'Enroll Prospects into Sequence', () => {
+      if (getUserTierLevel() < 3 && !requireTier(3, 'Multichannel Automated & Call Sequences', 'Launch multi-step Email + Cold Call + Social DM sequences on Gold (Pro) and above.')) return;
+      const val = audSel.lastChild.value;
+      const chosen = val === 'hot'
+        ? hotLeads
+        : val === 'all_contactable'
+          ? allContactable
+          : leads.filter(l => (l.folder || '').trim() === val.slice(7));
+      if (!chosen.length) { report('No eligible leads in the selected list.', true); return; }
+      const count = enrollLeadsIntoSequence(currentSeq.id, chosen);
+      renderBroadcast();
+      report(count ? `Enrolled ${count} prospect(s) into "${currentSeq.name}"!` : 'Selected prospects are already active in this sequence.');
+    });
+    enrollCard.append(audSel, enrollBtn);
+
+    // Active Touchpoint Execution Queue
+    const queueCard = create('article', '', 'surface card-pad stack');
+    const activeEnrollments = (settings.sequences || []).filter(e => e.status === 'active');
+    queueCard.append(
+      create('h2', `Active Touchpoint Queue (${activeEnrollments.length})`),
+      create('p', 'Execute email, phone call, and DM steps. Sequences automatically pause when a lead replies or bounces.', 'small')
+    );
+    if (activeEnrollments.length) {
+      const qWrap = create('div', '', 'stack');
+      for (const enr of activeEnrollments.slice(0, 25)) {
+        const lead = leads.find(l => l.id === enr.leadId);
+        const seq = SALES_SEQUENCES_CATALOG.find(s => s.id === enr.seqId) || SALES_SEQUENCES_CATALOG[0];
+        if (!lead) continue;
+        if (lead.replied || ['interested', 'bounced', 'unsubscribe', 'declined'].includes(lead.classification)) {
+          enr.status = 'paused_outcome';
+          continue;
+        }
+        const stepObj = seq.steps.find(s => s.step === enr.currentStep) || seq.steps[0];
+        const row = create('div', '', 'seq-step-row');
+        row.style.justifyContent = 'space-between';
+        row.style.alignItems = 'center';
+        const info = create('div');
+        info.append(
+          create('strong', `${lead.name} — Step ${stepObj.step}/${seq.steps.length}: ${stepObj.title}`),
+          create('div', `${seq.name} · Channel: ${stepObj.channel.toUpperCase()} · ${lead.email || lead.phone || 'No direct contact'}`, 'small')
+        );
+        const acts = create('div', '', 'actions');
+        if (stepObj.channel === 'email') {
+          acts.append(btnWithIcon('mail', 'Send Email', () => {
+            compose(lead, {
+              subject: interpolateTemplate(stepObj.subject || '', lead),
+              body: interpolateTemplate(stepObj.body || '', lead)
+            });
+            advanceSequenceEnrollment(enr, seq);
+          }, 'btn-soft', 13));
+        } else if (stepObj.channel === 'call') {
+          acts.append(btnWithIcon('phone', 'Call & Script', () => {
+            openColdCallCockpit(lead, () => {
+              advanceSequenceEnrollment(enr, seq);
+              renderBroadcast();
+            });
+          }, '', 13));
+        } else {
+          acts.append(btnWithIcon('copy', 'Copy DM & Complete', async () => {
+            try { await navigator.clipboard.writeText(interpolateTemplate(stepObj.body || '', lead)); } catch {}
+            advanceSequenceEnrollment(enr, seq);
+            renderBroadcast();
+            report(`Copied DM message for ${lead.name} & advanced sequence!`);
+          }, 'btn-soft', 13));
+        }
+        acts.append(button('Skip', () => { advanceSequenceEnrollment(enr, seq); renderBroadcast(); }, true));
+        row.append(info, acts);
+        qWrap.append(row);
+      }
+      queueCard.append(qWrap);
+    } else {
+      queueCard.append(empty('layers', 'No active sequence touchpoints yet', 'Enroll a folder or your Hot AI-Scored leads above to start booking meetings.'));
+    }
+
+    rightCol.append(enrollCard, queueCard);
+    split.append(seqCatalogCard, rightCol);
+    container.replaceChildren(top, viewTabs, split);
+    return;
+  }
+
+  if (campaignView === 'playbook') {
+    const sampleLead = leads[0] || { name: 'Bright Smile Dental', city: 'Austin', industry: 'Dentists', searchRank: 26 };
+    const pb = generateColdCallPlaybook(sampleLead, settings);
+    const wrap = create('div', '', 'stack');
+    const tipsGrid = create('div', '', 'playbook-strip');
+    for (const tip of STARTER_LEADGEN_TIPS) {
+      const c = create('article', '', 'playbook-card');
+      c.append(create('h3', tip.title), create('p', tip.summary));
+      tipsGrid.append(c);
+    }
+    const callGuide = create('article', '', 'surface card-pad stack');
+    callGuide.append(
+      create('h2', `Sample Cold Calling Script (Previewing: ${sampleLead.name})`),
+      create('p', 'Open any lead\'s Dossier or Sequence step and click "Call & Script" to generate a live script customized to their exact audit findings.', 'small')
+    );
+    const sBox = create('div', '', 'call-script-box');
+    for (const [k, v] of [['Opener', pb.opener], ['Observation Hook', pb.hook], ['Discovery Question', pb.qualifyQuestion], ['10-Min Meeting Close', pb.closeCta]]) {
+      const step = create('div', '', 'call-script-step');
+      step.append(create('small', k), create('div', v));
+      sBox.append(step);
+    }
+    const bGrid = create('div', '', 'battlecard-grid');
+    for (const ob of pb.objections) {
+      const bc = create('div', '', 'battlecard');
+      bc.append(create('strong', ob.objection), create('div', ob.response));
+      bGrid.append(bc);
+    }
+    callGuide.append(sBox, bGrid);
+    wrap.append(tipsGrid, callGuide);
+    container.replaceChildren(top, viewTabs, wrap);
+    return;
+  }
 
   const grid = create('div', '', 'broadcast-grid');
 
@@ -4295,7 +4695,7 @@ function renderBroadcast() {
 
   rightCard.append(tplSelect, audSelect, subjectInput, bodyInput, broadcastAtts.el, progressText, sendBtn);
   grid.append(leftCard, rightCard);
-  container.replaceChildren(top, grid);
+  container.replaceChildren(top, viewTabs, grid);
 }
 
 /* ---------------- SPLIT-PANE INBOX (Grouped by Email Address — Unified Chat History) ---------------- */
@@ -4789,8 +5189,29 @@ async function syncThread(lead, conversation) {
   messages.set(key, thread);
   const incoming = thread.filter(message => !message.sent);
   const seen = new Set(conversation.seen || []);
+  const hasBounce = incoming.some(m => m.kind === 'bounce');
+  if (hasBounce) {
+    lead.emailStatus = 'bounced';
+    lead.classification ||= 'bounced';
+    if (Array.isArray(settings.sequences)) {
+      for (const enr of settings.sequences) if (enr.leadId === lead.id) enr.status = 'bounced_stopped';
+    }
+  }
   if (incoming.some(message => !seen.has(message.id))) {
     const newestReply = incoming.filter(message => !seen.has(message.id)).at(-1) || incoming.at(-1);
+    if (newestReply?.kind === 'reply') {
+      lead.emailStatus = 'verified_active';
+    }
+    if (newestReply?.signatureMeta) {
+      if (newestReply.signatureMeta.roleTitle && !lead.roleTitle) lead.roleTitle = newestReply.signatureMeta.roleTitle;
+      if (newestReply.signatureMeta.businessPhone && !lead.phone) lead.phone = newestReply.signatureMeta.businessPhone;
+      if (newestReply.signatureMeta.jobChangeDetected) {
+        lead.jobChangeAlert = newestReply.signatureMeta.jobChangeSnippet || 'Contact changed jobs';
+      }
+    }
+    if (Array.isArray(settings.sequences)) {
+      for (const enr of settings.sequences) if (enr.leadId === lead.id && enr.status === 'active') enr.status = 'replied_paused';
+    }
     lead.replied = true;
     lead.due = '';
     conversation.seen = incoming.map(message => message.id);
@@ -5373,7 +5794,8 @@ function renderSettings() {
         catch (e) { btn.disabled = false; btn.replaceChildren(iconEl('mail', 15), document.createTextNode('Connect Gmail')); report(e.message, true); }
       });
       const copyUriBtn = btnWithIcon('copy', 'Copy Redirect URI', async e => {
-        try { await navigator.clipboard.writeText(expectedUri); e.currentTarget.textContent = 'Copied!'; } catch {}
+        const copyBtn = e.currentTarget;
+        try { await navigator.clipboard.writeText(expectedUri); if (copyBtn) copyBtn.textContent = 'Copied!'; } catch {}
       }, 'btn-soft');
       gmailCard.append(
         kvItem('OAuth Client ID', account.clientId || 'Configure GOOGLE_CLIENT_ID in .env'),
@@ -5404,7 +5826,86 @@ function renderSettings() {
       )
     );
 
-    panel.append(gmailCard, sbCard);
+    // 3. Website Visitor Tracking Pixel (/pixel.js)
+    const pixelCard = create('article', '', 'surface card-pad stack');
+    const visitors = Array.isArray(settings.visitorFeed) ? settings.visitorFeed : [];
+    pixelCard.append(cardHead(
+      'eye',
+      'amber',
+      'Website Visitor Tracking Pixel',
+      'Identify companies and outreach prospects visiting your agency or portfolio website in real time.',
+      create('span', `${visitors.length} tracked visit(s)`, 'pill')
+    ));
+    const pixelSnippet = `<script src="${location.origin}/pixel.js" data-ws="${currentUser?.id || 'default'}" async></script>`;
+    const codeEl = create('div', pixelSnippet, 'pixel-code-box');
+    pixelCard.append(
+      codeEl,
+      actionRow(
+        'Install on Your Website (<head>)',
+        'Automatically reveals corporate visitor networks and exact outreach prospects who click your audit/portfolio links (?jh_lid=<leadId>).',
+        btnWithIcon('copy', 'Copy Pixel Snippet', async () => {
+          try { await navigator.clipboard.writeText(pixelSnippet); report('Copied Website Visitor Pixel snippet!'); } catch {}
+        }, 'btn-soft')
+      )
+    );
+    if (visitors.length) {
+      const vList = create('div', '', 'stack');
+      for (const v of visitors.slice(0, 8)) {
+        vList.append(actionRow(
+          `${v.companyName}${v.location ? ` (${v.location})` : ''} · ${v.matchKind}`,
+          `Viewed ${v.pageUrl || '/'} · ${new Date(v.time).toLocaleString()}`,
+          button('Add / View Lead', () => {
+            const existing = v.leadId ? leads.find(l => l.id === v.leadId) : leads.find(l => l.name === v.companyName);
+            if (existing) { openBusinessPage(existing); return; }
+            const created = {
+              id: crypto.randomUUID(),
+              savedAt: Date.now(),
+              folder: 'Website Visitors',
+              name: v.companyName,
+              industry: 'Website Visitor',
+              city: v.location || 'Online',
+              website: v.companyDomain ? `https://${v.companyDomain}` : '',
+              visitorHits: [{ pageUrl: v.pageUrl, time: v.time }],
+              threads: []
+            };
+            leads.unshift(created);
+            persist();
+            openBusinessPage(created);
+          }, 'btn-soft')
+        ));
+      }
+      pixelCard.append(vList);
+    }
+
+    // 4. Optional Twilio Cold-Call Click-to-Dial Bridge
+    const twCfg = settings.twilioConfig || { accountSid: '', authToken: '', fromNumber: '', agentPhone: '' };
+    const twilioCard = create('article', '', 'surface card-pad stack');
+    twilioCard.append(cardHead(
+      'phone',
+      '',
+      'Cold Calling & Optional Twilio Dialer Bridge',
+      '1-Click Device/Softphone dialing works out-of-the-box with zero setup. Optionally add Twilio credentials below for local caller-ID bridge dialing.',
+      create('span', twCfg.accountSid ? 'Twilio Configured' : 'Device Dial Active', 'pill neutral')
+    ));
+    const twGrid = create('div', '', 'grid-2');
+    const twSid = field('Twilio Account SID', 'twSid', twCfg.accountSid || '', { placeholder: 'ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' });
+    const twTok = field('Twilio Auth Token', 'twTok', twCfg.authToken || '', { type: 'password', placeholder: '••••••••••••••••' });
+    const twFrom = field('Twilio Local Caller ID Number', 'twFrom', twCfg.fromNumber || '', { placeholder: '+14155550100' });
+    const twAgent = field('Your Phone Number (Rings You First)', 'twAgent', twCfg.agentPhone || '', { placeholder: '+2348000000000 or +1...' });
+    const syncTwilio = () => {
+      settings.twilioConfig = {
+        accountSid: twSid.lastChild.value.trim(),
+        authToken: twTok.lastChild.value.trim(),
+        fromNumber: twFrom.lastChild.value.trim(),
+        agentPhone: twAgent.lastChild.value.trim()
+      };
+      autoSaveSettings();
+    };
+    for (const f of [twSid, twTok, twFrom, twAgent]) f.lastChild.onchange = syncTwilio;
+    twGrid.append(twSid, twTok, twFrom, twAgent);
+    twilioCard.append(twGrid);
+
+    panel.append(gmailCard, sbCard, pixelCard, twilioCard);
   } else if (settingsTab === 'outreach') {
     // 1. Sender Identity Card
     const idCard = create('article', '', 'surface card-pad');
@@ -5558,7 +6059,53 @@ function renderSettings() {
       }, true))
     );
 
-    panel.append(scraperCard, dataCard, toolsCard);
+    // Buyer-Intent Surge & Bombora CSV Importer
+    const intentCard = create('article', '', 'surface card-pad stack');
+    intentCard.append(cardHead(
+      'trendingUp',
+      'amber',
+      'Buyer-Intent Signals (Bombora & External Intent Import)',
+      'Upload a Bombora Company Surge CSV (columns: Company, Domain, Topic, Surge Score) to boost AI Lead Scores and prioritize surging accounts.'
+    ));
+    intentCard.append(
+      actionRow(
+        'Import Bombora / Intent CSV',
+        'Enriches both your Saved Leads and the Job Hunta B2B Contact Database with Surge Topics.',
+        btnWithIcon('plus', 'Upload Intent CSV', () => {
+          const inp = document.createElement('input');
+          inp.type = 'file';
+          inp.accept = '.csv,text/csv';
+          inp.onchange = async () => {
+            const file = inp.files?.[0];
+            if (!file) return;
+            const text = await file.text();
+            const lines = text.split(/\r?\n/).filter(Boolean);
+            if (lines.length < 2) { report('CSV needs a header row and at least 1 intent record.', true); return; }
+            const hdr = lines[0].split(',').map(h => h.replace(/^"|"$/g, '').trim().toLowerCase());
+            const domIdx = hdr.findIndex(h => /domain|website|url/.test(h));
+            const nameIdx = hdr.findIndex(h => /company|name|business/.test(h));
+            const topIdx = hdr.findIndex(h => /topic|intent|category/.test(h));
+            const scIdx = hdr.findIndex(h => /score|surge/.test(h));
+            const signals = lines.slice(1, 350).map(ln => {
+              const cols = ln.split(',').map(c => c.replace(/^"|"$/g, '').trim());
+              return {
+                domain: domIdx >= 0 ? cols[domIdx] : '',
+                companyName: nameIdx >= 0 ? cols[nameIdx] : '',
+                topic: topIdx >= 0 ? cols[topIdx] : 'Bombora Company Surge',
+                surgeScore: scIdx >= 0 ? Number(cols[scIdx]) || 80 : 80
+              };
+            }).filter(r => r.domain || r.companyName);
+            try {
+              const res = await api('/api/intent/ingest', { signals });
+              report(`Imported ${res.indexedCompanies} intent records (${res.enrichedLeads} saved leads boosted)!`);
+            } catch (err) { report(err.message, true); }
+          };
+          inp.click();
+        }, 'btn-soft')
+      )
+    );
+
+    panel.append(scraperCard, intentCard, dataCard, toolsCard);
   } else if (settingsTab === 'account') {
     const tierLabel = currentUser?.usage?.label || 'Basic';
     const accCard = create('article', '', 'surface card-pad');
@@ -6378,8 +6925,222 @@ window.addEventListener('beforeunload', () => {
   }
 });
 
+function syncDiscoverModeUi() {
+  const isB2b = discoverMode === 'b2b';
+  for (const btn of document.querySelectorAll('#discover-mode-toggle .mode-pill')) {
+    btn.classList.toggle('active', btn.dataset.mode === discoverMode);
+  }
+  if ($('#discover-live-wrap')) $('#discover-live-wrap').hidden = isB2b;
+  if ($('#b2b-hero-copy')) $('#b2b-hero-copy').hidden = !isB2b;
+  if ($('#inspect-url')) $('#inspect-url').hidden = isB2b;
+  if ($('#b2b-builder-panel')) $('#b2b-builder-panel').hidden = !isB2b;
+  const resultsPanel = document.querySelector('#discover .results-panel');
+  if (resultsPanel) resultsPanel.hidden = isB2b;
+  if (isB2b) renderB2bBuilderPanel();
+}
+
+function renderPlaybookStrip() {
+  const strip = $('#leadgen-playbook-strip');
+  if (!strip) return;
+  const cards = STARTER_LEADGEN_TIPS.map(tip => {
+    const c = create('article', '', 'playbook-card');
+    const body = create('div', '', 'stack');
+    body.style.gap = '4px';
+    body.append(create('h3', tip.title), create('p', tip.summary));
+    const act = button(tip.ctaLabel + ' →', () => {
+      if (tip.targetAction === 'b2b_db') {
+        discoverMode = 'b2b';
+        syncDiscoverModeUi();
+      } else if (tip.targetAction === 'sequences') {
+        campaignView = 'sequences';
+        location.hash = '#broadcast';
+      } else {
+        campaignView = 'playbook';
+        location.hash = '#broadcast';
+      }
+    }, 'btn-soft');
+    act.style.alignSelf = 'flex-start';
+    c.append(body, act);
+    return c;
+  });
+  strip.replaceChildren(...cards);
+}
+
+async function runB2bDatabaseSearch(filters = {}) {
+  if (b2bLoading) return;
+  b2bLoading = true;
+  renderB2bBuilderPanel();
+  try {
+    const res = await api('/api/b2b/search', filters);
+    b2bResults = Array.isArray(res.items) ? res.items : [];
+    b2bTotalIndexed = Number(res.totalIndexed) || 0;
+    b2bSelectedIds.clear();
+  } catch (err) {
+    report(err.message, true);
+  } finally {
+    b2bLoading = false;
+    renderB2bBuilderPanel();
+  }
+}
+
+function renderB2bBuilderPanel() {
+  const panel = $('#b2b-builder-panel');
+  if (!panel) return;
+
+  const head = create('div', '', 'heading');
+  head.style.margin = '0';
+  head.append(
+    create('h2', `List Builder — B2B Contact & Tech Index (${b2bTotalIndexed || 'Auto-Indexed'} Companies)`),
+    create('span', `Plan Cap: ${getActiveTier().level >= 5 ? 'Unlimited' : ({ 1: 15, 2: 100, 3: 500, 4: 2500 }[getActiveTier().level] || 15)} records / query`, 'pill')
+  );
+
+  const form = create('form', '', 'stack');
+  const fGrid = create('div', '', 'b2b-filter-grid');
+  const fQuery = field('Company, Domain or Role', 'q', panel.dataset.q || '', { placeholder: 'e.g. dental, glow, founder' });
+  const fInd = field('Industry', 'ind', panel.dataset.ind || '', { placeholder: 'e.g. Skincare, Dentists' });
+  const fCity = field('City or Country', 'city', panel.dataset.city || '', { placeholder: 'e.g. New York, Lagos, London' });
+  const fTech = field('Installed Tech Stack', 'tech', panel.dataset.tech || '', { placeholder: 'e.g. Shopify, Klaviyo, WordPress' });
+  fGrid.append(fQuery, fInd, fCity, fTech);
+
+  const checksRow = create('div', '', 'b2b-checks-row');
+  const leftChecks = create('div', '', 'actions');
+  const mkCheck = (lbl, key) => {
+    const l = create('label', '', 'b2b-check');
+    const c = create('input');
+    c.type = 'checkbox';
+    c.checked = panel.dataset[key] === '1';
+    l.append(c, document.createTextNode(lbl));
+    return { wrap: l, input: c };
+  };
+  const chkVer = mkCheck('Verified / Active Email Only', 'ver');
+  const chkPhone = mkCheck('Has Direct Phone', 'ph');
+  const chkIntent = mkCheck('Buyer-Intent Surge (40+)', 'int');
+  const minScoreSel = create('select', '', 'inline-select');
+  minScoreSel.append(new Option('Min AI Score: Any', '0'), new Option('AI Score 50+ (Qualified)', '50'), new Option('AI Score 68+ (Warm)', '68'), new Option('AI Score 82+ (Hot A+)', '82'));
+  minScoreSel.value = panel.dataset.minScore || '0';
+  leftChecks.append(chkVer.wrap, chkPhone.wrap, chkIntent.wrap, minScoreSel);
+
+  const searchDbBtn = btnWithIcon('search', b2bLoading ? 'Searching B2B Index…' : 'Search B2B Database', null);
+  searchDbBtn.type = 'submit';
+  searchDbBtn.disabled = b2bLoading;
+  checksRow.append(leftChecks, searchDbBtn);
+
+  form.append(fGrid, checksRow);
+  form.onsubmit = e => {
+    e.preventDefault();
+    panel.dataset.q = fQuery.lastChild.value.trim();
+    panel.dataset.ind = fInd.lastChild.value.trim();
+    panel.dataset.city = fCity.lastChild.value.trim();
+    panel.dataset.tech = fTech.lastChild.value.trim();
+    panel.dataset.ver = chkVer.input.checked ? '1' : '';
+    panel.dataset.ph = chkPhone.input.checked ? '1' : '';
+    panel.dataset.int = chkIntent.input.checked ? '1' : '';
+    panel.dataset.minScore = minScoreSel.value;
+    runB2bDatabaseSearch({
+      query: panel.dataset.q,
+      industry: panel.dataset.ind,
+      city: panel.dataset.city,
+      tech: panel.dataset.tech,
+      verifiedOnly: chkVer.input.checked,
+      hasPhone: chkPhone.input.checked,
+      intentOnly: chkIntent.input.checked,
+      minScore: Number(minScoreSel.value) || 0
+    });
+  };
+
+  const resultsBox = create('div', '', 'stack');
+  if (b2bResults.length) {
+    const bulkBar = create('div', '', 'promo-redeem-bar');
+    const folderIn = create('input');
+    folderIn.placeholder = 'Target List / Folder name…';
+    folderIn.value = panel.dataset.ind ? `B2B List · ${panel.dataset.ind}` : 'B2B Targeted List';
+    folderIn.style.maxWidth = '240px';
+    const saveListBtn = btnWithIcon('plus', `Add ${b2bSelectedIds.size || b2bResults.length} to List & Open Sequences`, () => {
+      const chosen = b2bSelectedIds.size ? b2bResults.filter(r => b2bSelectedIds.has(r.id)) : b2bResults;
+      const folder = folderIn.value.trim() || 'B2B Targeted List';
+      let added = 0;
+      for (const item of chosen) {
+        if (upsertLeadIntoFolder({ ...item, savedAt: Date.now(), threads: [] }, folder)) added++;
+      }
+      persist();
+      selectedLeadFolder = folder;
+      report(`Saved ${chosen.length} B2B contacts into folder "${folder}"!`);
+      location.hash = '#leads';
+    });
+    bulkBar.append(create('strong', `${b2bResults.length} matching B2B companies ready for list building`), folderIn, saveListBtn);
+    resultsBox.append(bulkBar);
+
+    const tWrap = create('div', '', 'data-table-wrap');
+    const tbl = create('table', '', 'data-table');
+    tbl.innerHTML = '<thead><tr><th>Select</th><th>Company &amp; Role</th><th>AI Score &amp; Intent</th><th>Tech Stack</th><th>Verified Contact</th><th>Action</th></tr></thead>';
+    const tb = create('tbody');
+    for (const item of b2bResults.slice(0, 60)) {
+      const tr = create('tr');
+      const tdChk = create('td');
+      const cb = create('input');
+      cb.type = 'checkbox';
+      cb.checked = b2bSelectedIds.has(item.id);
+      cb.onchange = () => {
+        if (cb.checked) b2bSelectedIds.add(item.id);
+        else b2bSelectedIds.delete(item.id);
+      };
+      tdChk.append(cb);
+
+      const tdCo = create('td');
+      tdCo.append(
+        create('strong', item.name),
+        create('div', [item.industry, item.city, item.roleTitle].filter(Boolean).join(' · ') || 'Indexed Business', 'small')
+      );
+
+      const tdSc = create('td');
+      const { pill } = makeLeadScorePill(item);
+      const scGroup = create('div', '', 'actions');
+      scGroup.append(pill);
+      if (item.aiScore?.intent?.surgeLevel !== 'Baseline') {
+        scGroup.append(create('span', item.aiScore.intent.surgeLevel, 'intent-pill'));
+      }
+      tdSc.append(scGroup);
+
+      const tdTech = create('td', [item.platform !== 'Custom / Website' ? item.platform : '', ...(item.techStack || []).slice(0, 3)].filter(Boolean).join(', ') || '—');
+
+      const tdCon = create('td');
+      tdCon.append(
+        create('div', item.email || 'No email'),
+        create('small', [item.emailStatus === 'verified_active' ? 'Reply-Verified' : item.mxValid ? 'MX Valid' : '', item.phone].filter(Boolean).join(' · '))
+      );
+
+      const tdAct = create('td');
+      tdAct.append(button('Save & Open', () => openBusinessPage(item), 'btn-soft'));
+      tr.append(tdChk, tdCo, tdSc, tdTech, tdCon, tdAct);
+      tb.append(tr);
+    }
+    tbl.append(tb);
+    tWrap.append(tbl);
+    resultsBox.append(tWrap);
+  } else if (!panel.dataset.autoLoaded && currentUser) {
+    panel.dataset.autoLoaded = '1';
+    runB2bDatabaseSearch({});
+  } else if (!b2bLoading) {
+    resultsBox.append(empty('database', 'No matching B2B companies', 'Broaden your filters or run a Live Web Omnichannel search to index new businesses automatically.'));
+  }
+
+  panel.replaceChildren(head, form, resultsBox);
+}
+
 function initDiscoverControls() {
+  const modeToggle = $('#discover-mode-toggle');
+  if (modeToggle && !modeToggle.dataset.wired) {
+    modeToggle.dataset.wired = '1';
+    for (const btn of modeToggle.querySelectorAll('.mode-pill')) {
+      btn.onclick = () => {
+        discoverMode = btn.dataset.mode || 'live';
+        syncDiscoverModeUi();
+      };
+    }
+  }
+  renderPlaybookStrip();
   renderDiscoverMetaBar();
+  syncDiscoverModeUi();
 }
 
 function renderDiscoverMetaBar() {

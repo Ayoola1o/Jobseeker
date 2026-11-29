@@ -23,10 +23,16 @@ import {
   getActivePersonaModules,
   filterAuditFindingsForPersona
 } from './public/audit.mjs';
+import {
+  extractSignatureDetails,
+  computeIntentSignals,
+  scoreLead,
+  SALES_SEQUENCES_CATALOG
+} from './public/intelligence.mjs';
 import { createServer } from 'node:http';
 import { randomBytes, randomUUID, createHash, createHmac, createCipheriv, createDecipheriv, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
-import { lookup } from 'node:dns/promises';
+import { lookup, resolveMx } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -184,6 +190,7 @@ try {
   if (saved && typeof saved === 'object') {
     if (Array.isArray(saved.users)) store.users = saved.users;
     if (saved.adminState && typeof saved.adminState === 'object') store.adminState = saved.adminState;
+    if (saved.b2bIndex && typeof saved.b2bIndex === 'object') store.b2bIndex = saved.b2bIndex;
     if (saved.workspaces && typeof saved.workspaces === 'object') {
       store.workspaces = saved.workspaces;
     } else if (Array.isArray(saved.leads) || saved.settings) {
@@ -834,6 +841,9 @@ async function loadFromSupabase(userId = 'default') {
           savedSearches: normalizeSavedSearches(row.settings.savedSearches),
           leadProfiles: normalizeLeadProfiles(row.settings.leadProfiles),
           defaultFollowUpDays: Number(row.settings.defaultFollowUpDays) || 4,
+          visitorFeed: Array.isArray(row.settings.visitorFeed) ? row.settings.visitorFeed.slice(0, 150) : [],
+          sequences: Array.isArray(row.settings.sequences) ? row.settings.sequences.slice(0, 100) : [],
+          twilioConfig: row.settings.twilioConfig && typeof row.settings.twilioConfig === 'object' ? row.settings.twilioConfig : null,
           templates: Array.isArray(row.settings.templates) && row.settings.templates.length
             ? row.settings.templates
             : defaultTemplates
@@ -1044,8 +1054,217 @@ async function ensureSuperAdminAccount() {
   }
 }
 
+const SYSTEM_B2B_INDEX_ID = '__b2b_index__';
+const mxCache = new Map();
+const ipOrgCache = new Map();
+
+export async function verifyEmailDomainMx(email = '') {
+  const clean = String(email || '').trim().toLowerCase();
+  if (!validEmail(clean)) return { validSyntax: false, mxValid: false, mxHost: '' };
+  const domain = clean.split('@')[1] || '';
+  if (!domain) return { validSyntax: false, mxValid: false, mxHost: '' };
+  const cached = mxCache.get(domain);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { validSyntax: true, mxValid: cached.mxValid, mxHost: cached.mxHost };
+  }
+  try {
+    const records = await Promise.race([
+      resolveMx(domain),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('mx_timeout')), 2800))
+    ]);
+    const sorted = Array.isArray(records) ? [...records].sort((a, b) => (a.priority || 0) - (b.priority || 0)) : [];
+    const mxValid = sorted.length > 0 && Boolean(sorted[0]?.exchange);
+    const mxHost = sorted[0]?.exchange || '';
+    mxCache.set(domain, { mxValid, mxHost, expiresAt: Date.now() + 6 * 3600 * 1000 });
+    return { validSyntax: true, mxValid, mxHost };
+  } catch {
+    mxCache.set(domain, { mxValid: false, mxHost: '', expiresAt: Date.now() + 1800 * 1000 });
+    return { validSyntax: true, mxValid: false, mxHost: '' };
+  }
+}
+
+function getB2bIndexMap() {
+  if (!store.b2bIndex || typeof store.b2bIndex !== 'object') {
+    store.b2bIndex = { companies: {} };
+  }
+  if (!store.b2bIndex.companies || typeof store.b2bIndex.companies !== 'object') {
+    store.b2bIndex.companies = {};
+  }
+  return store.b2bIndex.companies;
+}
+
+export function b2bRecordKey(item = {}) {
+  const u = publicWebsite(item.website || '');
+  const hostId = u ? websiteIdentity(u) : '';
+  if (hostId) return 'dom:' + hostId.toLowerCase();
+  const normName = String(item.name || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '');
+  const normCity = String(item.city || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '');
+  if (normName && normCity) return `loc:${normCity}:${normName}`;
+  if (normName) return `biz:${normName}`;
+  return '';
+}
+
+let b2bSaveTimer = null;
+async function loadB2bIndex() {
+  const companies = getB2bIndexMap();
+  if (!supabaseConfigured) return companies;
+  try {
+    const res = await fetch(`${supabaseUrl}/rest/v1/jobhunta_workspace?id=eq.${encodeURIComponent(SYSTEM_B2B_INDEX_ID)}&select=settings&limit=1`, {
+      headers: supabaseHeaders(),
+      signal: AbortSignal.timeout(7000)
+    });
+    if (res.ok) {
+      const rows = await res.json();
+      if (Array.isArray(rows) && rows[0]?.settings?.companies && typeof rows[0].settings.companies === 'object') {
+        store.b2bIndex = { companies: { ...rows[0].settings.companies, ...companies } };
+        return store.b2bIndex.companies;
+      }
+    }
+  } catch {}
+  return companies;
+}
+
+async function saveB2bIndex(immediate = false) {
+  const persistIndex = async () => {
+    const companies = getB2bIndexMap();
+    const entries = Object.entries(companies);
+    // Keep most recent 4,000 indexed business records in workspace JSONB for fast serverless sync
+    if (entries.length > 4000) {
+      entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
+      store.b2bIndex.companies = Object.fromEntries(entries.slice(0, 4000));
+    }
+    if (supabaseConfigured) {
+      try {
+        await fetch(supabaseUrl + '/rest/v1/rpc/jobhunta_save_workspace', {
+          method: 'POST',
+          headers: supabaseHeaders(),
+          body: JSON.stringify({
+            workspace: { id: SYSTEM_B2B_INDEX_ID, settings: store.b2bIndex, auth: null, thread_owners: {}, updated_at: new Date().toISOString() },
+            lead_rows: [],
+            removed_ids: []
+          }),
+          signal: AbortSignal.timeout(9000)
+        });
+      } catch {}
+    }
+    if (!isServerless) {
+      try { await writeFile(dataFilePath, JSON.stringify(store, null, 2), 'utf8'); } catch {}
+    }
+  };
+  if (immediate) {
+    if (b2bSaveTimer) { clearTimeout(b2bSaveTimer); b2bSaveTimer = null; }
+    await persistIndex();
+  } else if (!b2bSaveTimer) {
+    b2bSaveTimer = setTimeout(() => {
+      b2bSaveTimer = null;
+      persistIndex().catch(() => {});
+    }, 3500);
+  }
+}
+
+export function upsertB2bCompanyRecord(item = {}, extra = {}) {
+  if (!item || (!item.name && !item.website)) return null;
+  const key = b2bRecordKey(item);
+  if (!key) return null;
+  const companies = getB2bIndexMap();
+  const prev = companies[key] || {};
+
+  const mergedTech = [...new Set([...(prev.techStack || []), ...(item.techStack || []), ...(extra.techStack || [])])].slice(0, 25);
+  const incomingEmail = validEmail(extra.email || item.email) ? String(extra.email || item.email).toLowerCase() : (prev.email || '');
+  let emailStatus = extra.emailStatus || item.emailStatus || prev.emailStatus || '';
+  if (extra.bounced || item.classification === 'bounced') emailStatus = 'bounced';
+  else if (extra.verifiedActive) emailStatus = 'verified_active';
+  else if ((extra.mxValid === true || item.mxValid === true) && emailStatus !== 'verified_active' && emailStatus !== 'bounced') emailStatus = 'mx_valid';
+
+  const mergedTopics = [...(extra.intentTopics || []), ...(item.intentTopics || []), ...(prev.intentTopics || [])]
+    .filter((t, idx, arr) => t?.topic && arr.findIndex(x => x.topic === t.topic) === idx)
+    .slice(0, 6);
+
+  const record = {
+    key,
+    name: String(item.name || prev.name || 'Unnamed Business').slice(0, 140),
+    industry: String(item.industry || prev.industry || 'Business').slice(0, 80),
+    city: String(item.city || prev.city || '').slice(0, 80),
+    address: String(item.address || prev.address || '').slice(0, 160),
+    website: String(item.website || prev.website || '').slice(0, 260),
+    email: incomingEmail,
+    emailStatus,
+    mxValid: extra.mxValid !== undefined ? Boolean(extra.mxValid) : (item.mxValid !== undefined ? Boolean(item.mxValid) : Boolean(prev.mxValid)),
+    phone: String(extra.phone || item.phone || prev.phone || '').slice(0, 40),
+    phoneStatus: extra.phoneStatus || item.phoneStatus || prev.phoneStatus || '',
+    roleTitle: String(extra.roleTitle || item.roleTitle || prev.roleTitle || '').slice(0, 80),
+    jobChangeAlert: Boolean(extra.jobChangeAlert || prev.jobChangeAlert),
+    platform: String((item.platform && item.platform !== 'Custom / Website' ? item.platform : prev.platform) || item.platform || 'Custom / Website').slice(0, 50),
+    techStack: mergedTech,
+    searchRank: item.searchRank ?? prev.searchRank ?? null,
+    rating: String(item.rating || prev.rating || ''),
+    auditScore: item.auditReport?.overallScore ?? extra.auditScore ?? prev.auditScore ?? null,
+    facebook: item.facebook || prev.facebook || '',
+    instagram: item.instagram || prev.instagram || '',
+    linkedin: item.linkedin || prev.linkedin || '',
+    channelMeta: item.channelMeta || prev.channelMeta || null,
+    intentTopics: mergedTopics,
+    updatedAt: Date.now()
+  };
+  companies[key] = record;
+  saveB2bIndex(false).catch(() => {});
+  return record;
+}
+
+async function backfillB2bIndexFromLeads() {
+  try {
+    const companies = getB2bIndexMap();
+    let countAdded = 0;
+    if (supabaseConfigured) {
+      const res = await fetch(`${supabaseUrl}/rest/v1/jobhunta_leads?select=name,industry,city,address,email,phone,website,platform,rating,search_rank,classification,data&order=updated_at.desc&limit=2500`, {
+        headers: supabaseHeaders(),
+        signal: AbortSignal.timeout(9000)
+      });
+      if (res.ok) {
+        const rows = await res.json();
+        for (const r of rows || []) {
+          const d = r.data || {};
+          const rec = upsertB2bCompanyRecord({
+            name: r.name,
+            industry: r.industry,
+            city: r.city,
+            address: r.address,
+            email: r.email,
+            phone: r.phone,
+            website: r.website,
+            platform: r.platform,
+            rating: r.rating,
+            searchRank: r.search_rank ?? d.searchRank,
+            classification: r.classification,
+            techStack: d.techStack,
+            auditReport: d.auditReport,
+            channelMeta: d.channelMeta,
+            facebook: d.facebook,
+            instagram: d.instagram,
+            linkedin: d.linkedin
+          }, {
+            verifiedActive: r.classification === 'interested'
+          });
+          if (rec) countAdded++;
+        }
+      }
+    }
+    for (const [uid, ws] of Object.entries(store.workspaces || {})) {
+      if (uid === SYSTEM_ADMIN_WS_ID || uid === SYSTEM_B2B_INDEX_ID) continue;
+      for (const l of ws.leads || []) {
+        if (upsertB2bCompanyRecord(l, { verifiedActive: l.classification === 'interested' })) countAdded++;
+      }
+    }
+    if (countAdded > 0 && Object.keys(companies).length > 0) {
+      await saveB2bIndex(true);
+    }
+  } catch {}
+}
+
 await loadFromSupabase('default');
 await loadAdminState();
+await loadB2bIndex();
+await backfillB2bIndexFromLeads();
 await ensureSuperAdminAccount();
 
 async function requireAdmin(session) {
@@ -1337,6 +1556,8 @@ export async function computeAdminOverview() {
     .slice(0, 8)
     .map(([name, count]) => ({ name, count }));
 
+  const b2bCompanies = Object.values(getB2bIndexMap());
+  const b2bVerifiedCount = b2bCompanies.filter(c => c.email && (c.emailStatus === 'verified_active' || c.emailStatus === 'mx_valid' || c.mxValid)).length;
   const mem = process.memoryUsage();
 
   return {
@@ -1365,7 +1586,11 @@ export async function computeAdminOverview() {
       auditedLeads,
       repliedLeads,
       totalOutreachThreads,
-      gmailConnectedUsers
+      gmailConnectedUsers,
+      b2bIndexCount: b2bCompanies.length,
+      b2bVerifiedCount,
+      visitorPingsTotal: Number(s.visitorPingsTotal) || 0,
+      callsLoggedTotal: Number(s.callsLoggedTotal) || 0
     },
     tierDistribution,
     channelBreakdown,
@@ -1423,6 +1648,7 @@ const files = {
   '/LUCIDE-LICENSE.txt': ['LUCIDE-LICENSE.txt', 'text/plain; charset=utf-8'],
   '/qualification.mjs': ['qualification.mjs', 'text/javascript; charset=utf-8'],
   '/discovery.mjs': ['discovery.mjs', 'text/javascript; charset=utf-8'],
+  '/intelligence.mjs': ['intelligence.mjs', 'text/javascript; charset=utf-8'],
   '/csv.mjs': ['csv.mjs', 'text/javascript; charset=utf-8'],
   '/business-import.csv': ['business-import.csv', 'text/csv; charset=utf-8'],
   '/favicon.svg': ['favicon.svg', 'image/svg+xml'],
@@ -1656,7 +1882,26 @@ async function thread(session, id) {
     }
     if (kind === 'unrelated' && !sent) kind = 'review';
     if (kind === 'unrelated') continue;
-    filtered.push({ ...message, sent, kind });
+    let signatureMeta = null;
+    if (kind === 'bounce' && registration.recipient) {
+      upsertB2bCompanyRecord({ name: registration.recipient.split('@')[1] || 'Business', email: registration.recipient }, { bounced: true });
+    } else if ((kind === 'reply' || kind === 'automatic') && message.body) {
+      signatureMeta = extractSignatureDetails(message.body);
+      upsertB2bCompanyRecord(
+        {
+          name: registration.recipient?.split('@')[1] || 'Business',
+          email: registration.recipient,
+          website: signatureMeta.website || ''
+        },
+        {
+          verifiedActive: kind === 'reply',
+          roleTitle: signatureMeta.roleTitle,
+          phone: signatureMeta.businessPhone,
+          jobChangeAlert: signatureMeta.jobChangeDetected
+        }
+      );
+    }
+    filtered.push({ ...message, sent, kind, ...(signatureMeta ? { signatureMeta } : {}) });
   }
   return filtered;
 }
@@ -2985,6 +3230,7 @@ async function streamSearch(res, industry, city, rankMode = 'all', reserveResult
       return 0;
     }
     for (const item of deduped.slice(0, granted)) {
+      upsertB2bCompanyRecord(item);
       sendEvent({ type: 'business', item, totalFound: seen.size });
     }
     if (granted < deduped.length) {
@@ -4346,10 +4592,39 @@ async function fetchWebsiteEmails(websiteUrl) {
     : (auditReport.stack?.platform || insights.platform);
 
   const rankedEmails = rankDiscoveredEmails([...emails], channelResolution?.resolvedStandaloneWebsite ? new URL(channelResolution.resolvedStandaloneWebsite).hostname : base.hostname);
+  const primaryEmail = rankedEmails[0] || '';
+  const mxCheck = primaryEmail ? await verifyEmailDomainMx(primaryEmail) : { validSyntax: false, mxValid: false, mxHost: '' };
+  const sigDetails = homepageHtml
+    ? extractSignatureDetails(homepageHtml.replace(/<(?:script|style)[^>]*>[\s\S]*?<\/(?:script|style)>/gi, ' ').replace(/<[^>]+>/g, '\n'))
+    : { roleTitle: '', businessPhone: '' };
+  const resolvedSiteUrl = channelResolution?.resolvedStandaloneWebsite || base.href;
+  const resolvedBrand = insights.brandName || insights.siteTitle?.split(/[|\-–—]/)[0]?.trim() || base.hostname.replace(/^www\./, '');
+  const emailStatus = primaryEmail ? (mxCheck.mxValid ? 'mx_valid' : 'unverified') : '';
+
+  upsertB2bCompanyRecord({
+    name: resolvedBrand,
+    website: resolvedSiteUrl,
+    email: primaryEmail,
+    emailStatus,
+    mxValid: mxCheck.mxValid,
+    phone: phone || sigDetails.businessPhone || '',
+    roleTitle: sigDetails.roleTitle || '',
+    platform: detectedPlat,
+    techStack: mergedTech,
+    auditReport,
+    facebook: socials.facebook,
+    instagram: socials.instagram,
+    linkedin: socials.linkedin
+  });
+
   return {
-    website: channelResolution?.resolvedStandaloneWebsite || base.href,
+    website: resolvedSiteUrl,
     channelResolution,
-    brandName: insights.brandName || insights.siteTitle?.split(/[|\-–—]/)[0]?.trim() || base.hostname.replace(/^www\./, ''),
+    brandName: resolvedBrand,
+    mxValid: mxCheck.mxValid,
+    mxHost: mxCheck.mxHost || '',
+    emailStatus,
+    roleTitle: sigDetails.roleTitle || '',
     logoUrl: insights.logoUrl || '',
     ogImage: insights.ogImage || '',
     siteImages: insights.siteImages || [],
@@ -4918,6 +5193,101 @@ export async function handleRequest(req, res) {
     const url = new URL(req.url, reqOrigin);
     const rawPath = url.searchParams.get('__path') || url.pathname;
     const path = rawPath.startsWith('/') ? rawPath : '/' + rawPath;
+    // Public cross-origin Website Visitor Tracking Pixel (/pixel.js & /api/visitor/ping)
+    if (req.method === 'GET' && path === '/pixel.js') {
+      const pixelJs = `(function(){try{var s=document.currentScript;var ws=s&&s.getAttribute('data-ws');if(!ws)return;var u=new URL(location.href);var lid=u.searchParams.get('jh_lid')||u.searchParams.get('jh_lead')||'';var utm=u.searchParams.get('utm_source')||'';var endpoint=new URL('/api/visitor/ping',s.src).href;fetch(endpoint,{method:'POST',mode:'cors',headers:{'Content-Type':'application/json'},body:JSON.stringify({wsId:ws,pageUrl:location.href.slice(0,300),title:document.title.slice(0,120),referrer:document.referrer.slice(0,250),jhLeadId:lid,utmSource:utm}),keepalive:true}).catch(function(){});}catch(e){}})();`;
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+        'Cache-Control': 'public, max-age=3600'
+      });
+      return res.end(pixelJs);
+    }
+    if (path === '/api/visitor/ping') {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        return res.end();
+      }
+      if (req.method === 'POST') {
+        const body = await readJson(req, 32000).catch(() => ({}));
+        const wsId = String(body.wsId || '').trim();
+        if (!wsId || wsId.length > 80) return json({ ok: false }, 200);
+        if (supabaseConfigured) await loadFromSupabase(wsId).catch(() => {});
+        const ws = getWorkspace(wsId);
+        if (!Array.isArray(ws.settings.visitorFeed)) ws.settings.visitorFeed = [];
+
+        const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+        const clientIp = fwd || req.socket?.remoteAddress || '';
+        const jhLeadId = String(body.jhLeadId || '').trim();
+        let matchedLead = jhLeadId ? ws.leads.find(l => l.id === jhLeadId) : null;
+        let companyName = matchedLead?.name || '';
+        let companyDomain = matchedLead?.website ? (publicWebsite(matchedLead.website)?.hostname.replace(/^www\./, '') || '') : '';
+        let locationLabel = matchedLead?.city || '';
+        let matchKind = matchedLead ? 'Exact Tracked Link' : 'Anonymous Corporate IP';
+
+        if (!matchedLead && clientIp && isIP(clientIp) && !isPrivateOrReservedIp(clientIp)) {
+          let ipMeta = ipOrgCache.get(clientIp);
+          if (!ipMeta || ipMeta.expiresAt < Date.now()) {
+            try {
+              const r = await fetch(`https://ipwho.is/${encodeURIComponent(clientIp)}`, { signal: AbortSignal.timeout(3200) });
+              if (r.ok) {
+                const d = await r.json();
+                ipMeta = {
+                  org: String(d.connection?.org || d.connection?.isp || ''),
+                  domain: String(d.connection?.domain || '').toLowerCase(),
+                  city: [d.city, d.country_code].filter(Boolean).join(', '),
+                  expiresAt: Date.now() + 12 * 3600 * 1000
+                };
+                ipOrgCache.set(clientIp, ipMeta);
+              }
+            } catch {}
+          }
+          if (ipMeta) {
+            const isConsumerIsp = /(comcast|xfinity|verizon|at&t|t-mobile|spectrum|charter|cox|vodafone|mtn|airtel|globacom|9mobile|starlink|bt|sky broadband|virgin media|orange|deutsche telekom|cloudflare)/i.test(ipMeta.org);
+            if (!isConsumerIsp && (ipMeta.org || ipMeta.domain)) {
+              companyName = ipMeta.org || ipMeta.domain;
+              companyDomain = ipMeta.domain || '';
+              locationLabel = ipMeta.city || '';
+              if (companyDomain) {
+                matchedLead = ws.leads.find(l => l.website && l.website.toLowerCase().includes(companyDomain));
+              }
+            }
+          }
+        }
+
+        if (companyName || matchedLead) {
+          const hit = {
+            id: randomUUID(),
+            leadId: matchedLead?.id || null,
+            companyName: companyName || 'Identified Prospect',
+            companyDomain,
+            location: locationLabel,
+            matchKind,
+            pageUrl: String(body.pageUrl || '').slice(0, 260),
+            pageTitle: String(body.title || '').slice(0, 120),
+            referrer: String(body.referrer || '').slice(0, 200),
+            time: new Date().toISOString()
+          };
+          ws.settings.visitorFeed.unshift(hit);
+          if (ws.settings.visitorFeed.length > 150) ws.settings.visitorFeed.length = 150;
+          if (matchedLead) {
+            if (!Array.isArray(matchedLead.visitorHits)) matchedLead.visitorHits = [];
+            matchedLead.visitorHits.unshift({ pageUrl: hit.pageUrl, time: hit.time });
+            if (matchedLead.visitorHits.length > 20) matchedLead.visitorHits.length = 20;
+            await saveStore(wsId, [matchedLead.id]).catch(() => {});
+          } else {
+            await saveStore(wsId).catch(() => {});
+          }
+          const adm = getAdminState();
+          adm.visitorPingsTotal = (Number(adm.visitorPingsTotal) || 0) + 1;
+          saveAdminState(false).catch(() => {});
+        }
+        return json({ ok: true, matched: Boolean(companyName || matchedLead) });
+      }
+    }
     if (req.method === 'GET' && Object.hasOwn(files, path)) {
       const [file, contentType] = files[path];
       let content = await readFile(new URL('./public/' + file, import.meta.url));
@@ -5190,6 +5560,20 @@ export async function handleRequest(req, res) {
           savedSearches: normalizeSavedSearches(payload.settings.savedSearches),
           leadProfiles: normalizeLeadProfiles(payload.settings.leadProfiles),
           defaultFollowUpDays: Math.max(0, Math.min(90, Number(payload.settings.defaultFollowUpDays) || 0)),
+          visitorFeed: Array.isArray(payload.settings.visitorFeed)
+            ? payload.settings.visitorFeed.slice(0, 150)
+            : (previous.settings?.visitorFeed || []),
+          sequences: Array.isArray(payload.settings.sequences)
+            ? payload.settings.sequences.slice(0, 100)
+            : (previous.settings?.sequences || []),
+          twilioConfig: payload.settings.twilioConfig && typeof payload.settings.twilioConfig === 'object'
+            ? {
+                accountSid: String(payload.settings.twilioConfig.accountSid || '').trim().slice(0, 80),
+                authToken: String(payload.settings.twilioConfig.authToken || '').trim().slice(0, 80),
+                fromNumber: String(payload.settings.twilioConfig.fromNumber || '').trim().slice(0, 30),
+                agentPhone: String(payload.settings.twilioConfig.agentPhone || '').trim().slice(0, 30)
+              }
+            : (previous.settings?.twilioConfig || null),
           templates: Array.isArray(payload.settings.templates) && payload.settings.templates.length
             ? payload.settings.templates.slice(0, 25).map(tpl => ({
                 id: String(tpl.id || nonce()).slice(0, 64),
@@ -5909,6 +6293,174 @@ export async function handleRequest(req, res) {
       }
       await saveAdminState(true);
       return json({ ok: true, announcements: s.announcements, coAdmins: s.coAdmins });
+    }
+    if (req.method === 'POST' && path === '/api/b2b/search') {
+      if (!session.userId) fail(401, 'Sign in to search the Job Hunta B2B Contact Database.');
+      const userRecord = await findUserById(session.userId);
+      const quotaStatus = getUserQuotaStatus(userRecord);
+      const tierLevel = quotaStatus.level || 1;
+      await loadB2bIndex();
+      const body = await readJson(req);
+      const q = String(body.query || '').trim().toLowerCase();
+      const ind = String(body.industry || '').trim().toLowerCase();
+      const city = String(body.city || '').trim().toLowerCase();
+      const tech = String(body.tech || '').trim().toLowerCase();
+      const verifiedOnly = Boolean(body.verifiedOnly);
+      const hasPhone = Boolean(body.hasPhone);
+      const intentOnly = Boolean(body.intentOnly);
+      const minScore = Math.max(0, Number(body.minScore) || 0);
+
+      const ws = getWorkspace(session.userId);
+      const tierCap = { 1: 15, 2: 100, 3: 500, 4: 2500, 5: 5000 }[Math.min(5, Math.max(1, tierLevel))] || 15;
+      const allCompanies = Object.values(getB2bIndexMap());
+
+      const scoredMatches = [];
+      for (const comp of allCompanies) {
+        if (q && !`${comp.name} ${comp.website} ${comp.email} ${comp.industry} ${comp.city} ${comp.roleTitle || ''}`.toLowerCase().includes(q)) continue;
+        if (ind && !String(comp.industry || '').toLowerCase().includes(ind)) continue;
+        if (city && !`${comp.city || ''} ${comp.address || ''}`.toLowerCase().includes(city)) continue;
+        if (tech) {
+          const hay = `${comp.platform || ''} ${(comp.techStack || []).join(' ')}`.toLowerCase();
+          if (!hay.includes(tech)) continue;
+        }
+        if (verifiedOnly && (!comp.email || comp.emailStatus === 'bounced')) continue;
+        if (hasPhone && (!comp.phone || comp.phoneStatus === 'invalid_phone')) continue;
+
+        const scoreObj = scoreLead(comp, ws.settings, tierLevel);
+        if (intentOnly && scoreObj.intent.surgeScore < 40) continue;
+        if (minScore > 0 && scoreObj.score < minScore) continue;
+
+        scoredMatches.push({
+          ...comp,
+          id: `b2b-${Buffer.from(comp.key).toString('base64url').slice(0, 20)}`,
+          aiScore: scoreObj
+        });
+      }
+      scoredMatches.sort((a, b) => (b.aiScore?.score || 0) - (a.aiScore?.score || 0));
+
+      return json({
+        totalIndexed: allCompanies.length,
+        totalMatches: scoredMatches.length,
+        tierCap,
+        items: scoredMatches.slice(0, tierCap)
+      });
+    }
+    if (req.method === 'POST' && path === '/api/b2b/verify-email') {
+      if (!session.userId) fail(401, 'Sign in to verify business emails.');
+      const { email = '', website = '', name = '' } = await readJson(req);
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      if (!validEmail(cleanEmail)) return json({ validSyntax: false, mxValid: false, status: 'invalid_syntax' });
+      const mx = await verifyEmailDomainMx(cleanEmail);
+      await loadB2bIndex();
+      const existing = Object.values(getB2bIndexMap()).find(c => c.email === cleanEmail);
+      const status = existing?.emailStatus === 'bounced'
+        ? 'bounced'
+        : existing?.emailStatus === 'verified_active'
+          ? 'verified_active'
+          : (mx.mxValid ? 'mx_valid' : 'unverified_domain');
+      if (website || name) {
+        upsertB2bCompanyRecord({ name: name || cleanEmail.split('@')[1], website, email: cleanEmail }, { mxValid: mx.mxValid, emailStatus: status });
+      }
+      return json({ email: cleanEmail, validSyntax: true, mxValid: mx.mxValid, mxHost: mx.mxHost, status });
+    }
+    if (req.method === 'POST' && path === '/api/intent/ingest') {
+      if (!session.userId) fail(401, 'Sign in to import buyer intent signals.');
+      const userRecord = await findUserById(session.userId);
+      const quotaStatus = getUserQuotaStatus(userRecord);
+      if ((quotaStatus.level || 1) < 3) {
+        fail(403, 'Buyer-Intent Surge & Bombora CSV ingestion requires Gold (Pro) or higher.');
+      }
+      const { signals = [] } = await readJson(req, 1000000);
+      if (!Array.isArray(signals) || !signals.length) fail(400, 'Provide at least one intent signal row.');
+      await loadB2bIndex();
+      const ws = getWorkspace(session.userId);
+      let enrichedLeads = 0;
+      let indexedCompanies = 0;
+
+      for (const row of signals.slice(0, 500)) {
+        const rawDomain = String(row.domain || row.website || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0];
+        const topic = String(row.topic || row.intentTopic || 'B2B Buying Surge').trim().slice(0, 80);
+        const surgeScore = Math.min(100, Math.max(40, Number(row.surgeScore || row.score) || 75));
+        const companyName = String(row.companyName || row.name || rawDomain || 'Intent Prospect').trim();
+        if (!rawDomain && !companyName) continue;
+
+        const topicEntry = { topic, surgeScore, source: String(row.source || 'Bombora / Intent Feed'), time: new Date().toISOString() };
+        if (upsertB2bCompanyRecord({
+          name: companyName,
+          website: rawDomain ? `https://${rawDomain}` : '',
+          industry: row.industry || '',
+          city: row.city || ''
+        }, { intentTopics: [topicEntry] })) {
+          indexedCompanies++;
+        }
+
+        for (const lead of ws.leads) {
+          const leadHost = publicWebsite(lead.website)?.hostname.replace(/^www\./, '').toLowerCase() || '';
+          if ((rawDomain && leadHost === rawDomain) || (!rawDomain && lead.name?.toLowerCase() === companyName.toLowerCase())) {
+            if (!Array.isArray(lead.intentTopics)) lead.intentTopics = [];
+            lead.intentTopics = [topicEntry, ...lead.intentTopics.filter(t => t.topic !== topic)].slice(0, 6);
+            enrichedLeads++;
+          }
+        }
+      }
+      await saveB2bIndex(true);
+      if (enrichedLeads > 0) await saveStore(session.userId).catch(() => {});
+      return json({ ok: true, indexedCompanies, enrichedLeads });
+    }
+    if (req.method === 'POST' && path === '/api/calls/log') {
+      if (!session.userId) fail(401, 'Sign in to log cold calls.');
+      const body = await readJson(req);
+      const outcome = String(body.outcome || 'connected_followup');
+      const phone = String(body.phone || '').trim();
+      const website = String(body.website || '').trim();
+      const name = String(body.name || '').trim();
+      const phoneStatus = outcome === 'wrong_number' ? 'invalid_phone' : (['booked_meeting', 'connected_followup'].includes(outcome) ? 'verified_phone' : '');
+      if (name || website) {
+        upsertB2bCompanyRecord({ name, website, phone }, { phoneStatus });
+      }
+      const adm = getAdminState();
+      adm.callsLoggedTotal = (Number(adm.callsLoggedTotal) || 0) + 1;
+      recordPlatformTelemetry('emails', 0, {
+        actor: session.user?.email || '',
+        eventSummary: `Cold call logged (${outcome.replace(/_/g, ' ')}) with ${name || phone || 'prospect'}`
+      });
+      return json({ ok: true, phoneStatus });
+    }
+    if (req.method === 'POST' && path === '/api/calls/twilio-dial') {
+      if (!session.userId) fail(401, 'Sign in to initiate a Twilio call.');
+      const { toPhone = '' } = await readJson(req);
+      const cleanTo = String(toPhone || '').replace(/[^\d+]/g, '');
+      if (cleanTo.length < 8) fail(400, 'Provide a valid prospect phone number in international format (e.g. +14155550199).');
+      const ws = getWorkspace(session.userId);
+      const cfg = ws.settings?.twilioConfig || {};
+      const sid = cfg.accountSid || process.env.TWILIO_ACCOUNT_SID || '';
+      const token = cfg.authToken || process.env.TWILIO_AUTH_TOKEN || '';
+      const fromNum = cfg.fromNumber || process.env.TWILIO_FROM_NUMBER || '';
+      const agentNum = cfg.agentPhone || '';
+      if (!sid || !token || !fromNum || !agentNum) {
+        fail(400, 'Configure your Twilio Account SID, Auth Token, Caller ID Number, and Your Phone Number in Settings → Integrations first (or use 1-Click Device Dial).');
+      }
+      const twiml = `<Response><Say>Connecting your Job Hunta outreach call.</Say><Dial callerId="${fromNum.replace(/[^+\d]/g, '')}">${cleanTo}</Dial></Response>`;
+      const params = new URLSearchParams({
+        To: agentNum,
+        From: fromNum,
+        Twiml: twiml
+      });
+      const authHeader = 'Basic ' + Buffer.from(`${sid}:${token}`).toString('base64');
+      const twRes = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls.json`, {
+        method: 'POST',
+        headers: {
+          Authorization: authHeader,
+          'Content-Type': 'application/x-www-form-urlencoded'
+        },
+        body: params,
+        signal: AbortSignal.timeout(9000)
+      });
+      const twData = await twRes.json().catch(() => ({}));
+      if (!twRes.ok) {
+        fail(400, twData.message || 'Twilio could not place the call. Check your Twilio credentials and verified numbers.');
+      }
+      return json({ ok: true, callSid: twData.sid });
     }
     if (req.method === 'GET' && path === '/api/outreach') {
       if (!session.userId) fail(401, 'Sign in to your Job Hunta account first.');

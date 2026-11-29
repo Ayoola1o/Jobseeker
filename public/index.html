@@ -103,7 +103,7 @@
       </a>
       <a href="#broadcast">
         <span class="nav-ico" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></svg></span>
-        Broadcast
+        Campaigns &amp; Calls
       </a>
       <a href="#profile">
         <span class="nav-ico" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></span>
@@ -179,39 +179,52 @@
 
       <section id="discover" class="page" hidden>
         <div class="discover-hero">
-          <div class="discover-hero-copy">
-            <h1>Discover Businesses.<br>Find New Opportunities.</h1>
-            <p>Enter your target industry and location once — Job Hunta automatically runs every search engine, store/marketplace, directory, live new-domain feed, and buyer-intent channel unlocked by your plan.</p>
+          <div class="discover-mode-toggle" id="discover-mode-toggle" role="tablist" aria-label="Discovery Mode">
+            <button type="button" class="mode-pill active" data-mode="live">Live Web Omnichannel Scraper</button>
+            <button type="button" class="mode-pill" data-mode="b2b">B2B Contact Database (List Builder)</button>
           </div>
-          <form id="search" class="surface search-bar-card">
-            <label class="search-seg"><span id="industry-label">Industry or Niche</span>
-              <input name="industry" id="industry-input" list="industries" placeholder="e.g. Cosmetics &amp; Skincare, Dentists, Clothing" minlength="2" maxlength="60" required>
-              <datalist id="industries"></datalist>
-            </label>
-            <label class="search-seg"><span id="city-label">City, State or Online</span>
-              <input name="city" id="city-input" placeholder="e.g. New York, Lagos, Texas, or Online" minlength="2" maxlength="75" required>
-            </label>
-            <label class="search-seg no-div" id="seg-rank-mode"><span>Search Depth</span>
-              <select name="rankMode" id="rank-mode">
-                <option value="all">All Channels &amp; Ranks (Plan Max)</option>
-                <option value="low" data-min-tier="2">Low-Ranked Focus (Pages 3–11)</option>
-                <option value="deep_15" data-min-tier="3">Deep Low-Rank Focus (Pages 6–15)</option>
-                <option value="deep_19" data-min-tier="4">Ultra-Low Rank Focus (Pages 9–19)</option>
-                <option value="deep_full" data-min-tier="5">Deepest Full Sweep (Pages 1–25+)</option>
-              </select>
-            </label>
-            <button type="submit" class="search-submit-btn" id="search-submit-btn">Search Businesses</button>
-          </form>
-          <div class="discover-meta-bar" id="discover-meta-bar"></div>
-          <div class="popular-chips" id="popular-chips-row">
-            <span>Popular Searches:</span>
-            <button type="button" class="chip-pill" data-industry="Clothing & Fashion">Clothing &amp; Fashion</button>
-            <button type="button" class="chip-pill" data-industry="Cosmetics & Skincare">Skincare</button>
-            <button type="button" class="chip-pill" data-industry="Dentists">Dentists</button>
-            <button type="button" class="chip-pill" data-industry="Restaurants">Restaurants</button>
-            <button type="button" class="chip-pill" data-industry="Real estate">Real Estate</button>
+          <div id="discover-live-wrap">
+            <div class="discover-hero-copy">
+              <h1>Discover Businesses.<br>Find New Opportunities.</h1>
+              <p>Enter your target industry and location once — Job Hunta automatically runs every search engine, store/marketplace, directory, live new-domain feed, and buyer-intent channel unlocked by your plan.</p>
+            </div>
+            <form id="search" class="surface search-bar-card">
+              <label class="search-seg"><span id="industry-label">Industry or Niche</span>
+                <input name="industry" id="industry-input" list="industries" placeholder="e.g. Cosmetics &amp; Skincare, Dentists, Clothing" minlength="2" maxlength="60" required>
+                <datalist id="industries"></datalist>
+              </label>
+              <label class="search-seg"><span id="city-label">City, State or Online</span>
+                <input name="city" id="city-input" placeholder="e.g. New York, Lagos, Texas, or Online" minlength="2" maxlength="75" required>
+              </label>
+              <label class="search-seg no-div" id="seg-rank-mode"><span>Search Depth</span>
+                <select name="rankMode" id="rank-mode">
+                  <option value="all">All Channels &amp; Ranks (Plan Max)</option>
+                  <option value="low" data-min-tier="2">Low-Ranked Focus (Pages 3–11)</option>
+                  <option value="deep_15" data-min-tier="3">Deep Low-Rank Focus (Pages 6–15)</option>
+                  <option value="deep_19" data-min-tier="4">Ultra-Low Rank Focus (Pages 9–19)</option>
+                  <option value="deep_full" data-min-tier="5">Deepest Full Sweep (Pages 1–25+)</option>
+                </select>
+              </label>
+              <button type="submit" class="search-submit-btn" id="search-submit-btn">Search Businesses</button>
+            </form>
+            <div class="discover-meta-bar" id="discover-meta-bar"></div>
+            <div class="popular-chips" id="popular-chips-row">
+              <span>Popular Searches:</span>
+              <button type="button" class="chip-pill" data-industry="Clothing & Fashion">Clothing &amp; Fashion</button>
+              <button type="button" class="chip-pill" data-industry="Cosmetics & Skincare">Skincare</button>
+              <button type="button" class="chip-pill" data-industry="Dentists">Dentists</button>
+              <button type="button" class="chip-pill" data-industry="Restaurants">Restaurants</button>
+              <button type="button" class="chip-pill" data-industry="Real estate">Real Estate</button>
+            </div>
+          </div>
+          <div id="b2b-hero-copy" hidden>
+            <h1>Job Hunta B2B Contact &amp; Tech Database</h1>
+            <p>Build high-converting prospect lists in seconds — filter continuously indexed companies by industry, city, technology stack, MX-verified emails, direct phone numbers, buyer intent, and AI Lead Score.</p>
           </div>
         </div>
+
+        <div id="leadgen-playbook-strip" class="playbook-strip"></div>
+        <div id="b2b-builder-panel" class="surface card-pad stack" hidden></div>
 
         <form id="inspect-url" class="surface search url-inspector">
           <label>Direct Shopify Store or Website Inspector
@@ -307,6 +320,8 @@
             <option value="rented-platform">Link-in-Bio / Rented Directory Only</option>
             <option value="new-domain">Newly Registered Domains (crt.sh) &amp; Launches</option>
             <option value="hiring-intent">Actively Hiring / Buyer-Intent Leads</option>
+            <option value="visitor-hit">Visited Your Website (Hot Visitors)</option>
+            <option value="verified-email">MX / Reply-Verified Emails Only</option>
             <option value="no-socials">No Social Media Presence</option>
             <option value="no-lead-capture">Missing Lead Form / Live Chat</option>
             <option value="low-rating">Low or No Map Rating (&lt;4.2★)</option>
@@ -322,6 +337,8 @@
           </select>
           <select id="filter-sort" aria-label="Sort leads">
             <option value="recent">Sort: Newest</option>
+            <option value="ai-score">Sort: Highest AI Lead Score (Hot First)</option>
+            <option value="intent-surge">Sort: Highest Buyer-Intent Surge</option>
             <option value="worst-rank">Sort: Worst Search Rank First</option>
             <option value="worst-audit">Sort: Worst Website Performance First</option>
             <option value="due">Follow-up date</option>

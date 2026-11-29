@@ -131,22 +131,23 @@ $('#admin-pwd-toggle').onclick = () => {
 
 $('#admin-login-form').onsubmit = async e => {
   e.preventDefault();
+  const form = e.currentTarget;
   const submit = $('#admin-login-submit');
   const errEl = $('#admin-auth-error');
   errEl.hidden = true;
   submit.disabled = true;
   submit.textContent = 'Verifying Admin Access…';
   try {
-    const fd = new FormData(e.currentTarget);
+    const fd = new FormData(form);
     const data = await api('/api/auth/login', {
       email: String(fd.get('email') || '').trim(),
       password: String(fd.get('password') || '')
     });
     if (!data.user?.isAdmin) {
-      await api('/api/auth/logout', {}).catch(() => {});
+      await api('/api/auth/logout', {}).catch(() => { });
       throw new Error('Access denied: This account does not have Super Admin privileges.');
     }
-    e.currentTarget.reset();
+    if (form && typeof form.reset === 'function') form.reset();
     enterAdminShell(data.user);
   } catch (err) {
     errEl.textContent = err.message;
@@ -158,7 +159,7 @@ $('#admin-login-form').onsubmit = async e => {
 };
 
 $('#admin-logout-btn').onclick = async () => {
-  try { await api('/api/auth/logout', {}); } catch {}
+  try { await api('/api/auth/logout', {}); } catch { }
   closeDrawer();
   showLogin();
 };
@@ -781,7 +782,7 @@ function renderCurrentPage() {
     whBanner.append(
       el('span', `Webhook Endpoint (Stripe & Paystack): ${webhookUrl}`),
       btn('Copy Webhook URL', async () => {
-        try { await navigator.clipboard.writeText(webhookUrl); toast('Copied Billing Webhook URL!'); } catch {}
+        try { await navigator.clipboard.writeText(webhookUrl); toast('Copied Billing Webhook URL!'); } catch { }
       }, 'btn-soft', 'copy')
     );
     const urlGrid = el('div', '', 'grid-2');
@@ -996,8 +997,16 @@ function renderCurrentPage() {
   if (activePage === 'telemetry') {
     const head = el('div', '', 'page-head');
     const hLeft = el('div');
-    hLeft.append(el('h1', 'Platform Usage & Engine Telemetry'), el('p', 'Omnichannel lead discovery volume, outreach personas, and top searched markets across all accounts.'));
+    hLeft.append(el('h1', 'Platform Usage, B2B Index & Engine Telemetry'), el('p', 'Shared B2B Contact Database growth, MX/reply-verified contacts, website visitor pixel hits, cold calls, and omnichannel volume.'));
     head.append(hLeft);
+
+    const intelKpis = el('div', '', 'kpi-grid-4');
+    intelKpis.append(
+      makeKpiCard('Indexed B2B Companies', (k.b2bIndexCount || 0).toLocaleString(), 'Auto-indexed public company records', 'database'),
+      makeKpiCard('MX / Reply-Verified Emails', (k.b2bVerifiedCount || 0).toLocaleString(), 'Active deliverable business contacts', 'shieldCheck', 'blue'),
+      makeKpiCard('Visitor Pixel Reveals', (k.visitorPingsTotal || 0).toLocaleString(), 'Identified website visitor sessions', 'eye', 'amber'),
+      makeKpiCard('Cold Calls Logged', (k.callsLoggedTotal || 0).toLocaleString(), 'Multichannel call outcomes tracked', 'phone', 'purple')
+    );
 
     const ch = d.channelBreakdown || {};
     const g1 = el('div', '', 'grid-2');
@@ -1031,7 +1040,7 @@ function renderCurrentPage() {
       : el('p', 'Target cities searched by customers will populate here automatically.', 'card-sub'));
     g2.append(indCard, cityCard);
 
-    main.replaceChildren(head, g1, g2);
+    main.replaceChildren(head, intelKpis, g1, g2);
     return;
   }
 

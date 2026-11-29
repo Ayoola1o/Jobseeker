@@ -23,6 +23,14 @@ import {
   getActivePersonaModules
 } from '../public/audit.mjs';
 import {
+  extractSignatureDetails,
+  computeIntentSignals,
+  scoreLead,
+  SALES_SEQUENCES_CATALOG,
+  generateColdCallPlaybook,
+  STARTER_LEADGEN_TIPS
+} from '../public/intelligence.mjs';
+import {
   extractMessageBody,
   outreachMessageKind,
   extractEmailsFromHtml,
@@ -49,6 +57,8 @@ import {
   isAdminUser,
   getEffectiveTierCatalog,
   computeAdminOverview,
+  upsertB2bCompanyRecord,
+  b2bRecordKey,
   getUserQuotaStatus,
   getAdvancedSearchUsage,
   tryReserveOmnichannelQuota,
@@ -890,4 +900,70 @@ test('Admin cPanel RBAC, Super-Admin provisioning (admin@jobhunta.com), MRR calc
   assert.match(adminHtml, /ADMIN CPANEL &amp; CRM/);
   assert.ok(!adminHtml.includes('Business Dossier'));
   assert.ok(!adminHtml.includes('Find Businesses'));
+});
+
+test('B2B Intelligence: signature & job-change extractor, Bombora/visitor intent surge, AI Lead Scoring, 5 multichannel sequences, Cold Call battlecards, and B2B Index deduplication work end-to-end', () => {
+  // 1. Business Signature & Job-Change Detector
+  const replyWithSig = `Hi Ayoola,\n\nLet's chat Thursday afternoon.\n\nBest regards,\nSarah Miller\nMarketing Director\nLumina Dental Group\n+1 (512) 555-0194\nhttps://luminadental.com`;
+  const sig = extractSignatureDetails(replyWithSig);
+  assert.equal(sig.roleTitle, 'Marketing Director');
+  assert.match(sig.businessPhone, /512/);
+  assert.equal(sig.website, 'https://luminadental.com');
+  assert.equal(sig.jobChangeDetected, false);
+
+  const autoLeft = `Automatic reply: Sarah Miller is no longer with the company. Please direct inquiries to info@luminadental.com.`;
+  const leftSig = extractSignatureDetails(autoLeft);
+  assert.equal(leftSig.jobChangeDetected, true);
+
+  // 2. Buyer-Intent Surge + AI Lead Scoring (Hot A+ vs Bounced/Cold)
+  const hotProspect = {
+    name: 'Glow Botanics',
+    industry: 'Skincare',
+    city: 'Austin',
+    website: 'https://glowbotanics.myshopify.com',
+    platform: 'Shopify',
+    techStack: ['Meta Pixel'],
+    email: 'founder@glowbotanics.com',
+    emailStatus: 'verified_active',
+    phone: '+15125550188',
+    searchRank: 34,
+    auditReport: { overallScore: 51 },
+    visitorHits: [{ pageUrl: '/pricing', time: new Date().toISOString() }],
+    intentTopics: [{ topic: 'Conversion Rate Optimization', surgeScore: 85 }]
+  };
+  const intentRes = computeIntentSignals(hotProspect);
+  assert.equal(intentRes.surgeLevel, 'High Surge');
+  assert.ok(intentRes.surgeScore >= 65);
+  assert.ok(intentRes.signals.some(s => s.type === 'website_visitor'));
+  assert.ok(intentRes.signals.some(s => s.type === 'bombora_surge'));
+
+  const scoredHot = scoreLead(hotProspect, { persona: 'shopify_cro' }, 5);
+  assert.ok(scoredHot.score >= 82, `Expected Hot A+ score >= 82, got ${scoredHot.score}`);
+  assert.equal(scoredHot.grade, 'A+');
+  assert.equal(scoredHot.label, 'Hot');
+
+  const bouncedLead = { ...hotProspect, visitorHits: [], intentTopics: [], emailStatus: 'bounced', classification: 'bounced' };
+  const scoredBounced = scoreLead(bouncedLead, { persona: 'shopify_cro' }, 5);
+  assert.equal(scoredBounced.breakdown.reachability, 4); // 0 for bounced email + 4 for valid phone fallback
+  const bouncedNoPhone = { ...bouncedLead, phone: '' };
+  assert.equal(scoreLead(bouncedNoPhone, { persona: 'shopify_cro' }, 5).breakdown.reachability, 0);
+
+  // 3. 5 Multichannel Sequences + Cold Call Battlecards + Starter Playbook
+  assert.equal(SALES_SEQUENCES_CATALOG.length, 5);
+  assert.ok(SALES_SEQUENCES_CATALOG[0].steps.some(s => s.channel === 'email'));
+  assert.ok(SALES_SEQUENCES_CATALOG[0].steps.some(s => s.channel === 'call'));
+  assert.equal(STARTER_LEADGEN_TIPS.length, 3);
+
+  const callScript = generateColdCallPlaybook(hotProspect, { senderName: 'Ayoola', senderService: 'Shopify CRO' });
+  assert.match(callScript.opener, /Glow Botanics/);
+  assert.equal(callScript.objections.length, 4);
+
+  // 4. Shared B2B Contact Index key & deduplicated upsert
+  assert.equal(b2bRecordKey({ website: 'https://www.luminadental.com/contact' }), 'dom:luminadental.com');
+  const rec1 = upsertB2bCompanyRecord({ name: 'Lumina Dental', website: 'https://luminadental.com', techStack: ['WordPress'], email: 'hello@luminadental.com' }, { mxValid: true });
+  const rec2 = upsertB2bCompanyRecord({ name: 'Lumina Dental', website: 'https://www.luminadental.com', techStack: ['Google Analytics'] }, { verifiedActive: true, roleTitle: 'Owner' });
+  assert.equal(rec1.key, rec2.key);
+  assert.equal(rec2.emailStatus, 'verified_active');
+  assert.equal(rec2.roleTitle, 'Owner');
+  assert.ok(rec2.techStack.includes('WordPress') && rec2.techStack.includes('Google Analytics'));
 });
