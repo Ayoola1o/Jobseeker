@@ -2008,6 +2008,26 @@ async function send(session, data) {
     if (!threadId && !direct && !await savedOutreachLead(session.userId, data.leadId)) {
       fail(404, 'Save this lead before sending outreach.');
     }
+    let researchJob;
+    const researchFilter = { user_id: 'eq.' + session.userId, fingerprint: 'eq.' + data.researchFingerprint, stage: 'eq.ready' };
+    if (data.researchFingerprint !== undefined) {
+      if (threadId || direct || typeof data.researchFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(data.researchFingerprint)) {
+        fail(400, 'Choose a ready research draft.');
+      }
+      [researchJob] = await discoveryRows('research_jobs', {
+        ...researchFilter, select: 'business,dossier', limit: '1'
+      });
+      const lead = getWorkspace(session.userId).leads.find(item => item.id === data.leadId);
+      const keys = new Set(discoveryIdentity(researchJob?.business || {}));
+      if (!researchJob || !lead || lead.threads?.length || !discoveryIdentity(lead).some(key => keys.has(key)) ||
+        !emailMatches(to, researchJob.dossier?.contact?.email)) {
+        fail(409, 'The research draft is unavailable or this business has already been contacted.');
+      }
+      const registry = await outreachRegistry(session.userId);
+      if (Object.values(registry).some(item => item?.researchFingerprint === data.researchFingerprint)) {
+        fail(409, 'This research draft has already been sent.');
+      }
+    }
     const extraHeaders = [];
     if (threadId) {
       const messages = await thread(session, threadId);
@@ -2049,19 +2069,38 @@ async function send(session, data) {
       htmlBody,
       attachments
     });
-    const chargedOn = await consumeQuota(session.userId, 'email');
+    let sendLease;
+    if (researchJob) {
+      const now = new Date().toISOString();
+      sendLease = new Date(Date.now() + 4 * 60000).toISOString();
+      const claimed = await discoveryRows('research_jobs', {
+        ...researchFilter, or: `(lease_until.is.null,lease_until.lt.${now})`
+      }, 'PATCH', { lease_until: sendLease });
+      if (!claimed.length) fail(409, 'This draft is already being sent or is no longer available.');
+    }
+    const releaseResearchSend = () => sendLease && discoveryRows('research_jobs', {
+      ...researchFilter, lease_until: 'eq.' + sendLease
+    }, 'PATCH', { lease_until: null }).catch(() => {});
+    const chargedOn = await consumeQuota(session.userId, 'email').catch(async error => {
+      await releaseResearchSend();
+      throw error;
+    });
     let result;
     try {
       result = await gmail(session, 'messages/send', { raw, ...(threadId ? { threadId } : {}) });
     } catch (error) {
       // A transport failure has an unknown delivery outcome.
-      if (error.providerRejected) await consumeQuota(session.userId, 'email', chargedOn).catch(console.error);
+      if (error.providerRejected) {
+        await consumeQuota(session.userId, 'email', chargedOn).catch(console.error);
+        await releaseResearchSend();
+      }
       throw error;
     }
     if (!threadId || threadId !== result.threadId) {
       const registration = {
         leadId: data.leadId || ('direct:' + to.toLowerCase()), recipient: to, mailbox: session.mailbox, subject, time: Date.now(),
-        messageId: result.id, templateName: String(data.templateName || (direct ? 'Direct / Test Email' : '')).slice(0, 80)
+        messageId: result.id, templateName: String(data.templateName || (direct ? 'Direct / Test Email' : '')).slice(0, 80),
+        ...(researchJob ? { researchFingerprint: data.researchFingerprint } : {})
       };
       try {
         await registerOutreach(session.userId, result.threadId, registration);
@@ -2069,11 +2108,33 @@ async function send(session, data) {
         console.error('Gmail accepted outreach but registration failed:', error.message);
         return { ...result, trackingError: true };
       }
+      if (researchJob) {
+        // The Gmail registration is the receipt even if the queue's status update needs recovery.
+        await discoveryRows('research_jobs', { ...researchFilter, lease_until: 'eq.' + sendLease }, 'PATCH',
+          { stage: 'sent', lease_until: null }).catch(error =>
+          console.error('Research send was registered but queue status could not be updated:', error.message));
+      }
     }
     return result;
   })();
   session.sends.set(key, operation);
   return operation;
+}
+
+export function attachResearchReceipts(jobs, registry) {
+  const receipts = Object.entries(registry || {}).filter(([, item]) => item?.messageId && Number.isFinite(Number(item.time)));
+  return jobs.map(job => {
+    const exact = receipts.filter(([, item]) => item.researchFingerprint === job.fingerprint);
+    const legacy = job.stage === 'sent' && !exact.length
+      ? receipts.filter(([, item]) => !item.researchFingerprint &&
+        emailMatches(item.recipient, job.dossier?.contact?.email) && Number(item.time) >= Date.parse(job.created_at))
+      : [];
+    const candidates = exact.length ? exact : legacy.filter(([, item]) => item.leadId === job.business?.id);
+    const [receipt] = candidates.length ? candidates : legacy.length === 1 ? legacy : [];
+    if (!receipt) return job;
+    const [threadId, { subject, recipient, time, messageId, mailbox }] = receipt;
+    return { ...job, stage: 'sent', receipt: { threadId, subject, recipient, time, messageId, mailbox } };
+  });
 }
 
 function decodeHtmlEntities(str = '') {
@@ -6257,14 +6318,16 @@ export async function handleRequest(req, res) {
       if (!account || getUserAdminMeta(session.userId, account.email).status === 'suspended') fail(403, 'Research is unavailable for this account.');
       const owner = { user_id: 'eq.' + session.userId };
       if (req.method === 'GET') {
-        const [jobs, [schedule]] = await Promise.all([
+        const [jobs, [schedule], registry] = await Promise.all([
           discoveryRows('research_jobs', {
             ...owner, order: 'created_at.desc', limit: '100',
             select: 'fingerprint,business,stage,dossier,attempts,next_run_at,lease_until,last_error,created_at'
           }),
-          discoveryRows('research_preferences', { ...owner, select: 'run_time,time_zone,last_run_on' })
+          discoveryRows('research_preferences', { ...owner, select: 'run_time,time_zone,last_run_on' }),
+          outreachRegistry(session.userId)
         ]);
-        return json({ jobs, schedule: schedule || { run_time: '11:00', time_zone: 'Africa/Lagos', last_run_on: null } });
+        return json({ jobs: attachResearchReceipts(jobs, registry),
+          schedule: schedule || { run_time: '11:00', time_zone: 'Africa/Lagos', last_run_on: null } });
       }
       const input = await readJson(req);
       const validFingerprint = typeof input.fingerprint === 'string' && /^[0-9a-f]{64}$/.test(input.fingerprint);

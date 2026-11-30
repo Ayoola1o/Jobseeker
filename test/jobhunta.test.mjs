@@ -66,12 +66,35 @@ import {
   streamSearch,
   CRON_SAFE_BUDGET_MS,
   runResearchJob,
+  attachResearchReceipts,
   validateResearchDraft,
   getUserQuotaStatus,
   getAdvancedSearchUsage,
   tryReserveOmnichannelQuota,
   industries
 } from '../server.mjs';
+
+test('research receipts restore confirmed sends and leave unrelated drafts ready', () => {
+  const created = '2026-11-30T06:00:00Z';
+  const time = Date.parse('2026-11-30T08:00:00Z');
+  const contact = { email: 'hello@business.example' };
+  const jobs = [
+    { fingerprint: 'exact', stage: 'ready', created_at: created, dossier: { contact } },
+    { fingerprint: 'unsent', stage: 'ready', created_at: created, dossier: { contact } },
+    { fingerprint: 'legacy', stage: 'sent', created_at: created, business: { id: 'saved-lead' }, dossier: { contact } }
+  ];
+  const registration = { time, recipient: contact.email, mailbox: 'sender@example.com', subject: 'Actual sent subject' };
+  const [exact, unsent, legacy] = attachResearchReceipts(jobs, {
+    'exact-thread': { ...registration, messageId: 'gmail-1', researchFingerprint: 'exact' },
+    'legacy-thread': { ...registration, messageId: 'gmail-2', leadId: 'saved-lead' },
+    'other-thread': { ...registration, messageId: 'gmail-3', leadId: 'other-lead' }
+  });
+  assert.equal(exact.stage, 'sent');
+  assert.equal(exact.receipt.subject, 'Actual sent subject');
+  assert.equal(unsent.stage, 'ready');
+  assert.equal(unsent.receipt, undefined);
+  assert.equal(legacy.receipt.threadId, 'legacy-thread');
+});
 
 test('outreach separates client replies, delivery failures and automatic messages', () => {
   const registration = { recipient: 'client@example.com' };

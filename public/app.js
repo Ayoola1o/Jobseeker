@@ -2141,11 +2141,15 @@ function openResearchQueue() {
 }
 
 let researchFilter = 'all';
+let researchPollTimer;
 async function renderResearchQueue() {
   const endpoint = '/api/research/jobs';
   const page = $('#research-content');
   if (!page || !currentUser) return;
   const ownerId = currentUser.id;
+  clearInterval(researchPollTimer);
+  let snapshot = '';
+  let searchValue = '';
   const heading = create('header', '', 'research-header');
   const title = create('h1', 'Research Queue');
   title.id = 'research-title';
@@ -2170,9 +2174,16 @@ async function renderResearchQueue() {
       trigger.disabled = false;
     }
   }
-  async function render() {
+  function canPoll() {
+    return content.isConnected && currentUser?.id === ownerId && location.hash === '#research' &&
+      !document.hidden && !dialog.open && !content.contains(document.activeElement) && !content.querySelector(':disabled');
+  }
+  async function render(poll = false) {
     const { jobs, schedule } = await api(endpoint);
     if (!content.isConnected || currentUser?.id !== ownerId) return;
+    const nextSnapshot = JSON.stringify([jobs, schedule, jobs.map(job => Date.parse(job.lease_until) > Date.now())]);
+    if (poll && (!canPoll() || nextSnapshot === snapshot)) return;
+    snapshot = nextSnapshot;
     feedback.textContent = '';
     const scheduleForm = create('form', '', 'surface research-settings stack');
     const runTime = field('Daily run time', 'runTime', schedule.run_time.slice(0, 5), { type: 'time', required: true });
@@ -2217,12 +2228,12 @@ async function renderResearchQueue() {
         button('Open New Matches', openRecurringDiscovery, true));
     }
     const stageGroups = {
-      active: ['queued', 'evidence'], ready: ['ready'], review: ['review', 'failed'], history: ['sent', 'cancelled']
+      active: ['queued', 'evidence'], ready: ['ready'], review: ['review', 'failed'], sent: ['sent'], history: ['cancelled']
     };
     const metrics = create('div', '', 'research-metrics');
     for (const [group, label, icon] of [
       ['active', 'In queue', 'clock'], ['ready', 'Drafts ready', 'mail'],
-      ['review', 'Needs attention', 'alertCircle'], ['history', 'History', 'check']
+      ['review', 'Needs attention', 'alertCircle'], ['sent', 'Emails sent', 'check']
     ]) {
       const metric = create('div', '', `surface research-metric research-${group}`);
       const mark = create('span', '', 'research-metric-icon');
@@ -2234,6 +2245,7 @@ async function renderResearchQueue() {
     toolbar.append(create('h2', 'Research jobs'));
     const search = create('input');
     search.type = 'search';
+    search.value = searchValue;
     search.placeholder = 'Search businesses';
     search.setAttribute('aria-label', 'Search research jobs');
     toolbar.append(search);
@@ -2245,7 +2257,10 @@ async function renderResearchQueue() {
     };
     function renderJob(job) {
       const card = create('article', '', 'research-job');
-      const stage = Date.parse(job.lease_until) > Date.now() ? 'Research in progress' : stageNames[job.stage];
+      const running = Date.parse(job.lease_until) > Date.now();
+      const stage = running && job.stage === 'queued' ? 'Collecting sources'
+        : running && job.stage === 'evidence' ? 'Writing the draft'
+        : running && job.stage === 'ready' ? 'Sending email' : stageNames[job.stage];
       const row = create('div', '', 'research-job-head');
       const name = create('div', '', 'research-job-name');
       name.append(makeAvatar(job.business), create('h3', job.business.name));
@@ -2254,8 +2269,40 @@ async function renderResearchQueue() {
       card.append(row);
       const context = [job.business.industry, job.business.city].filter(Boolean).join(' · ');
       if (context) card.append(create('p', context, 'small'));
+      const clock = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: schedule.time_zone });
+      const added = Date.parse(job.created_at);
+      if (Number.isFinite(added)) card.append(create('p', `Added ${clock.format(added)}`, 'small'));
       if (job.last_error) card.append(create('p', job.last_error, 'small'));
       const dossier = job.dossier;
+      const progress = create('ol', '', 'research-progress');
+      progress.setAttribute('aria-label', 'Research progress');
+      for (const [step, label, complete] of [
+        ['queued', 'Queued', true],
+        ['evidence', 'Sources collected', job.stage === 'evidence' || Boolean(dossier?.sourceCount) || ['ready', 'sent'].includes(job.stage)],
+        ['ready', 'Draft ready', ['ready', 'sent'].includes(job.stage)],
+        ['sent', 'Email sent', job.stage === 'sent']
+      ]) {
+        const milestone = create('li', label, complete ? 'complete' : '');
+        if (step === job.stage) milestone.setAttribute('aria-current', 'step');
+        progress.append(milestone);
+      }
+      card.append(progress);
+      if (job.stage === 'sent') {
+        const receipt = job.receipt;
+        const delivery = create('div', '', 'research-receipt');
+        if (receipt) {
+          delivery.append(create('strong', receipt.subject || 'Sent email'),
+            create('p', [receipt.recipient, clock.format(Number(receipt.time))].filter(Boolean).join(' · '), 'small'));
+          if (receipt.mailbox === account.mailbox) delivery.append(button('Open in Inbox', () => {
+            selectedInboxKey = norm(receipt.recipient);
+            mobileInboxView = 'thread';
+            location.hash = '#inbox';
+          }, 'link-btn'));
+        } else {
+          delivery.append(create('p', 'Marked sent. Gmail message details are unavailable for this older entry.', 'small'));
+        }
+        card.append(delivery);
+      }
       if (dossier) {
         if (Number.isFinite(dossier.sourceCount)) {
           card.append(create('p', `${dossier.sourceCount} sources reviewed · ${dossier.webSearchAvailable ? 'External search included' : 'Website research only'}`, 'small'));
@@ -2279,7 +2326,7 @@ async function renderResearchQueue() {
           }
           card.append(findings);
         }
-        if (job.stage === 'ready' && dossier.outreach && dossier.contact) {
+        if (job.stage === 'ready' && !running && dossier.outreach && dossier.contact) {
           card.append(button('Review email draft', () => {
             const email = dossier.contact.email;
             if (blocked(email)) return report('Outreach is stopped for this address.', true);
@@ -2291,12 +2338,8 @@ async function renderResearchQueue() {
             if (!lead.email) lead.email = email;
             persist();
             compose(lead, null, null, {
-              ...dossier.outreach, to: email,
-              onSent: sent => {
-                api(endpoint, { action: 'sent', fingerprint: job.fingerprint, threadId: sent.threadId }).then(render).catch(error => {
-                  report(`Email sent. Research Queue status could not be updated. ${error.message}`, true);
-                });
-              }
+              ...dossier.outreach, to: email, researchFingerprint: job.fingerprint,
+              onSent: () => load()
             });
           }, 'btn-soft'));
         }
@@ -2316,7 +2359,7 @@ async function renderResearchQueue() {
         jobs.length ? 'Try a different search or status.' : 'Queue a saved business or start from New Matches.'));
       if (filtered.length > limit) list.append(button(`Show ${Math.min(12, filtered.length - limit)} more`, () => showJobs(limit + 12), true));
     }
-    for (const [group, label] of Object.entries({ all: 'All jobs', active: 'In queue', ready: 'Drafts ready', review: 'Needs attention', history: 'History' })) {
+    for (const [group, label] of Object.entries({ all: 'All jobs', active: 'In queue', ready: 'Drafts ready', review: 'Needs attention', sent: 'Emails sent', history: 'Cancelled' })) {
       const filter = button(label, () => {
         researchFilter = group;
         for (const peer of filters.children) peer.setAttribute('aria-pressed', String(peer === filter));
@@ -2325,7 +2368,7 @@ async function renderResearchQueue() {
       filter.setAttribute('aria-pressed', String(researchFilter === group));
       filters.append(filter);
     }
-    search.oninput = () => showJobs();
+    search.oninput = () => { searchValue = search.value; showJobs(); };
     showJobs();
     const feed = create('section', '', 'surface research-feed');
     feed.append(toolbar, filters, list);
@@ -2341,6 +2384,9 @@ async function renderResearchQueue() {
     catch (error) { feedback.textContent = error.message; }
     finally { if (trigger) trigger.disabled = false; }
   }
+  researchPollTimer = setInterval(() => {
+    if (canPoll()) render(true).catch(() => {});
+  }, 15000);
   await load();
 }
 
@@ -7137,10 +7183,12 @@ function compose(lead, conversation, parent, customPitch = null) {
     submit.disabled = true; feedback.textContent = 'Sending…';
     try {
       const htmlBody = richCb.checked ? buildRichHtmlEmailWithEvidence(values.body, lead, true) : '';
+      if (customPitch?.researchFingerprint) await workspaceWrite;
       const sent = await api('/api/send', {
         ...values,
         ...(htmlBody ? { htmlBody } : {}),
         leadId: lead.id,
+        researchFingerprint: customPitch?.researchFingerprint,
         attachments: picker.getAttachments(),
         requestId,
         threadId: conversation?.id,
@@ -7161,7 +7209,8 @@ function compose(lead, conversation, parent, customPitch = null) {
         targetHash: '#inbox',
         inboxKey: norm(values.to)
       });
-      persist(); dialog.close(); report('Email sent to ' + values.to + '.');
+      persist(); dialog.close();
+      report(sent.trackingError ? 'Email sent, but Inbox tracking could not be saved.' : 'Email sent to ' + values.to + '.', sent.trackingError);
     } catch (e) { feedback.textContent = e.message; submit.disabled = false; }
   };
   show('Email ' + lead.name, form);
@@ -8902,6 +8951,7 @@ function navigate() {
   if (page === 'discover' && results.length) { renderResults(); updateScrapeBanner(); }
   if (page === 'business') renderBusinessPage();
   if (page === 'research') renderResearchQueue();
+  else clearInterval(researchPollTimer);
   if (page === 'inbox') refresh();
   if (page === 'broadcast') renderBroadcast();
   if (page === 'profile') renderProfile();

@@ -502,6 +502,7 @@ table.data-table tr:last-child td{border-bottom:0}
 .research-metric-icon{display:grid;place-items:center;width:30px;height:30px;margin-bottom:4px;border-radius:8px}
 .research-active{--research-tone:#1d527c;--research-tint:#eaf3fb}
 .research-ready{--research-tone:#076649;--research-tint:#e8f7ef}
+.research-sent{--research-tone:#315a51;--research-tint:#e7f5f1}
 .research-review{--research-tone:#82520c;--research-tint:#fff4dc}
 .research-history{--research-tone:#435763;--research-tint:#eef2f5}
 .research-metric-icon,.research-status{background:var(--research-tint);color:var(--research-tone)}
@@ -523,6 +524,12 @@ table.data-table tr:last-child td{border-bottom:0}
 .research-job-name h3{margin:0;font-size:15px}
 .research-status{padding:4px 8px;border-radius:999px;font-size:11px;font-weight:700}
 .research-job > button{justify-self:start}
+.research-progress{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;margin:4px 0;padding:0;list-style:none}
+.research-progress li{border-top:3px solid var(--line);padding-top:5px;color:var(--muted);font-size:11px;line-height:1.35}
+.research-progress li.complete{border-color:#45ad89;color:var(--green-dark);font-weight:600}
+.research-progress li[aria-current=step]{border-color:var(--green);color:var(--ink);font-weight:750}
+.research-receipt{display:grid;gap:3px;border:1px solid var(--line);border-radius:9px;background:#f7fbfa;padding:10px 12px}
+.research-receipt > button{justify-self:start;margin-top:3px}
 .research-findings{border-top:1px solid var(--line);padding:8px 0 0}
 .research-findings summary{cursor:pointer;color:var(--green-dark);font-size:13px;font-weight:650}
 .research-findings p{margin-top:8px}
