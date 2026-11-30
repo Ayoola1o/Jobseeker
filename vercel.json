@@ -4,6 +4,9 @@
       "maxDuration": 60
     }
   },
+  "crons": [
+    { "path": "/api/cron/discovery", "schedule": "0 7 * * *" }
+  ],
   "rewrites": [
     { "source": "/admin", "destination": "/admin.html" },
     { "source": "/admin/", "destination": "/admin.html" },

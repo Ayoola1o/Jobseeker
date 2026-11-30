@@ -121,6 +121,8 @@ let currentScrapeStep = '';
 let refreshing = false;
 let enrichingAll = false;
 const messages = new Map();
+const inboxCopilotResults = new Map();
+const inboxCopilotDrafts = new Map();
 
 const statusNames = {
   interested: 'Interested',
@@ -1305,9 +1307,17 @@ function empty(iconName, title, description) {
   return box;
 }
 
+let workspaceWrite = Promise.resolve();
 function syncWorkspaceToServer() {
   if (!currentUser?.id) return;
-  api('/api/workspace', { userId: currentUser.id, leads, settings }).catch(() => {});
+  const userId = currentUser.id;
+  const snapshot = JSON.parse(JSON.stringify({ userId, leads, settings }));
+  const request = workspaceWrite.then(() => {
+    if (currentUser?.id !== userId) throw new Error('Workspace changed before saving.');
+    return api('/api/workspace', snapshot);
+  });
+  workspaceWrite = request.catch(() => {});
+  return request;
 }
 
 function persist() {
@@ -1365,9 +1375,10 @@ function socialLinks(item) {
 }
 
 function leadStatus(lead) {
+  if (['unsubscribe', 'bounced'].includes(lead.classification)) return statusNames[lead.classification];
+  if (lead.due && lead.due <= new Date().toLocaleDateString('en-CA')) return 'Follow-up due';
   if (lead.classification && statusNames[lead.classification]) return statusNames[lead.classification];
   if (lead.replied) return 'Replied';
-  if (lead.due && lead.due <= new Date().toLocaleDateString('en-CA')) return 'Follow-up due';
   if ((lead.threads || []).length) return 'Contacted';
   return lead.email ? 'New' : 'Needs email';
 }
@@ -2040,7 +2051,304 @@ function renderDashboard() {
   botRow.append(sourceCard, recentCard);
 
   deskWrap.append(headerBar, kpiGrid, midRow, botRow);
-  container.replaceChildren(mobWrap, deskWrap);
+  container.replaceChildren(mobWrap, renderActionQueue(), deskWrap);
+}
+
+function renderActionQueue() {
+  const queue = create('section', '', 'surface outreach-queue');
+  queue.append(create('h2', 'Outreach Action Queue'),
+    button('New Matches', openRecurringDiscovery, true),
+    button('Research Queue', openResearchQueue, true));
+  const items = [];
+  for (const group of getInboxGroups()) {
+    const last = group.messages.at(-1);
+    if (last?.kind !== 'reply' || last.sent || blocked(group.email)) continue;
+    items.push({ lead: group.lead, reason: 'Reply awaiting response', label: 'Review reply', action: () => {
+      selectedInboxKey = group.key;
+      mobileInboxView = 'thread';
+      location.hash = '#inbox';
+      renderInbox();
+    } });
+  }
+  for (const lead of leads) {
+    if (leadStatus(lead) !== 'Follow-up due' || blocked(lead.email)) continue;
+    const conversation = (lead.threads || []).filter(item => item.mailbox === account.mailbox)
+      .sort((a, b) => b.time - a.time)[0];
+    items.push({ lead, reason: `Follow-up due · ${lead.due}`, label: 'Open follow-up draft', action: () => {
+      if (!conversation) return compose(lead);
+      api('/api/thread', { id: conversation.id, mailbox: conversation.mailbox }).then(thread => {
+        const parent = thread.findLast(message => ['sent', 'reply'].includes(message.kind));
+        if (parent) compose(lead, conversation, parent, { onSent: () => { lead.due = ''; } });
+        else report('No message is available for this follow-up.', true);
+      }).catch(error => report(error.message, true));
+    } });
+  }
+  for (const enrollment of settings.sequences || []) {
+    if (enrollment.status !== 'active' || enrollment.nextDueAt > Date.now()) continue;
+    const lead = leads.find(item => item.id === enrollment.leadId);
+    if (!lead || lead.replied || blocked(lead.email) || ['interested', 'bounced', 'unsubscribe', 'declined'].includes(lead.classification)) continue;
+    items.push({ lead, reason: 'Sequence touchpoint due', label: 'Open sequence queue', action: () => {
+      campaignView = 'sequences';
+      location.hash = '#broadcast';
+      renderBroadcast();
+    } });
+  }
+  for (const lead of leads) {
+    if (lead.replied || lead.threads?.length || ['unsubscribe', 'bounced', 'declined'].includes(lead.classification) || blocked(lead.email)) continue;
+    if (lead.email) items.push({ lead, reason: 'Public email available', label: 'Open first-touch draft', action: () => compose(lead, null, null,
+      lead.aiBrief?.pitchBody ? { subject: lead.aiBrief.pitchSubject, body: lead.aiBrief.pitchBody } : null) });
+    else if (lead.website) items.push({ lead, reason: 'Missing email address', label: 'Find contact', action: event => enrichItemEmail(lead, event.currentTarget) });
+  }
+  const list = create('div', '', 'stack');
+  function showItems(limit) {
+    list.replaceChildren();
+    for (const item of items.slice(0, limit)) {
+      const row = create('div', '', 'outreach-queue-row');
+      const copy = create('div');
+      copy.append(create('strong', item.lead.name), create('p', item.reason, 'small'));
+      row.append(copy, button(item.label, item.action, true));
+      list.append(row);
+    }
+    if (items.length > limit) list.append(button(`Show all ${items.length} actions`, () => showItems(items.length), true));
+    if (!items.length) list.append(create('p', 'No outreach actions are due.', 'small'));
+  }
+  showItems(8);
+  queue.append(list);
+  const activity = Object.values(settings.inboxMetrics || {});
+  const sent = activity.filter(item => Number.isFinite(item.responseMs));
+  const suggestions = activity.filter(item => item.suggested);
+  if (sent.length || suggestions.length) {
+    const minutes = sent.length ? Math.round(sent.reduce((sum, item) => sum + item.responseMs, 0) / sent.length / 60000) : null;
+    const draftCount = suggestions.filter(item => item.used).length;
+    queue.append(create('p', [
+      minutes === null ? '' : `Average reply time: ${minutes} min across ${sent.length} replies`,
+      suggestions.length ? `Copilot drafts sent: ${draftCount} of ${suggestions.length} suggested` : ''
+    ].filter(Boolean).join(' · '), 'small'));
+  }
+  return queue;
+}
+
+function recordInboxActivity(key, update) {
+  const metrics = settings.inboxMetrics ||= {};
+  metrics[key] = { ...metrics[key], ...update };
+  const keys = Object.keys(metrics);
+  for (const oldKey of keys.slice(0, Math.max(0, keys.length - 200))) delete metrics[oldKey];
+}
+
+async function openResearchQueue() {
+  const endpoint = '/api/research/jobs';
+  const content = create('div', '', 'stack');
+  const feedback = create('p', 'Loading research jobs…', 'small');
+  feedback.setAttribute('role', 'status');
+  content.append(feedback);
+  show('Research Queue', content);
+  async function update(input, trigger) {
+    trigger.disabled = true;
+    try {
+      await api(endpoint, input);
+      await render();
+    } catch (error) {
+      feedback.textContent = error.message;
+    } finally {
+      trigger.disabled = false;
+    }
+  }
+  async function render() {
+    const { jobs, schedule } = await api(endpoint);
+    if (!content.isConnected) return;
+    feedback.textContent = '';
+    const scheduleForm = create('form', '', 'stack');
+    const runTime = field('Daily run time', 'runTime', schedule.run_time.slice(0, 5), { type: 'time', required: true });
+    const zone = field('Time zone', 'timeZone', schedule.time_zone, { required: true, maxLength: 80 });
+    const zones = create('datalist');
+    zones.id = 'research-time-zones';
+    for (const value of [...new Set(['Africa/Lagos', 'UTC', ...(Intl.supportedValuesOf?.('timeZone') || [])])]) {
+      zones.append(new Option(value, value));
+    }
+    zone.lastChild.setAttribute('list', zones.id);
+    const saveSchedule = create('button', 'Save schedule');
+    scheduleForm.append(create('h3', 'Daily research schedule'), runTime, zone, zones, saveSchedule);
+    if (schedule.last_run_on) scheduleForm.append(create('p', `Last run in this time zone: ${schedule.last_run_on}`, 'small'));
+    scheduleForm.onsubmit = async event => {
+      event.preventDefault();
+      const values = Object.fromEntries(new FormData(scheduleForm));
+      saveSchedule.disabled = true;
+      try {
+        await api(endpoint, { action: 'schedule', ...values, timeZone: values.timeZone.trim() });
+        await render();
+        feedback.textContent = 'Daily schedule saved.';
+      } catch (error) { feedback.textContent = error.message; }
+      finally { saveSchedule.disabled = false; }
+    };
+    const controls = create('div', '', 'actions');
+    controls.append(button('Refresh', () => render().catch(error => { feedback.textContent = error.message; }), true));
+    const eligible = leads.filter(lead => !lead.threads?.length && !['unsubscribe', 'declined', 'bounced'].includes(lead.classification));
+    if (eligible.length) {
+      const saved = selectField('Saved business', 'research-lead', Object.fromEntries(eligible.map(lead =>
+        [lead.id, [lead.name, lead.city].filter(Boolean).join(' · ')])));
+      controls.append(saved, button('Queue research', event =>
+        update({ action: 'enqueue', leadId: saved.lastChild.value }, event.currentTarget), true));
+    }
+    const list = create('div', '', 'stack');
+    const stageNames = {
+      queued: 'Queued', evidence: 'Sources collected', ready: 'Draft ready', review: 'Needs review',
+      failed: 'Failed', cancelled: 'Cancelled', sent: 'Sent'
+    };
+    if (!jobs.length) list.append(create('p', 'Queue a saved business or turn on research for a recurring search.', 'small'));
+    for (const job of jobs) {
+      const card = create('article', '', 'surface card-pad stack');
+      const stage = Date.parse(job.lease_until) > Date.now() ? 'Research in progress' : stageNames[job.stage];
+      card.append(create('h3', job.business.name), create('p', stage, 'small'));
+      if (job.last_error) card.append(create('p', job.last_error, 'small'));
+      const dossier = job.dossier;
+      if (dossier) {
+        if (Number.isFinite(dossier.sourceCount)) {
+          card.append(create('p', `${dossier.sourceCount} sources reviewed · ${dossier.webSearchAvailable ? 'External search included' : 'Website research only'}`, 'small'));
+        }
+        if (dossier.summary) card.append(create('p', dossier.summary));
+        if (dossier.reason) card.append(create('p', dossier.reason, 'small'));
+        if (dossier.contact) {
+          const contact = create('p', dossier.contact.email + ' ', 'small');
+          const source = website(dossier.contact.url, 'Contact source');
+          if (source) contact.append(source);
+          card.append(contact);
+        }
+        if (dossier.findings.length) {
+          const findings = create('details');
+          findings.append(create('summary', `Research findings (${dossier.findings.length})`));
+          for (const finding of dossier.findings) {
+            const paragraph = create('p', finding.statement);
+            const source = website(finding.url, 'View source');
+            if (source) paragraph.append(document.createTextNode(' '), source);
+            findings.append(paragraph, create('blockquote', finding.quote));
+          }
+          card.append(findings);
+        }
+        if (job.stage === 'ready' && dossier.outreach && dossier.contact) {
+          card.append(button('Review email draft', () => {
+            const email = dossier.contact.email;
+            if (blocked(email)) return report('Outreach is stopped for this address.', true);
+            upsertLeadIntoFolder({ ...job.business, email }, 'Research Queue');
+            const lead = duplicate(job.business);
+            if (!lead || lead.threads?.length || ['unsubscribe', 'declined', 'bounced'].includes(lead.classification)) {
+              return report('This business has already been contacted or excluded.', true);
+            }
+            if (!lead.email) lead.email = email;
+            persist();
+            compose(lead, null, null, {
+              ...dossier.outreach, to: email,
+              onSent: sent => {
+                api(endpoint, { action: 'sent', fingerprint: job.fingerprint, threadId: sent.threadId }).catch(error => {
+                  report(`Email sent. Research Queue status could not be updated. ${error.message}`, true);
+                });
+              }
+            });
+          }, true));
+        }
+      }
+      if (['queued', 'evidence'].includes(job.stage)) card.append(button('Cancel research', event =>
+        update({ action: 'cancel', fingerprint: job.fingerprint }, event.currentTarget), true));
+      if (['failed', 'review', 'cancelled'].includes(job.stage)) card.append(button('Retry research', event =>
+        update({ action: 'retry', fingerprint: job.fingerprint }, event.currentTarget), true));
+      list.append(card);
+    }
+    content.replaceChildren(scheduleForm, feedback, controls, list);
+  }
+  try { await render(); }
+  catch (error) { feedback.textContent = error.message; }
+}
+
+async function openRecurringDiscovery() {
+  const endpoint = '/api/discovery/recurring';
+  const content = create('div', '', 'stack recurring-discovery');
+  show('New Matches', content);
+  async function update(action, trigger) {
+    trigger.disabled = true;
+    try {
+      await api(endpoint, action);
+      await render();
+    } catch (error) {
+      report(error.message, true);
+    } finally {
+      trigger.disabled = false;
+    }
+  }
+  async function render() {
+    const { schedules, matches } = await api(endpoint);
+    if (!content.isConnected) return;
+    const form = create('form', '', 'stack');
+    const add = create('button', 'Schedule search');
+    form.append(create('h3', 'Recurring searches'),
+      field('Industry', 'industry', $('#industry-input')?.value || '', { required: true, maxLength: 50 }),
+      field('City', 'city', $('#city-input')?.value || '', { required: true, maxLength: 75 }),
+      field('Target platform', 'platform', '', { placeholder: 'Optional', maxLength: 80 }),
+      field('Exclude terms', 'exclude', '', { placeholder: 'Optional, comma-separated', maxLength: 240 }),
+      selectField('Run cadence', 'cadence', { weekly: 'Weekly', daily: 'Daily' }, 'weekly'),
+      selectField('Research new matches', 'prepareMatches', { no: 'Off', yes: 'Prepare dossiers and drafts' }, 'no'), add);
+    form.onsubmit = event => {
+      event.preventDefault();
+      const { industry, city, platform, exclude, cadence, prepareMatches } = Object.fromEntries(new FormData(form));
+      update({ action: 'create', industry, city, cadence, prepareMatches: prepareMatches === 'yes',
+        profile: { industry, platform, exclude } }, add);
+    };
+    const schedulesList = create('div', '', 'stack');
+    for (const schedule of schedules) {
+      const row = create('div', '', 'outreach-queue-row');
+      const name = create('div');
+      const status = { quota: 'Daily quota reached', retry: 'Will retry', complete: 'Last run completed' }[schedule.last_status];
+      name.append(create('strong', `${schedule.industry} · ${schedule.city}`),
+        create('p', schedule.enabled ? [`Due from ${new Date(schedule.next_run_at).toLocaleDateString()}`, status].filter(Boolean).join(' · ') : 'Paused', 'small'));
+      const cadence = selectField('Cadence', 'cadence', { weekly: 'Weekly', daily: 'Daily' }, schedule.cadence);
+      cadence.lastChild.onchange = event => update({ action: 'cadence', id: schedule.id, cadence: event.target.value }, event.target);
+      row.append(name, cadence, button(schedule.enabled ? 'Pause' : 'Resume', event =>
+        update({ action: 'toggle', id: schedule.id, enabled: !schedule.enabled }, event.currentTarget), true),
+        button(schedule.prepare_matches ? 'Stop queuing research' : 'Auto-queue research', event =>
+          update({ action: 'prepare', id: schedule.id, enabled: !schedule.prepare_matches }, event.currentTarget), true));
+      schedulesList.append(row);
+    }
+    const saved = matches.filter(match => match.state === 'saved');
+    const contacted = saved.filter(match => duplicate(match.business)?.threads?.length).length;
+    const fresh = matches.filter(match => match.state === 'new');
+    const digest = create('div', '', 'stack');
+    digest.append(create('h3', `New Matches (${fresh.length})`),
+      create('p', `${saved.length} saved · ${contacted} contacted`, 'small'));
+    if (!fresh.length) digest.append(create('p', 'New results will appear here after your scheduled search runs.', 'small'));
+    for (const match of fresh) {
+      const business = match.business;
+      const row = create('article', '', 'outreach-queue-row');
+      const info = create('div');
+      info.append(create('strong', business.name), create('p', match.reasons.join(' · '), 'small'));
+      const source = website(business.source, 'View source') || website(business.website, 'View website');
+      if (source) info.append(source);
+      const save = button('Save', async () => {
+        save.disabled = true;
+        try {
+          upsertLeadIntoFolder(business, 'Recurring discovery');
+          const lead = duplicate(business);
+          persist();
+          await workspaceWrite;
+          await update({ action: 'save', fingerprint: match.fingerprint, leadId: lead?.id }, save);
+        } catch (error) {
+          report(error.message, true);
+        } finally { save.disabled = false; }
+      }, true);
+      const research = button('Research', async () => {
+        research.disabled = true;
+        try {
+          await api('/api/research/jobs', { action: 'enqueue', fingerprint: match.fingerprint });
+          await openResearchQueue();
+        } catch (error) { report(error.message, true); }
+        finally { research.disabled = false; }
+      }, true);
+      row.append(info, save, research, button('Dismiss', event =>
+        update({ action: 'dismiss', fingerprint: match.fingerprint }, event.currentTarget), true));
+      digest.append(row);
+    }
+    content.replaceChildren(digest, form, schedulesList);
+  }
+  content.append(create('p', 'Loading matches…', 'small'));
+  try { await render(); }
+  catch (error) { content.replaceChildren(create('p', error.message)); }
 }
 
 /* ---------------- FIND BUSINESSES (Figma Table + Pagination) ---------------- */
@@ -4450,13 +4758,14 @@ function renderBroadcast() {
     // Active Touchpoint Execution Queue
     const queueCard = create('article', '', 'surface card-pad stack');
     const activeEnrollments = (settings.sequences || []).filter(e => e.status === 'active');
+    const dueEnrollments = activeEnrollments.filter(item => !item.nextDueAt || item.nextDueAt <= Date.now());
     queueCard.append(
-      create('h2', `Active Touchpoint Queue (${activeEnrollments.length})`),
+      create('h2', `Due Touchpoints (${dueEnrollments.length})`),
       create('p', 'Execute email, phone call, and DM steps. Sequences automatically pause when a lead replies or bounces.', 'small')
     );
-    if (activeEnrollments.length) {
+    if (dueEnrollments.length) {
       const qWrap = create('div', '', 'stack');
-      for (const enr of activeEnrollments.slice(0, 25)) {
+      for (const enr of dueEnrollments.slice(0, 25)) {
         const lead = leads.find(l => l.id === enr.leadId);
         const seq = SALES_SEQUENCES_CATALOG.find(s => s.id === enr.seqId) || SALES_SEQUENCES_CATALOG[0];
         if (!lead) continue;
@@ -4476,11 +4785,14 @@ function renderBroadcast() {
         const acts = create('div', '', 'actions');
         if (stepObj.channel === 'email') {
           acts.append(btnWithIcon('mail', 'Send Email', () => {
-            compose(lead, {
+            const step = enr.currentStep;
+            compose(lead, null, null, {
               subject: interpolateTemplate(stepObj.subject || '', lead),
-              body: interpolateTemplate(stepObj.body || '', lead)
+              body: interpolateTemplate(stepObj.body || '', lead),
+              onSent: () => {
+                if (enr.status === 'active' && enr.currentStep === step) advanceSequenceEnrollment(enr, seq);
+              }
             });
-            advanceSequenceEnrollment(enr, seq);
           }, 'btn-soft', 13));
         } else if (stepObj.channel === 'call') {
           acts.append(btnWithIcon('phone', 'Call & Script', () => {
@@ -4491,7 +4803,8 @@ function renderBroadcast() {
           }, '', 13));
         } else {
           acts.append(btnWithIcon('copy', 'Copy DM & Complete', async () => {
-            try { await navigator.clipboard.writeText(interpolateTemplate(stepObj.body || '', lead)); } catch {}
+            try { await navigator.clipboard.writeText(interpolateTemplate(stepObj.body || '', lead)); }
+            catch { report('Could not copy the message.', true); return; }
             advanceSequenceEnrollment(enr, seq);
             renderBroadcast();
             report(`Copied DM message for ${lead.name} & advanced sequence!`);
@@ -4502,6 +4815,8 @@ function renderBroadcast() {
         qWrap.append(row);
       }
       queueCard.append(qWrap);
+    } else if (activeEnrollments.length) {
+      queueCard.append(create('p', 'Your remaining touchpoints are scheduled for a later date.', 'small'));
     } else {
       queueCard.append(empty('layers', 'No active sequence touchpoints yet', 'Enroll a folder or your Hot AI-Scored leads above to start booking meetings.'));
     }
@@ -4957,7 +5272,8 @@ function renderInbox() {
       persist();
       report(lead.due ? `Follow-up scheduled for ${lead.name} on ${lead.due}.` : `Cleared follow-up reminder for ${lead.name}.`);
     };
-    headControls.append(dueInput, classify(lead, conversation));
+    const statusSelect = classify(lead, unifiedMsgs.at(-1)?._conversation || conversation);
+    headControls.append(dueInput, statusSelect);
     threadHead.append(headTopRow, headControls);
 
     // Compact Mobile Diagnostic Strip (visible on <= 860px right below thread header)
@@ -5048,11 +5364,91 @@ function renderInbox() {
     const replyBox = create('textarea');
     replyBox.placeholder = `Write a reply…`;
     replyBox.required = true;
+    const latestMessage = unifiedMsgs.at(-1);
+    const replyConversation = latestMessage?._conversation || conversation;
+    const draftKey = JSON.stringify([threadKey(replyConversation), latestMessage?.id]);
+    replyBox.value = inboxCopilotDrafts.get(draftKey) || '';
+    replyBox.addEventListener('input', () => {
+      if (inboxCopilotDrafts.has(draftKey)) inboxCopilotDrafts.set(draftKey, replyBox.value);
+    });
     const sendReplyBtn = create('button', '', 'reply-send-btn');
     sendReplyBtn.type = 'submit';
     sendReplyBtn.append(iconEl('send', 14), document.createTextNode('Send'));
     inputRow.append(replyBox, sendReplyBtn);
 
+    if (latestMessage?.kind === 'reply' && !latestMessage.sent && latestMessage.body?.trim()) {
+      const panel = create('section', '', 'inbox-copilot');
+      const output = create('div', '', 'inbox-copilot-output');
+      output.setAttribute('aria-live', 'polite');
+      const resultKey = draftKey;
+      function showSuggestion(suggestion) {
+        if (!panel.isConnected) return;
+        output.replaceChildren(create('p', suggestion.summary));
+        if (suggestion.evidence) output.append(create('blockquote', suggestion.evidence));
+        if (suggestion.nextAction) output.append(create('p', suggestion.nextAction));
+        if (suggestion.draft) {
+          const preview = create('details');
+          preview.append(create('summary', 'Preview suggested reply'), create('p', suggestion.draft));
+          output.append(preview, button('Use suggested reply', () => {
+            if (replyBox.value.trim() && !confirm('Replace the current reply with this suggestion?')) return;
+            replyBox.value = suggestion.draft;
+            inboxCopilotDrafts.set(draftKey, replyBox.value);
+            replyBox.focus();
+          }, true));
+        }
+        if (suggestion.intent === 'reconnect') {
+          const reminder = create('input');
+          reminder.type = 'date';
+          reminder.setAttribute('aria-label', 'Suggested follow-up date');
+          reminder.value = suggestion.reminderDate;
+          output.append(reminder, button('Set follow-up reminder', () => {
+            if (!reminder.value) return reminder.focus();
+            dueInput.value = reminder.value;
+            dueInput.onchange();
+          }, true));
+        }
+        if (suggestion.intent === 'opt_out') {
+          output.append(button('Confirm opt-out', () => {
+            statusSelect.value = 'unsubscribe';
+            statusSelect.onchange();
+            dueInput.value = '';
+            report(`Outreach stopped for ${lead.name}.`);
+          }, true));
+        }
+      }
+      function displayRequest(request) {
+        analyze.disabled = true;
+        output.replaceChildren(create('p', 'Reviewing the latest reply…', 'small'));
+        request.then(showSuggestion, error => {
+          output.replaceChildren(create('p', error.message, 'small'));
+        }).finally(() => { analyze.disabled = false; });
+      }
+      const analyze = button('Analyze latest reply', () => {
+        const userId = currentUser?.id;
+        const request = api('/api/inbox/copilot', {
+          id: replyConversation.id, mailbox: replyConversation.mailbox, messageId: latestMessage.id
+        }).then(suggestion => {
+          if (suggestion.draft && currentUser?.id === userId) {
+            recordInboxActivity(draftKey, { suggested: true });
+            localStorage.setItem(userSettingsKey(userId), JSON.stringify(settings));
+            syncWorkspaceToServer();
+            renderDashboard();
+          }
+          return suggestion;
+        });
+        inboxCopilotResults.set(resultKey, request);
+        if (inboxCopilotResults.size > 30) inboxCopilotResults.delete(inboxCopilotResults.keys().next().value);
+        request.catch(() => {
+          if (inboxCopilotResults.get(resultKey) === request) inboxCopilotResults.delete(resultKey);
+        });
+        displayRequest(request);
+      }, true);
+      panel.append(create('h3', 'Inbox Copilot'),
+        create('p', 'Gemini uses recent messages and lead context to suggest a reply.', 'small'), analyze, output);
+      replyForm.append(panel);
+      const cached = inboxCopilotResults.get(resultKey);
+      if (cached) displayRequest(cached);
+    }
     replyForm.append(chipsRow);
     if (attChips) replyForm.append(attChips);
     replyForm.append(inputRow);
@@ -5063,11 +5459,16 @@ function renderInbox() {
       if (!text) return;
       const targetConv = unifiedMsgs.at(-1)?._conversation || conversation;
       const targetThreadMsgs = messages.get(threadKey(targetConv)) || [];
-      const lastIncoming = targetThreadMsgs.findLast(m => !m.sent);
+      const lastIncoming = targetThreadMsgs.findLast(m => m.kind === 'reply');
       const replyTarget = lastIncoming || targetThreadMsgs.at(-1);
+      if (blocked(targetConv.to || activeGroup.email)) {
+        report('Outreach is stopped for this email address.', true);
+        return;
+      }
       sendReplyBtn.disabled = true;
       sendReplyBtn.textContent = 'Sending…';
       try {
+        const usedCopilot = Boolean(inboxCopilotDrafts.get(draftKey));
         await api('/api/send', {
           to: targetConv.to || activeGroup.email,
           subject: targetConv.subject,
@@ -5077,11 +5478,17 @@ function renderInbox() {
           threadId: targetConv.id,
           parentId: replyTarget?.id
         });
+        if (latestMessage?.kind === 'reply' && Number(latestMessage.time) > 0) {
+          recordInboxActivity(draftKey, { responseMs: Math.max(0, Date.now() - Number(latestMessage.time)), used: usedCopilot });
+        }
+        inboxCopilotDrafts.delete(draftKey);
         replyBox.value = '';
         replyAtts.clear();
-        await syncThread(lead, targetConv);
+        if (lead.due && lead.due <= new Date().toLocaleDateString('en-CA')) lead.due = '';
         if (currentUser?.usage) currentUser.usage.emailsToday = (currentUser.usage.emailsToday || 0) + 1;
         persist();
+        await syncThread(lead, targetConv).catch(() => {});
+        renderInbox();
         report(`Reply sent to ${lead.name}.`);
       } catch (err) {
         report(err.message, true);
@@ -5191,6 +5598,11 @@ function classify(lead, conversation) {
     if (['unsubscribe', 'bounced'].includes(select.value)) {
       lead.suppressed = [...new Set([...(lead.suppressed || []), norm(conversation.to || lead.email)])];
       lead.due = '';
+      for (const enrollment of settings.sequences || []) {
+        if (enrollment.leadId === lead.id && enrollment.status === 'active') {
+          enrollment.status = select.value === 'bounced' ? 'bounced_stopped' : 'paused_outcome';
+        }
+      }
     }
     persist();
   };
@@ -5203,19 +5615,21 @@ async function syncThread(lead, conversation) {
   messages.set(key, thread);
   const incoming = thread.filter(message => !message.sent);
   const seen = new Set(conversation.seen || []);
-  const hasBounce = incoming.some(m => m.kind === 'bounce');
-  if (hasBounce) {
+  const newBounce = incoming.some(m => m.kind === 'bounce' && !seen.has(m.id));
+  if (newBounce) {
     lead.emailStatus = 'bounced';
-    lead.classification ||= 'bounced';
+    if (lead.classification !== 'unsubscribe') lead.classification = 'bounced';
+    lead.suppressed = [...new Set([...(lead.suppressed || []), norm(conversation.to || lead.email)])];
+    lead.due = '';
     if (Array.isArray(settings.sequences)) {
-      for (const enr of settings.sequences) if (enr.leadId === lead.id) enr.status = 'bounced_stopped';
+      for (const enr of settings.sequences) {
+        if (enr.leadId === lead.id && enr.status === 'active') enr.status = 'bounced_stopped';
+      }
     }
   }
-  if (incoming.some(message => !seen.has(message.id))) {
-    const newestReply = incoming.filter(message => !seen.has(message.id)).at(-1) || incoming.at(-1);
-    if (newestReply?.kind === 'reply') {
-      lead.emailStatus = 'verified_active';
-    }
+  const newestReply = incoming.findLast(message => message.kind === 'reply' && !seen.has(message.id));
+  if (newestReply) {
+    if (!newBounce && lead.emailStatus !== 'bounced') lead.emailStatus = 'verified_active';
     if (newestReply?.signatureMeta) {
       if (newestReply.signatureMeta.roleTitle && !lead.roleTitle) lead.roleTitle = newestReply.signatureMeta.roleTitle;
       if (newestReply.signatureMeta.businessPhone && !lead.phone) lead.phone = newestReply.signatureMeta.businessPhone;
@@ -5228,7 +5642,6 @@ async function syncThread(lead, conversation) {
     }
     lead.replied = true;
     lead.due = '';
-    conversation.seen = incoming.map(message => message.id);
     if (selectedInboxKey !== key || location.hash !== '#inbox') {
       conversation.unread = true;
     }
@@ -5241,8 +5654,11 @@ async function syncThread(lead, conversation) {
       targetHash: '#inbox',
       inboxKey: norm(conversation.to || lead.email)
     });
-    persist();
     report(`New reply received from ${lead.name}! Open Inbox to read and follow up.`);
+  }
+  if (newBounce || newestReply) {
+    conversation.seen = incoming.map(message => message.id);
+    persist();
   }
   return thread;
 }
@@ -6527,7 +6943,7 @@ function compose(lead, conversation, parent, customPitch = null) {
   const recipient = parent
     ? (parent.sent ? (parent.to || conversation?.to || lead.email) : (parent.replyTo || parent.from))
         .match(/<([^>]+)>/)?.[1] || (parent.sent ? (parent.to || conversation?.to || lead.email) : (parent.replyTo || parent.from))
-    : lead.email;
+    : customPitch?.to || lead.email;
 
   const defaultTpl = parent ? (settings.templates.find(t => t.id === 'followup') || settings.templates[0]) : settings.templates[0];
   const tplWrapper = create('label', 'Template');
@@ -6538,6 +6954,7 @@ function compose(lead, conversation, parent, customPitch = null) {
   tplWrapper.append(tplSelect);
 
   const to = field('To', 'to', recipient, { type: 'email', required: true, maxLength: 254 });
+  if (customPitch?.to) to.lastChild.readOnly = true;
   const subject = field('Subject', 'subject', customPitch?.subject || interpolateTemplate(defaultTpl?.subject || 'Quick introduction to {{business_name}}', lead), { required: true });
   const body = field('Message', 'body', customPitch?.body || interpolateTemplate(defaultTpl?.body || '', lead), { type: 'textarea', required: true, maxLength: 16000 });
   body.lastChild.style.minHeight = '190px';
@@ -6647,6 +7064,7 @@ function compose(lead, conversation, parent, customPitch = null) {
       }
       if (!lead.email) lead.email = values.to;
       if (!lead.due && settings.defaultFollowUpDays > 0) lead.due = futureDateString(settings.defaultFollowUpDays);
+      customPitch?.onSent?.(sent);
       if (currentUser?.usage) currentUser.usage.emailsToday = (currentUser.usage.emailsToday || 0) + 1;
       pushNotification({
         icon: 'send',
@@ -8511,6 +8929,8 @@ function applyUserSession(user, serverLeads = [], serverSettings = {}, serverMai
 
   if (!isHydration) {
     leadsPage = 1; activeBusinessId = null; selectedInboxKey = null; messages.clear();
+    inboxCopilotResults.clear();
+    inboxCopilotDrafts.clear();
     if (!streamActive) restoreDiscoverySession(user.id);
     persist();
   } else {
@@ -8548,6 +8968,8 @@ function applyUserSession(user, serverLeads = [], serverSettings = {}, serverMai
 
 function showAuthScreen() {
   currentUser = null; adminOverviewData = null; leads = []; results = []; resultsPage = 1; activeBusinessId = null; selectedInboxKey = null; messages.clear();
+  inboxCopilotResults.clear();
+  inboxCopilotDrafts.clear();
   if ($('#nav-admin-link')) $('#nav-admin-link').hidden = true;
   renderEmptyDiscoverState();
   try { localStorage.removeItem('jobhunta.activeUser'); } catch {}

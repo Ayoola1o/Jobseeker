@@ -124,4 +124,138 @@ $$;
 revoke all on function public.jobhunta_register_outreach(text, text, jsonb) from public, anon, authenticated;
 grant execute on function public.jobhunta_register_outreach(text, text, jsonb) to service_role;
 
+create table if not exists public.jobhunta_discovery_schedules (
+  id uuid primary key,
+  user_id text not null,
+  industry text not null,
+  city text not null,
+  profile jsonb not null default '{}'::jsonb,
+  cadence text not null check (cadence in ('daily', 'weekly')),
+  enabled boolean not null default true,
+  next_run_at timestamptz not null default now(),
+  last_run_at timestamptz,
+  last_status text,
+  lease_until timestamptz,
+  unique (user_id, industry, city)
+);
+
+create index if not exists jobhunta_discovery_schedules_due
+  on public.jobhunta_discovery_schedules (next_run_at) where enabled;
+
+create table if not exists public.jobhunta_discovery_matches (
+  user_id text not null,
+  fingerprint text not null,
+  schedule_id uuid not null references public.jobhunta_discovery_schedules(id) on delete cascade,
+  business jsonb not null,
+  reasons jsonb not null,
+  state text not null default 'new' check (state in ('new', 'saved', 'dismissed')),
+  created_at timestamptz not null default now(),
+  primary key (user_id, fingerprint)
+);
+
+create index if not exists jobhunta_discovery_matches_inbox
+  on public.jobhunta_discovery_matches (user_id, state, created_at desc);
+
+alter table public.jobhunta_discovery_schedules enable row level security;
+alter table public.jobhunta_discovery_matches enable row level security;
+revoke all on public.jobhunta_discovery_schedules, public.jobhunta_discovery_matches from anon, authenticated;
+grant select, insert, update on public.jobhunta_discovery_schedules, public.jobhunta_discovery_matches to service_role;
+
+alter table public.jobhunta_discovery_schedules
+  add column if not exists prepare_matches boolean not null default false;
+
+create table if not exists public.jobhunta_discovery_research_jobs (
+  user_id text not null,
+  fingerprint text not null,
+  business jsonb not null,
+  stage text not null default 'queued' check (stage in ('queued', 'evidence', 'ready', 'review', 'failed', 'cancelled', 'sent')),
+  evidence jsonb,
+  dossier jsonb,
+  attempts integer not null default 0,
+  next_run_at timestamptz not null default now(),
+  lease_until timestamptz,
+  last_error text,
+  created_at timestamptz not null default now(),
+  primary key (user_id, fingerprint)
+);
+
+create index if not exists jobhunta_discovery_research_due
+  on public.jobhunta_discovery_research_jobs(next_run_at) where stage in ('queued', 'evidence');
+
+alter table public.jobhunta_discovery_research_jobs enable row level security;
+revoke all on public.jobhunta_discovery_research_jobs from public, anon, authenticated;
+grant select, insert, update on public.jobhunta_discovery_research_jobs to service_role;
+
+create or replace function public.jobhunta_enqueue_research_matches()
+returns void
+language sql
+set search_path = ''
+as $$
+  insert into public.jobhunta_discovery_research_jobs (user_id, fingerprint, business)
+  select m.user_id, m.fingerprint, m.business
+  from public.jobhunta_discovery_matches m
+  join public.jobhunta_discovery_schedules s on s.id = m.schedule_id and s.user_id = m.user_id
+  where m.state in ('new', 'saved') and s.enabled and s.prepare_matches
+    and not exists (
+      select 1 from public.jobhunta_discovery_research_jobs j
+      where j.user_id = m.user_id and j.fingerprint = m.fingerprint
+    )
+  order by m.created_at
+  limit 40
+  on conflict (user_id, fingerprint) do nothing;
+$$;
+
+revoke all on function public.jobhunta_enqueue_research_matches() from public, anon, authenticated;
+grant execute on function public.jobhunta_enqueue_research_matches() to service_role;
+
+create table if not exists public.jobhunta_discovery_research_preferences (
+  user_id text primary key,
+  run_time time not null default '11:00',
+  time_zone text not null default 'Africa/Lagos',
+  last_run_on date,
+  lease_until timestamptz
+);
+
+alter table public.jobhunta_discovery_research_preferences enable row level security;
+revoke all on public.jobhunta_discovery_research_preferences from public, anon, authenticated;
+grant select, insert, update on public.jobhunta_discovery_research_preferences to service_role;
+
+create or replace function public.jobhunta_claim_research_workspace()
+returns table (owner_id text, run_on date, claimed_until timestamptz)
+language sql
+set search_path = ''
+as $$
+  with pending as (
+    select j.user_id, min(j.next_run_at) as oldest_job
+    from public.jobhunta_discovery_research_jobs j
+    where j.stage in ('queued', 'evidence') and j.next_run_at <= now()
+      and (j.lease_until is null or j.lease_until <= now())
+    group by j.user_id
+  ), due as (
+    select p.user_id, local_clock.local_now::date as run_on,
+      coalesce(s.run_time, time '11:00') as run_time,
+      coalesce(s.time_zone, 'Africa/Lagos') as time_zone
+    from pending p
+    left join public.jobhunta_discovery_research_preferences s on s.user_id = p.user_id
+    cross join lateral (select now() at time zone coalesce(s.time_zone, 'Africa/Lagos') as local_now) local_clock
+    where local_clock.local_now::time >= coalesce(s.run_time, time '11:00')
+      and s.last_run_on is distinct from local_clock.local_now::date
+      and (s.lease_until is null or s.lease_until <= now())
+    order by p.oldest_job, p.user_id
+    limit 1
+  ), claimed as (
+    insert into public.jobhunta_discovery_research_preferences as preferences (user_id, run_time, time_zone, lease_until)
+    select d.user_id, d.run_time, d.time_zone, now() + interval '4 minutes' from due d
+    on conflict (user_id) do update set lease_until = excluded.lease_until
+    where (preferences.lease_until is null or preferences.lease_until <= now())
+      and preferences.last_run_on is distinct from (now() at time zone preferences.time_zone)::date
+      and (now() at time zone preferences.time_zone)::time >= preferences.run_time
+    returning preferences.user_id, preferences.time_zone, preferences.lease_until
+  )
+  select c.user_id, (now() at time zone c.time_zone)::date, c.lease_until from claimed c;
+$$;
+
+revoke all on function public.jobhunta_claim_research_workspace() from public, anon, authenticated;
+grant execute on function public.jobhunta_claim_research_workspace() to service_role;
+
 commit;

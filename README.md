@@ -71,3 +71,39 @@ Apply the updated supabase/schema.sql before deploying. It adds the
 service-role-only outreach registration function and preserves existing thread
 records when the workspace is saved. Existing outreach records are checked
 against Gmail before they are upgraded.
+
+## Outreach Action Queue and New Matches
+
+Open the dashboard for replies awaiting a response, due reminders and sequence
+steps, and leads that need a first touch or contact research. Inbox Copilot uses
+`GEMINI_API_KEY` to analyze the latest prospect reply and prepare an editable draft.
+
+For recurring discovery, apply the discovery tables in `supabase/schema.sql`
+and configure the Supabase service-role credentials and `CRON_SECRET` in Vercel.
+The production schedule checks for due searches daily at 07:00 UTC. Each tick
+processes up to 20 due jobs with at most one search per workspace. Searches use
+the workspace's discovery quota, and users review matches in the dashboard.
+
+## Background research and outreach drafts
+
+Open **Research Queue** from the dashboard to queue a saved business, or turn
+on **Research new matches** for a recurring search. The worker collects public
+website pages and, with `TAVILY_API_KEY`, external sources. It saves its evidence
+before asking Gemini to prepare a dossier and an editable first-touch draft.
+Drafts appear for review when supported by a source excerpt and a public
+business email. Sending uses the existing Gmail composer.
+
+Apply `supabase/schema.sql` and configure `GEMINI_API_KEY`, `CRON_SECRET` and
+the Supabase service-role credentials. Set your daily time and time zone in
+**Research Queue → Daily research schedule**. The initial time is 11:00 in
+Africa/Lagos.
+
+Configure a recurring scheduler with a five-minute interval (`*/5 * * * *`),
+an HTTP GET to `https://<your-production-host>/api/cron/research`, and the
+request header `Authorization: Bearer <CRON_SECRET>`. Use a scheduler with
+custom request headers, such as Supabase Cron with `pg_net` and Vault or a
+third-party HTTP scheduler. Set its HTTP timeout to 60 seconds or higher.
+Each check can start one due workspace's batch of up to four queued businesses.
+The worker claims at most one batch per workspace per local calendar day,
+at or after the time set in Jobhunta. The five-minute schedule controls when
+the worker checks for due jobs.
