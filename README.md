@@ -100,10 +100,12 @@ Africa/Lagos.
 
 Configure a recurring scheduler with a five-minute interval (`*/5 * * * *`),
 an HTTP GET to `https://<your-production-host>/api/cron/research`, and the
-request header `Authorization: Bearer <CRON_SECRET>`. Use a scheduler with
-custom request headers, such as Supabase Cron with `pg_net` and Vault or a
-third-party HTTP scheduler. Set its HTTP timeout to 60 seconds or higher.
-Each check can start one due workspace's batch of up to four queued businesses.
-The worker claims at most one batch per workspace per local calendar day,
-at or after the time set in Jobhunta. The five-minute schedule controls when
-the worker checks for due jobs.
+request header `Authorization: Bearer <CRON_SECRET>`. Both `/api/cron/research`
+and `/api/cron/discovery` enforce a `22s` wall-clock budget (`<24s` total
+response time), so schedulers with a standard **30-second timeout** (such as
+free **cron-job.org** accounts or Supabase Cron with `pg_net`) work reliably
+without timing out. If a research item finishes collecting website evidence near
+the `22s` mark, it checkpoints `stage = 'evidence'`, returns `200 OK`, and
+completes the Gemini outreach draft on the next five-minute tick. Each check
+processes one due workspace's batch of up to four queued businesses per local
+calendar day at or after the time set in Job Hunta.

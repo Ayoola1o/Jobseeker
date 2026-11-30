@@ -3041,7 +3041,7 @@ async function searchBingMaps(cleanIndustry, city, rankMode = 'all', signal) {
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'en-US,en;q=0.9'
       },
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(12000)]) : AbortSignal.timeout(12000)
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8500)]) : AbortSignal.timeout(12000)
     });
     if (!response.ok) return [];
     const html = await response.text();
@@ -4160,6 +4160,8 @@ function discoveryFingerprint(keys) {
   return createHash('sha256').update(keys.find(key => key.startsWith('domain:')) || keys.at(-1)).digest('hex');
 }
 
+export const CRON_SAFE_BUDGET_MS = 22000;
+
 function requireCronAuthorization(req) {
   const secret = process.env.CRON_SECRET?.trim();
   const auth = Buffer.from(String(req.headers.authorization || ''));
@@ -4173,7 +4175,7 @@ async function readResearchPage(url, signal) {
     const response = await fetch(target.href, {
       redirect: 'manual',
       headers: { Accept: 'text/html,application/xhtml+xml', 'User-Agent': 'JobhuntaResearch/1.0' },
-      signal: AbortSignal.any([signal, AbortSignal.timeout(4500)])
+      signal: AbortSignal.any([signal, AbortSignal.timeout(3400)])
     });
     const location = response.headers.get('location');
     if ([301, 302, 303, 307, 308].includes(response.status) && location) {
@@ -4208,8 +4210,9 @@ async function readResearchPage(url, signal) {
   return null;
 }
 
-async function collectResearchEvidence(business) {
-  const signal = AbortSignal.timeout(16500);
+async function collectResearchEvidence(business, budgetSignal) {
+  const baseTimeout = AbortSignal.timeout(9500);
+  const signal = budgetSignal ? AbortSignal.any([budgetSignal, baseTimeout]) : baseTimeout;
   const primary = publicWebsite(business.website);
   const company = [business.name, business.city, primary?.hostname].filter(Boolean).join(' ').slice(0, 210);
   const tavilyKey = process.env.TAVILY_API_KEY?.trim();
@@ -4217,8 +4220,8 @@ async function collectResearchEvidence(business) {
     const res = await fetch('https://api.tavily.com/search', {
       method: 'POST',
       headers: { ...jsonHeaders, Authorization: 'Bearer ' + tavilyKey },
-      body: JSON.stringify({ query: company + ' ' + topic, search_depth: 'advanced', chunks_per_source: 2, max_results: 6 }),
-      signal
+      body: JSON.stringify({ query: company + ' ' + topic, search_depth: 'basic', max_results: 6 }),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(6500)])
     });
     if (!res.ok) throw new Error('Web search is temporarily unavailable.');
     const data = await res.json();
@@ -4247,7 +4250,7 @@ async function collectResearchEvidence(business) {
       links.set(link.href, priority);
       if (links.size >= 80) break;
     }
-    const urls = [...links].sort((a, b) => a[1] - b[1]).slice(0, 6);
+    const urls = [...links].sort((a, b) => a[1] - b[1]).slice(0, 4);
     const pages = await Promise.allSettled(urls.map(([url]) => readResearchPage(url, signal)));
     return [home, ...pages.flatMap(result => result.status === 'fulfilled' && result.value ? [result.value] : [])]
       .map(({ html, ...page }) => ({ ...page, kind: 'website' }));
@@ -4278,7 +4281,7 @@ export function validateResearchDraft(raw, evidence) {
   return { summary: text(raw?.summary, 1600), reason: text(raw?.reason, 800), findings, contact, outreach };
 }
 
-async function draftResearchOutreach(business, evidence, settings) {
+async function draftResearchOutreach(business, evidence, settings, timeoutMs = 10500) {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) throw new Error('Gemini needs to be configured.');
   if (!evidence.sources.length || !settings.senderService?.trim()) return {
@@ -4287,6 +4290,7 @@ async function draftResearchOutreach(business, evidence, settings) {
     findings: [], contact: evidence.contacts[0] || null, outreach: null
   };
   const jsonString = { type: 'STRING' };
+  const safeTimeout = Math.max(3000, Math.min(11500, Number(timeoutMs) || 10500));
   const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent', {
     method: 'POST', headers: { ...jsonHeaders, 'x-goog-api-key': apiKey },
     body: JSON.stringify({
@@ -4303,7 +4307,7 @@ async function draftResearchOutreach(business, evidence, settings) {
         }, required: ['summary', 'reason', 'fit', 'subject', 'body', 'findings']
       } }
     }),
-    signal: AbortSignal.timeout(17000)
+    signal: AbortSignal.timeout(safeTimeout)
   });
   if (!res.ok) throw new Error('Gemini could not prepare the dossier.');
   const reply = await res.json();
@@ -4312,56 +4316,83 @@ async function draftResearchOutreach(business, evidence, settings) {
   return validateResearchDraft(raw, evidence);
 }
 
-async function runResearchJob(job) {
+export async function runResearchJob(job, opts = {}) {
+  const deadline = Number(opts.deadline) || (Date.now() + CRON_SAFE_BUDGET_MS);
+  if (deadline - Date.now() < 3500) {
+    return { outcome: 'deferred', stage: job.stage || 'queued' };
+  }
   const now = new Date().toISOString();
   const lease = new Date(Date.now() + 4 * 60000).toISOString();
   const identity = { user_id: 'eq.' + job.user_id, fingerprint: 'eq.' + job.fingerprint };
-  const [claimed] = await discoveryRows('research_jobs', {
+  const rowsFn = opts.discoveryRowsFn || discoveryRows;
+  const [claimed] = await rowsFn('research_jobs', {
     ...identity, stage: 'in.(queued,evidence)', next_run_at: 'lte.' + now,
     or: `(lease_until.is.null,lease_until.lt.${now})`
   }, 'PATCH', { lease_until: lease });
-  if (!claimed) return;
+  if (!claimed) return { outcome: 'skipped' };
   job = claimed;
   const owned = { ...identity, lease_until: 'eq.' + lease, stage: 'in.(queued,evidence)' };
   try {
-    const account = await findUserById(job.user_id);
+    const account = opts.preloadedAccount !== undefined ? opts.preloadedAccount : await findUserById(job.user_id);
     if (!account || getUserAdminMeta(job.user_id, account.email).status === 'suspended') {
-      await discoveryRows('research_jobs', owned, 'PATCH', { stage: 'cancelled', lease_until: null, last_error: 'Account unavailable.' });
-      return;
+      await rowsFn('research_jobs', owned, 'PATCH', { stage: 'cancelled', lease_until: null, last_error: 'Account unavailable.' });
+      return { outcome: 'completed', stage: 'cancelled' };
     }
-    await loadFromSupabase(job.user_id);
-    const { settings, leads } = getWorkspace(job.user_id);
+    if (!opts.preloadedWorkspace) {
+      await loadFromSupabase(job.user_id);
+    }
+    const { settings, leads } = opts.preloadedWorkspace || getWorkspace(job.user_id);
     const identities = new Set(discoveryIdentity(job.business));
     const existing = leads.find(lead => discoveryIdentity(lead).some(key => identities.has(key)));
     if (existing && (existing.threads?.length || ['unsubscribe', 'declined', 'bounced'].includes(existing.classification))) {
-      await discoveryRows('research_jobs', owned, 'PATCH', { stage: 'review', lease_until: null, last_error: 'Already contacted or excluded.' });
-      return;
+      await rowsFn('research_jobs', owned, 'PATCH', { stage: 'review', lease_until: null, last_error: 'Already contacted or excluded.' });
+      return { outcome: 'completed', stage: 'review' };
     }
     let evidence = job.evidence;
     if (!evidence) {
-      evidence = await collectResearchEvidence(job.business);
-      const checkpoint = await discoveryRows('research_jobs', owned, 'PATCH', { stage: 'evidence', evidence, attempts: 0 });
-      if (!checkpoint.length) return;
+      const evBudgetMs = Math.max(2500, Math.min(9500, deadline - Date.now() - 2000));
+      const collectFn = opts.collectEvidenceFn || collectResearchEvidence;
+      evidence = await collectFn(job.business, AbortSignal.timeout(evBudgetMs));
+      const checkpoint = await rowsFn('research_jobs', owned, 'PATCH', { stage: 'evidence', evidence, attempts: 0 });
+      if (!checkpoint.length) return { outcome: 'skipped' };
       job = checkpoint[0];
     }
-    const dossier = await draftResearchOutreach(job.business, evidence, settings);
+
+    // Check remaining cron wall-clock budget so cron-job.org (30s cap) NEVER times out!
+    const remainingBeforeDraftMs = deadline - Date.now();
+    if (remainingBeforeDraftMs < 7000) {
+      await rowsFn('research_jobs', owned, 'PATCH', { stage: 'evidence', lease_until: null, last_error: null });
+      return { outcome: 'deferred', stage: 'evidence' };
+    }
+
+    const draftFn = opts.draftOutreachFn || draftResearchOutreach;
+    const dossier = await draftFn(job.business, evidence, settings, Math.min(10500, remainingBeforeDraftMs - 1400));
     dossier.sourceCount = evidence.sources.length;
     dossier.webSearchAvailable = evidence.webSearchAvailable;
     if (!dossier.contact && !dossier.reason) dossier.reason = 'A public business email needs verification.';
-    await discoveryRows('research_jobs', owned, 'PATCH', {
-      stage: dossier.outreach ? 'ready' : 'review', dossier, lease_until: null, last_error: null, attempts: 0
+    const finalStage = dossier.outreach ? 'ready' : 'review';
+    await rowsFn('research_jobs', owned, 'PATCH', {
+      stage: finalStage, dossier, lease_until: null, last_error: null, attempts: 0
     });
+    return { outcome: 'completed', stage: finalStage };
   } catch {
-    const attempts = job.attempts + 1;
-    await discoveryRows('research_jobs', owned, 'PATCH', {
+    // If we already saved evidence and only ran out of time during Gemini drafting, defer cleanly for the next 5-min tick instead of penalizing attempts!
+    if (job.evidence && deadline - Date.now() < 3500) {
+      await rowsFn('research_jobs', owned, 'PATCH', { stage: 'evidence', lease_until: null }).catch(() => {});
+      return { outcome: 'deferred', stage: 'evidence' };
+    }
+    const attempts = (job.attempts || 0) + 1;
+    await rowsFn('research_jobs', owned, 'PATCH', {
       attempts, lease_until: null, ...(attempts >= 3 ? { stage: 'failed' } : {}),
       last_error: attempts >= 3 ? 'Research could not finish. Retry from the Research Queue.' : 'A research step is unavailable. The worker will retry.',
       next_run_at: new Date(Date.now() + attempts * 15 * 60000).toISOString()
-    });
+    }).catch(() => {});
+    return { outcome: 'failed', stage: attempts >= 3 ? 'failed' : (job.stage || 'queued') };
   }
 }
 
-async function runDiscoverySchedule(schedule) {
+async function runDiscoverySchedule(schedule, deadline = Date.now() + CRON_SAFE_BUDGET_MS) {
+  if (deadline - Date.now() < 4500) return { deferred: true };
   const now = new Date().toISOString();
   const lease = new Date(Date.now() + 5 * 60000).toISOString();
   const owner = { id: 'eq.' + schedule.id, user_id: 'eq.' + schedule.user_id };
@@ -4369,7 +4400,7 @@ async function runDiscoverySchedule(schedule) {
     ...owner, enabled: 'eq.true', next_run_at: 'lte.' + now,
     or: `(lease_until.is.null,lease_until.lt.${now})`
   }, 'PATCH', { lease_until: lease });
-  if (!claimed.length) return;
+  if (!claimed.length) return { skipped: true };
   schedule = claimed[0];
   let status = 'complete';
   let charged;
@@ -4379,19 +4410,20 @@ async function runDiscoverySchedule(schedule) {
     if (!user || getUserAdminMeta(schedule.user_id, user.email).status === 'suspended') {
       await discoveryRows('schedules', { ...owner, lease_until: 'eq.' + lease }, 'PATCH',
         { enabled: false, last_status: 'paused', lease_until: null });
-      return;
+      return { paused: true };
     }
     const userFilter = { user_id: 'eq.' + schedule.user_id };
     const [saved, prior] = await Promise.all([
       fetch(supabaseUrl + '/rest/v1/jobhunta_leads?' + new URLSearchParams({
         ...userFilter, select: 'data,name,city,website', limit: '5000'
-      }), { headers: supabaseHeaders(), signal: AbortSignal.timeout(6000) }),
+      }), { headers: supabaseHeaders(), signal: AbortSignal.timeout(4500) }),
       discoveryRows('matches', { ...userFilter, select: 'business', order: 'created_at.desc', limit: '5000' })
     ]);
     if (!saved.ok) throw new Error('Could not load saved leads.');
     const known = new Set([...await saved.json(), ...prior].flatMap(row => discoveryIdentity(row.business || { ...row, ...row.data })));
     charged = await consumeQuota(schedule.user_id, 'search');
-    const businesses = await search(schedule.industry, schedule.city, AbortSignal.timeout(22000));
+    const searchBudgetMs = Math.max(3500, Math.min(13500, deadline - Date.now() - 2500));
+    const businesses = await search(schedule.industry, schedule.city, AbortSignal.timeout(searchBudgetMs));
     completedSearch = true;
     const candidates = [];
     for (const business of businesses) {
@@ -4429,6 +4461,7 @@ async function runDiscoverySchedule(schedule) {
     last_status: status,
     next_run_at: nextRun.toISOString()
   });
+  return { status };
 }
 
 function isPrivateAddress(ip) {
@@ -6149,43 +6182,74 @@ export async function handleRequest(req, res) {
     }
     if (req.method === 'GET' && path === '/api/cron/discovery') {
       requireCronAuthorization(req);
+      const cronDeadline = Date.now() + CRON_SAFE_BUDGET_MS;
       const now = new Date().toISOString();
       const jobs = await discoveryRows('schedules', {
         enabled: 'eq.true', next_run_at: 'lte.' + now,
         or: `(lease_until.is.null,lease_until.lt.${now})`, order: 'next_run_at.asc', limit: '20'
       });
-      // Run at most one search per workspace per tick so a schedule cannot consume another schedule's allowance concurrently.
-      const uniqueJobs = [...new Map(jobs.reverse().map(job => [job.user_id, job])).values()];
-      const results = await Promise.allSettled(uniqueJobs.map(runDiscoverySchedule));
-      return json({ checked: uniqueJobs.length, failed: results.filter(result => result.status === 'rejected').length });
+      // Run at most one search per workspace per tick (up to 4 workspaces within the 22s cron-job.org safe budget; remaining due schedules run on the next tick).
+      const uniqueJobs = [...new Map(jobs.reverse().map(job => [job.user_id, job])).values()].slice(0, 4);
+      const results = await Promise.allSettled(uniqueJobs.map(job => runDiscoverySchedule(job, cronDeadline)));
+      const failed = results.filter(result => result.status === 'rejected' || result.value?.status === 'retry').length;
+      const deferred = results.filter(result => result.status === 'fulfilled' && result.value?.deferred).length;
+      return json({ checked: uniqueJobs.length, failed, ...(deferred ? { deferred } : {}) });
     }
     if (req.method === 'GET' && path === '/api/cron/research') {
       requireCronAuthorization(req);
       if (!supabaseConfigured || !process.env.GEMINI_API_KEY?.trim()) fail(503, 'Research requires Supabase and Gemini.');
+      const cronDeadline = Date.now() + CRON_SAFE_BUDGET_MS;
       const enqueue = await fetch(supabaseUrl + '/rest/v1/rpc/jobhunta_enqueue_research_matches', {
-        method: 'POST', headers: supabaseHeaders(), body: '{}', signal: AbortSignal.timeout(6000)
+        method: 'POST', headers: supabaseHeaders(), body: '{}', signal: AbortSignal.timeout(4000)
       });
       if (!enqueue.ok) fail(503, 'Could not enqueue discovery matches.');
       const claim = await fetch(supabaseUrl + '/rest/v1/rpc/jobhunta_claim_research_workspace', {
-        method: 'POST', headers: supabaseHeaders(), body: '{}', signal: AbortSignal.timeout(6000)
+        method: 'POST', headers: supabaseHeaders(), body: '{}', signal: AbortSignal.timeout(4000)
       });
       if (!claim.ok) fail(503, 'Could not check daily research schedules.');
       const [schedule] = await claim.json();
       if (!schedule) return json({ checked: 0, failed: 0 });
       const now = new Date().toISOString();
+      // Prioritize 'evidence'-checkpointed jobs first ('evidence' < 'queued') so deferred items complete first!
       const jobs = await discoveryRows('research_jobs', {
         user_id: 'eq.' + schedule.owner_id,
         stage: 'in.(queued,evidence)', next_run_at: 'lte.' + now,
-        or: `(lease_until.is.null,lease_until.lt.${now})`, order: 'next_run_at.asc,created_at.asc', limit: '4'
+        or: `(lease_until.is.null,lease_until.lt.${now})`, order: 'stage.asc,next_run_at.asc,created_at.asc', limit: '4'
       });
-      const results = await Promise.allSettled(jobs.map(runResearchJob));
+      if (!jobs.length) {
+        await discoveryRows('research_preferences', {
+          user_id: 'eq.' + schedule.owner_id, lease_until: 'eq.' + schedule.claimed_until
+        }, 'PATCH', { lease_until: null });
+        return json({ checked: 0, failed: 0 });
+      }
+      // Preload account & workspace once per batch instead of repeating 4 Supabase round-trips!
+      const preloadedAccount = await findUserById(schedule.owner_id);
+      if (preloadedAccount) await loadFromSupabase(schedule.owner_id);
+      const preloadedWorkspace = getWorkspace(schedule.owner_id);
+
+      const results = await Promise.allSettled(jobs.map(job => runResearchJob(job, {
+        deadline: cronDeadline,
+        preloadedAccount,
+        preloadedWorkspace
+      })));
+      const outcomes = results.map(r => r.status === 'fulfilled' ? r.value : { outcome: 'failed' });
+      const completedCount = outcomes.filter(o => o?.outcome === 'completed').length;
+      const deferredCount = outcomes.filter(o => o?.outcome === 'deferred').length;
+      const failedCount = outcomes.filter(o => o?.outcome === 'failed').length;
+
+      // Only stamp last_run_on once no jobs in this batch had to defer at stage='evidence' to beat the 22s clock!
       await discoveryRows('research_preferences', {
         user_id: 'eq.' + schedule.owner_id, lease_until: 'eq.' + schedule.claimed_until
       }, 'PATCH', {
         lease_until: null,
-        ...(results.some(item => item.status === 'fulfilled') ? { last_run_on: schedule.run_on } : {})
+        ...(completedCount > 0 && deferredCount === 0 ? { last_run_on: schedule.run_on } : {})
       });
-      return json({ checked: jobs.length, failed: results.filter(item => item.status === 'rejected').length });
+      return json({
+        checked: jobs.length,
+        failed: failedCount,
+        ...(completedCount ? { completed: completedCount } : {}),
+        ...(deferredCount ? { deferred: deferredCount } : {})
+      });
     }
     if (path === '/api/research/jobs' && ['GET', 'POST'].includes(req.method)) {
       if (!session.userId) fail(401, 'Sign in to use the Research Queue.');

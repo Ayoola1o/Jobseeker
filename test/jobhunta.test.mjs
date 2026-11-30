@@ -64,6 +64,9 @@ import {
   verifyScrapeContinuationToken,
   buildScrapeStagePlan,
   streamSearch,
+  CRON_SAFE_BUDGET_MS,
+  runResearchJob,
+  validateResearchDraft,
   getUserQuotaStatus,
   getAdvancedSearchUsage,
   tryReserveOmnichannelQuota,
@@ -1084,4 +1087,81 @@ test('Non-Stop 35s Auto-Relay: stage planner, encrypted relay token, and multi-c
   const doneEvt = res2.lines.find(e => e.type === 'done');
   assert.ok(doneEvt, 'Expected Chunk #2 to finish with done event');
   assert.equal(doneEvt.totalFound, 3);
+});
+
+test('cron-job.org <24s budget: CRON_SAFE_BUDGET_MS=22000 checkpoints evidence before 30s timeout and completes draft on next tick', async () => {
+  assert.equal(CRON_SAFE_BUDGET_MS, 22000);
+
+  let storedJob = {
+    user_id: 'user-cron-1',
+    fingerprint: 'fp-brightsmile',
+    business: { name: 'Bright Smile Dental', city: 'Lagos', website: 'https://brightsmile.example' },
+    stage: 'queued',
+    evidence: null,
+    dossier: null,
+    attempts: 0,
+    lease_until: null
+  };
+
+  const mockRowsFn = async (_table, _filters, method, patchBody) => {
+    if (method === 'PATCH') {
+      storedJob = { ...storedJob, ...patchBody };
+      return [storedJob];
+    }
+    return [storedJob];
+  };
+
+  let crawlCalls = 0;
+  let draftCalls = 0;
+  const mockCollectEvidence = async () => {
+    crawlCalls++;
+    return {
+      sources: [{ url: 'https://brightsmile.example/about', title: 'About', content: 'Family dental clinic in Victoria Island offering implants and whitening.', kind: 'website' }],
+      contacts: [{ email: 'hello@brightsmile.example', url: 'https://brightsmile.example/contact' }],
+      webSearchAvailable: true
+    };
+  };
+  const mockDraftOutreach = async (_biz, evidence) => {
+    draftCalls++;
+    return validateResearchDraft({
+      summary: 'Dental clinic in Lagos',
+      reason: 'Strong local fit',
+      fit: 'fit',
+      subject: 'Quick idea for Bright Smile Dental',
+      body: 'Hi team, noticed you are a Family dental clinic in Victoria Island offering implants and whitening.',
+      findings: [{ source: 0, statement: 'Offers implants and whitening', quote: 'Family dental clinic in Victoria Island' }]
+    }, evidence);
+  };
+
+  // Tick #1: Tight remaining clock (5.5s left -> <7.0s Gemini threshold): saves evidence & defers cleanly under <24s!
+  const tick1 = await runResearchJob(storedJob, {
+    deadline: Date.now() + 5500,
+    discoveryRowsFn: mockRowsFn,
+    preloadedAccount: { id: 'user-cron-1', email: 'owner@example.com' },
+    preloadedWorkspace: { settings: { senderName: 'Ayoola', senderService: 'Web & SEO' }, leads: [] },
+    collectEvidenceFn: mockCollectEvidence,
+    draftOutreachFn: mockDraftOutreach
+  });
+  assert.equal(tick1.outcome, 'deferred');
+  assert.equal(tick1.stage, 'evidence');
+  assert.equal(crawlCalls, 1);
+  assert.equal(draftCalls, 0);
+  assert.equal(storedJob.lease_until, null);
+  assert.equal(storedJob.attempts, 0);
+  assert.ok(storedJob.evidence?.sources?.length === 1);
+
+  // Tick #2 (next 5-minute cron-job.org tick): Skips crawling, runs Gemini draft, and finishes as 'ready'!
+  const tick2 = await runResearchJob(storedJob, {
+    deadline: Date.now() + CRON_SAFE_BUDGET_MS,
+    discoveryRowsFn: mockRowsFn,
+    preloadedAccount: { id: 'user-cron-1', email: 'owner@example.com' },
+    preloadedWorkspace: { settings: { senderName: 'Ayoola', senderService: 'Web & SEO' }, leads: [] },
+    collectEvidenceFn: mockCollectEvidence,
+    draftOutreachFn: mockDraftOutreach
+  });
+  assert.equal(tick2.outcome, 'completed');
+  assert.equal(tick2.stage, 'ready');
+  assert.equal(crawlCalls, 1, 'Should reuse checkpointed evidence without re-crawling');
+  assert.equal(draftCalls, 1);
+  assert.equal(storedJob.dossier?.outreach?.subject, 'Quick idea for Bright Smile Dental');
 });
