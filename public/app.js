@@ -2051,14 +2051,14 @@ function renderDashboard() {
   botRow.append(sourceCard, recentCard);
 
   deskWrap.append(headerBar, kpiGrid, midRow, botRow);
-  container.replaceChildren(mobWrap, renderActionQueue(), deskWrap);
+  container.replaceChildren(mobWrap, deskWrap, renderActionQueue());
 }
 
 function renderActionQueue() {
   const queue = create('section', '', 'surface outreach-queue');
-  queue.append(create('h2', 'Outreach Action Queue'),
-    button('New Matches', openRecurringDiscovery, true),
-    button('Research Queue', openResearchQueue, true));
+  const heading = create('div', '', 'outreach-queue-head');
+  heading.append(create('h2', 'Outreach Action Queue'), button('New Matches', openRecurringDiscovery, true));
+  queue.append(heading);
   const items = [];
   for (const group of getInboxGroups()) {
     const last = group.messages.at(-1);
@@ -2109,10 +2109,10 @@ function renderActionQueue() {
       row.append(copy, button(item.label, item.action, true));
       list.append(row);
     }
-    if (items.length > limit) list.append(button(`Show all ${items.length} actions`, () => showItems(items.length), true));
+    if (items.length > limit) list.append(button(`Show ${Math.min(20, items.length - limit)} more`, () => showItems(limit + 20), true));
     if (!items.length) list.append(create('p', 'No outreach actions are due.', 'small'));
   }
-  showItems(8);
+  showItems(4);
   queue.append(list);
   const activity = Object.values(settings.inboxMetrics || {});
   const sent = activity.filter(item => Number.isFinite(item.responseMs));
@@ -2135,13 +2135,30 @@ function recordInboxActivity(key, update) {
   for (const oldKey of keys.slice(0, Math.max(0, keys.length - 200))) delete metrics[oldKey];
 }
 
-async function openResearchQueue() {
+function openResearchQueue() {
+  if (location.hash === '#research') renderResearchQueue();
+  else location.hash = '#research';
+}
+
+let researchFilter = 'all';
+async function renderResearchQueue() {
   const endpoint = '/api/research/jobs';
-  const content = create('div', '', 'stack');
+  const page = $('#research-content');
+  if (!page || !currentUser) return;
+  const ownerId = currentUser.id;
+  const heading = create('header', '', 'research-header');
+  const title = create('h1', 'Research Queue');
+  title.id = 'research-title';
+  const intro = create('div', '', 'research-intro');
+  intro.append(title, create('p', 'Track background research and review outreach drafts.', 'small'));
+  const actions = create('div', '', 'actions');
+  heading.append(intro, actions);
+  const content = create('div', '', 'research-workspace');
   const feedback = create('p', 'Loading research jobs…', 'small');
   feedback.setAttribute('role', 'status');
-  content.append(feedback);
-  show('Research Queue', content);
+  page.replaceChildren(heading, feedback, content);
+  actions.append(button('New Matches', openRecurringDiscovery, true),
+    button('Refresh', event => load(event.currentTarget), true));
   async function update(input, trigger) {
     trigger.disabled = true;
     try {
@@ -2155,9 +2172,9 @@ async function openResearchQueue() {
   }
   async function render() {
     const { jobs, schedule } = await api(endpoint);
-    if (!content.isConnected) return;
+    if (!content.isConnected || currentUser?.id !== ownerId) return;
     feedback.textContent = '';
-    const scheduleForm = create('form', '', 'stack');
+    const scheduleForm = create('form', '', 'surface research-settings stack');
     const runTime = field('Daily run time', 'runTime', schedule.run_time.slice(0, 5), { type: 'time', required: true });
     const zone = field('Time zone', 'timeZone', schedule.time_zone, { required: true, maxLength: 80 });
     const zones = create('datalist');
@@ -2167,8 +2184,8 @@ async function openResearchQueue() {
     }
     zone.lastChild.setAttribute('list', zones.id);
     const saveSchedule = create('button', 'Save schedule');
-    scheduleForm.append(create('h3', 'Daily research schedule'), runTime, zone, zones, saveSchedule);
-    if (schedule.last_run_on) scheduleForm.append(create('p', `Last run in this time zone: ${schedule.last_run_on}`, 'small'));
+    scheduleForm.append(create('h2', 'Daily research schedule'), runTime, zone, zones, saveSchedule);
+    if (schedule.last_run_on) scheduleForm.append(create('p', `Last run ${schedule.last_run_on}`, 'small'));
     scheduleForm.onsubmit = async event => {
       event.preventDefault();
       const values = Object.fromEntries(new FormData(scheduleForm));
@@ -2180,25 +2197,63 @@ async function openResearchQueue() {
       } catch (error) { feedback.textContent = error.message; }
       finally { saveSchedule.disabled = false; }
     };
-    const controls = create('div', '', 'actions');
-    controls.append(button('Refresh', () => render().catch(error => { feedback.textContent = error.message; }), true));
+    const controls = create('form', '', 'surface research-settings stack');
+    controls.append(create('h2', 'Queue a business'));
     const eligible = leads.filter(lead => !lead.threads?.length && !['unsubscribe', 'declined', 'bounced'].includes(lead.classification));
     if (eligible.length) {
-      const saved = selectField('Saved business', 'research-lead', Object.fromEntries(eligible.map(lead =>
-        [lead.id, [lead.name, lead.city].filter(Boolean).join(' · ')])));
-      controls.append(saved, button('Queue research', event =>
-        update({ action: 'enqueue', leadId: saved.lastChild.value }, event.currentTarget), true));
+      const saved = selectField('Saved business', 'research-lead', {
+        '': 'Choose a business',
+        ...Object.fromEntries(eligible.map(lead => [lead.id, [lead.name, lead.city].filter(Boolean).join(' · ')]))
+      });
+      saved.lastChild.required = true;
+      const submit = create('button', 'Queue research');
+      controls.append(saved, submit);
+      controls.onsubmit = event => {
+        event.preventDefault();
+        if (saved.lastChild.value) update({ action: 'enqueue', leadId: saved.lastChild.value }, submit);
+      };
+    } else {
+      controls.append(create('p', 'Save a business or queue one from New Matches.', 'small'),
+        button('Open New Matches', openRecurringDiscovery, true));
     }
-    const list = create('div', '', 'stack');
+    const stageGroups = {
+      active: ['queued', 'evidence'], ready: ['ready'], review: ['review', 'failed'], history: ['sent', 'cancelled']
+    };
+    const metrics = create('div', '', 'research-metrics');
+    for (const [group, label, icon] of [
+      ['active', 'In queue', 'clock'], ['ready', 'Drafts ready', 'mail'],
+      ['review', 'Needs attention', 'alertCircle'], ['history', 'History', 'check']
+    ]) {
+      const metric = create('div', '', `surface research-metric research-${group}`);
+      const mark = create('span', '', 'research-metric-icon');
+      mark.append(iconEl(icon, 17));
+      metric.append(mark, create('strong', String(jobs.filter(job => stageGroups[group].includes(job.stage)).length)), create('span', label));
+      metrics.append(metric);
+    }
+    const toolbar = create('div', '', 'research-toolbar');
+    toolbar.append(create('h2', 'Research jobs'));
+    const search = create('input');
+    search.type = 'search';
+    search.placeholder = 'Search businesses';
+    search.setAttribute('aria-label', 'Search research jobs');
+    toolbar.append(search);
+    const filters = create('div', '', 'research-filters');
+    const list = create('div', '', 'research-list');
     const stageNames = {
       queued: 'Queued', evidence: 'Sources collected', ready: 'Draft ready', review: 'Needs review',
       failed: 'Failed', cancelled: 'Cancelled', sent: 'Sent'
     };
-    if (!jobs.length) list.append(create('p', 'Queue a saved business or turn on research for a recurring search.', 'small'));
-    for (const job of jobs) {
-      const card = create('article', '', 'surface card-pad stack');
+    function renderJob(job) {
+      const card = create('article', '', 'research-job');
       const stage = Date.parse(job.lease_until) > Date.now() ? 'Research in progress' : stageNames[job.stage];
-      card.append(create('h3', job.business.name), create('p', stage, 'small'));
+      const row = create('div', '', 'research-job-head');
+      const name = create('div', '', 'research-job-name');
+      name.append(makeAvatar(job.business), create('h3', job.business.name));
+      const group = Object.keys(stageGroups).find(key => stageGroups[key].includes(job.stage));
+      row.append(name, create('span', stage, `research-status research-${group}`));
+      card.append(row);
+      const context = [job.business.industry, job.business.city].filter(Boolean).join(' · ');
+      if (context) card.append(create('p', context, 'small'));
       if (job.last_error) card.append(create('p', job.last_error, 'small'));
       const dossier = job.dossier;
       if (dossier) {
@@ -2214,7 +2269,7 @@ async function openResearchQueue() {
           card.append(contact);
         }
         if (dossier.findings.length) {
-          const findings = create('details');
+          const findings = create('details', '', 'research-findings');
           findings.append(create('summary', `Research findings (${dossier.findings.length})`));
           for (const finding of dossier.findings) {
             const paragraph = create('p', finding.statement);
@@ -2238,24 +2293,55 @@ async function openResearchQueue() {
             compose(lead, null, null, {
               ...dossier.outreach, to: email,
               onSent: sent => {
-                api(endpoint, { action: 'sent', fingerprint: job.fingerprint, threadId: sent.threadId }).catch(error => {
+                api(endpoint, { action: 'sent', fingerprint: job.fingerprint, threadId: sent.threadId }).then(render).catch(error => {
                   report(`Email sent. Research Queue status could not be updated. ${error.message}`, true);
                 });
               }
             });
-          }, true));
+          }, 'btn-soft'));
         }
       }
       if (['queued', 'evidence'].includes(job.stage)) card.append(button('Cancel research', event =>
         update({ action: 'cancel', fingerprint: job.fingerprint }, event.currentTarget), true));
       if (['failed', 'review', 'cancelled'].includes(job.stage)) card.append(button('Retry research', event =>
         update({ action: 'retry', fingerprint: job.fingerprint }, event.currentTarget), true));
-      list.append(card);
+      return card;
     }
-    content.replaceChildren(scheduleForm, feedback, controls, list);
+    function showJobs(limit = 12) {
+      const query = norm(search.value);
+      const filtered = jobs.filter(job => (researchFilter === 'all' || stageGroups[researchFilter].includes(job.stage)) &&
+        [job.business.name, job.business.city, job.business.industry].some(value => norm(value).includes(query)));
+      list.replaceChildren(...filtered.slice(0, limit).map(renderJob));
+      if (!filtered.length) list.append(empty('search', jobs.length ? 'No matching jobs' : 'Your queue is empty',
+        jobs.length ? 'Try a different search or status.' : 'Queue a saved business or start from New Matches.'));
+      if (filtered.length > limit) list.append(button(`Show ${Math.min(12, filtered.length - limit)} more`, () => showJobs(limit + 12), true));
+    }
+    for (const [group, label] of Object.entries({ all: 'All jobs', active: 'In queue', ready: 'Drafts ready', review: 'Needs attention', history: 'History' })) {
+      const filter = button(label, () => {
+        researchFilter = group;
+        for (const peer of filters.children) peer.setAttribute('aria-pressed', String(peer === filter));
+        showJobs();
+      }, 'secondary');
+      filter.setAttribute('aria-pressed', String(researchFilter === group));
+      filters.append(filter);
+    }
+    search.oninput = () => showJobs();
+    showJobs();
+    const feed = create('section', '', 'surface research-feed');
+    feed.append(toolbar, filters, list);
+    const tools = create('div', '', 'research-sidebar');
+    tools.append(controls, scheduleForm);
+    const columns = create('div', '', 'research-columns');
+    columns.append(feed, tools);
+    content.replaceChildren(metrics, columns);
   }
-  try { await render(); }
-  catch (error) { feedback.textContent = error.message; }
+  async function load(trigger) {
+    if (trigger) trigger.disabled = true;
+    try { await render(); }
+    catch (error) { feedback.textContent = error.message; }
+    finally { if (trigger) trigger.disabled = false; }
+  }
+  await load();
 }
 
 async function openRecurringDiscovery() {
@@ -2336,7 +2422,8 @@ async function openRecurringDiscovery() {
         research.disabled = true;
         try {
           await api('/api/research/jobs', { action: 'enqueue', fingerprint: match.fingerprint });
-          await openResearchQueue();
+          dialog.close();
+          openResearchQueue();
         } catch (error) { report(error.message, true); }
         finally { research.disabled = false; }
       }, true);
@@ -8802,7 +8889,7 @@ async function renderAdminPanel(forceFetch = false) {
 
 function navigate() {
   setMobileNav(false);
-  const validPages = new Set(['dashboard', 'discover', 'leads', 'business', 'inbox', 'broadcast', 'profile', 'settings', 'admin']);
+  const validPages = new Set(['dashboard', 'discover', 'leads', 'business', 'research', 'inbox', 'broadcast', 'profile', 'settings', 'admin']);
   const requested = location.hash.slice(1);
   let page = validPages.has(requested) ? requested : 'dashboard';
   if (page === 'admin' && !currentUser?.isAdmin) page = 'dashboard';
@@ -8814,6 +8901,7 @@ function navigate() {
   if (page === 'dashboard') renderDashboard();
   if (page === 'discover' && results.length) { renderResults(); updateScrapeBanner(); }
   if (page === 'business') renderBusinessPage();
+  if (page === 'research') renderResearchQueue();
   if (page === 'inbox') refresh();
   if (page === 'broadcast') renderBroadcast();
   if (page === 'profile') renderProfile();

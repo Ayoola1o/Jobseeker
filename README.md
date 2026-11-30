@@ -86,7 +86,7 @@ the workspace's discovery quota, and users review matches in the dashboard.
 
 ## Background research and outreach drafts
 
-Open **Research Queue** from the dashboard to queue a saved business, or turn
+Open **Research Queue** from the sidebar to queue a saved business, or turn
 on **Research new matches** for a recurring search. The worker collects public
 website pages and, with `TAVILY_API_KEY`, external sources. It saves its evidence
 before asking Gemini to prepare a dossier and an editable first-touch draft.
