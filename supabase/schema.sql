@@ -169,6 +169,7 @@ create table if not exists public.jobhunta_discovery_research_jobs (
   fingerprint text not null,
   business jsonb not null,
   stage text not null default 'queued' check (stage in ('queued', 'evidence', 'ready', 'review', 'failed', 'cancelled', 'sent')),
+  research_mode text not null default 'standard' check (research_mode in ('standard', 'deep')),
   evidence jsonb,
   dossier jsonb,
   attempts integer not null default 0,
@@ -176,15 +177,41 @@ create table if not exists public.jobhunta_discovery_research_jobs (
   lease_until timestamptz,
   last_error text,
   created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
   primary key (user_id, fingerprint)
 );
 
+alter table public.jobhunta_discovery_research_jobs
+  add column if not exists research_mode text not null default 'standard' check (research_mode in ('standard', 'deep')),
+  add column if not exists updated_at timestamptz not null default now();
+
 create index if not exists jobhunta_discovery_research_due
   on public.jobhunta_discovery_research_jobs(next_run_at) where stage in ('queued', 'evidence');
+create index if not exists jobhunta_discovery_research_user_updated
+  on public.jobhunta_discovery_research_jobs(user_id, updated_at desc);
 
 alter table public.jobhunta_discovery_research_jobs enable row level security;
 revoke all on public.jobhunta_discovery_research_jobs from public, anon, authenticated;
 grant select, insert, update on public.jobhunta_discovery_research_jobs to service_role;
+
+create table if not exists public.jobhunta_discovery_research_batches (
+  id uuid primary key default gen_random_uuid(),
+  user_id text not null,
+  folder_name text not null,
+  mode text not null default 'standard' check (mode in ('standard', 'deep')),
+  status text not null default 'active' check (status in ('active', 'paused')),
+  items jsonb not null default '[]'::jsonb,
+  summary jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_jobhunta_research_batches_user
+  on public.jobhunta_discovery_research_batches (user_id, created_at desc);
+
+alter table public.jobhunta_discovery_research_batches enable row level security;
+revoke all on public.jobhunta_discovery_research_batches from public, anon, authenticated;
+grant select, insert, update, delete on public.jobhunta_discovery_research_batches to service_role;
 
 create or replace function public.jobhunta_enqueue_research_matches()
 returns void
@@ -212,9 +239,25 @@ create table if not exists public.jobhunta_discovery_research_preferences (
   user_id text primary key,
   run_time time not null default '11:00',
   time_zone text not null default 'Africa/Lagos',
+  daily_limit integer not null default 20 check (daily_limit >= 1 and daily_limit <= 500),
+  runs_today integer not null default 0 check (runs_today >= 0),
+  runs_on date,
+  paused boolean not null default false,
+  default_mode text not null default 'standard' check (default_mode in ('standard', 'deep')),
+  max_retries integer not null default 3 check (max_retries >= 1 and max_retries <= 10),
+  retry_backoff_minutes integer not null default 15 check (retry_backoff_minutes >= 1 and retry_backoff_minutes <= 240),
   last_run_on date,
   lease_until timestamptz
 );
+
+alter table public.jobhunta_discovery_research_preferences
+  add column if not exists daily_limit integer not null default 20 check (daily_limit >= 1 and daily_limit <= 500),
+  add column if not exists runs_today integer not null default 0 check (runs_today >= 0),
+  add column if not exists runs_on date,
+  add column if not exists paused boolean not null default false,
+  add column if not exists default_mode text not null default 'standard' check (default_mode in ('standard', 'deep')),
+  add column if not exists max_retries integer not null default 3 check (max_retries >= 1 and max_retries <= 10),
+  add column if not exists retry_backoff_minutes integer not null default 15 check (retry_backoff_minutes >= 1 and retry_backoff_minutes <= 240);
 
 alter table public.jobhunta_discovery_research_preferences enable row level security;
 revoke all on public.jobhunta_discovery_research_preferences from public, anon, authenticated;
@@ -238,8 +281,9 @@ as $$
     from pending p
     left join public.jobhunta_discovery_research_preferences s on s.user_id = p.user_id
     cross join lateral (select now() at time zone coalesce(s.time_zone, 'Africa/Lagos') as local_now) local_clock
-    where local_clock.local_now::time >= coalesce(s.run_time, time '11:00')
-      and s.last_run_on is distinct from local_clock.local_now::date
+    where coalesce(s.paused, false) = false
+      and local_clock.local_now::time >= coalesce(s.run_time, time '11:00')
+      and (case when s.runs_on = local_clock.local_now::date then coalesce(s.runs_today, 0) else 0 end) < coalesce(s.daily_limit, 20)
       and (s.lease_until is null or s.lease_until <= now())
     order by p.oldest_job, p.user_id
     limit 1
@@ -247,8 +291,9 @@ as $$
     insert into public.jobhunta_discovery_research_preferences as preferences (user_id, run_time, time_zone, lease_until)
     select d.user_id, d.run_time, d.time_zone, now() + interval '4 minutes' from due d
     on conflict (user_id) do update set lease_until = excluded.lease_until
-    where (preferences.lease_until is null or preferences.lease_until <= now())
-      and preferences.last_run_on is distinct from (now() at time zone preferences.time_zone)::date
+    where coalesce(preferences.paused, false) = false
+      and (preferences.lease_until is null or preferences.lease_until <= now())
+      and (case when preferences.runs_on = (now() at time zone preferences.time_zone)::date then coalesce(preferences.runs_today, 0) else 0 end) < coalesce(preferences.daily_limit, 20)
       and (now() at time zone preferences.time_zone)::time >= preferences.run_time
     returning preferences.user_id, preferences.time_zone, preferences.lease_until
   )

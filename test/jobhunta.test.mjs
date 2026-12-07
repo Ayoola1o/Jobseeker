@@ -65,6 +65,15 @@ import {
   buildScrapeStagePlan,
   streamSearch,
   CRON_SAFE_BUDGET_MS,
+  PAUSED_BATCH_SENTINEL_ISO,
+  JOBS_PER_CRON_INVOCATION,
+  normalizeResearchConfig,
+  normalizeResearchBatches,
+  previewFolderResearch,
+  computeFolderBatchRollups,
+  computeResearchCapacityForecast,
+  classifyResearchAttention,
+  isJobPausedByBatches,
   runResearchJob,
   attachResearchReceipts,
   validateResearchDraft,
@@ -1187,4 +1196,339 @@ test('cron-job.org <24s budget: CRON_SAFE_BUDGET_MS=22000 checkpoints evidence b
   assert.equal(crawlCalls, 1, 'Should reuse checkpointed evidence without re-crawling');
   assert.equal(draftCalls, 1);
   assert.equal(storedJob.dossier?.outreach?.subject, 'Quick idea for Bright Smile Dental');
+});
+
+test('Folder intake preview deduplicates across folders, links existing jobs, isolates snapshot batches, and separates Research complete from Sent', () => {
+  const existingSharedJob = {
+    fingerprint: 'a'.repeat(64),
+    stage: 'ready',
+    research_mode: 'standard',
+    business: { id: 'lead-shared', name: 'Apex Skincare', city: 'Lagos', website: 'https://apexskincare.com', industry: 'Skincare' }
+  };
+
+  const savedLeads = [
+    // 1. Fresh eligible lead
+    { id: 'l-1', folder: 'Skincare · Lagos', name: 'velvet glow', city: 'Lagos', website: 'https://velvetglow.ng', industry: 'Skincare', threads: [] },
+    // 2. Duplicate domain inside the same folder (should be deduplicated!)
+    { id: 'l-1-dup', folder: 'Skincare · Lagos', name: 'Velvet Glow Store', city: 'Lagos', website: 'https://www.velvetglow.ng/shop', industry: 'Skincare', threads: [] },
+    // 3. Already in research from another folder (should link existing job without duplicating!)
+    { id: 'lead-shared', folder: 'Skincare · Lagos', name: 'Apex Skincare', city: 'Lagos', website: 'https://www.apexskincare.com', industry: 'Skincare', threads: [] },
+    // 4. Previously contacted via Gmail thread (should be excluded/skipped)
+    { id: 'l-contacted', folder: 'Skincare · Lagos', name: 'Nectar Beauty', city: 'Lagos', website: 'https://nectarbeauty.ng', industry: 'Skincare', threads: [{ id: 'th-1' }] },
+    // 5. Bounced classification (should be excluded/skipped)
+    { id: 'l-bounced', folder: 'Skincare · Lagos', name: 'Old Derma', city: 'Lagos', website: 'https://oldderma.ng', industry: 'Skincare', classification: 'bounced', threads: [] },
+    // 6. Matched exclude term (should be excluded/skipped)
+    { id: 'l-dir', folder: 'Skincare · Lagos', name: 'Lagos Skincare Directory', city: 'Lagos', website: 'https://skincaredir.ng', industry: 'Skincare', threads: [] },
+    // 7. Lead in a different folder (should be ignored)
+    { id: 'l-other', folder: 'Dentists · Abuja', name: 'Smile Care', city: 'Abuja', website: 'https://smilecare.ng', industry: 'Dentists', threads: [] }
+  ];
+
+  const config = normalizeResearchConfig({ dailyLimit: 10, defaultExcludeTerms: 'directory, wikipedia' });
+  const preview = previewFolderResearch({
+    leads: savedLeads,
+    folderName: 'Skincare · Lagos',
+    existingJobs: [existingSharedJob],
+    registry: {},
+    config,
+    runsToday: 4
+  });
+
+  assert.equal(preview.totalInFolder, 6);
+  assert.equal(preview.duplicateInFolderCount, 1);
+  assert.equal(preview.willQueueCount, 1);
+  assert.equal(preview.alreadyInResearchCount, 1);
+  assert.equal(preview.alreadyInResearch[0].fingerprint, existingSharedJob.fingerprint);
+  assert.equal(preview.excludedOrContactedCount, 3);
+  assert.equal(preview.breakdown.previouslyContacted, 1);
+  assert.equal(preview.breakdown.suppressedOrBounced, 1);
+  assert.equal(preview.breakdown.excludedByTerms, 1);
+
+  // Build snapshot batch and verify adding a new lead to the folder later leaves the batch snapshot untouched
+  const fpQueued = preview.willQueue[0].fingerprint;
+  const fpSent = 'b'.repeat(64);
+  const fpFailed = 'c'.repeat(64);
+  const snapshotBatch = normalizeResearchBatches([{
+    id: 'batch-skincare-1',
+    folderName: 'Skincare · Lagos',
+    mode: 'standard',
+    status: 'active',
+    items: [
+      { fingerprint: fpQueued, leadId: 'l-1', name: 'Velvet Glow', intakeState: 'queued' },
+      { fingerprint: existingSharedJob.fingerprint, leadId: 'lead-shared', name: 'Apex Skincare', intakeState: 'linked' },
+      { fingerprint: fpSent, leadId: 'l-sent', name: 'Sent Brand', intakeState: 'queued' },
+      { fingerprint: fpFailed, leadId: 'l-fail', name: 'Down Site', intakeState: 'queued' },
+      ...preview.excluded.map(e => ({ fingerprint: e.fingerprint, leadId: e.leadId, name: e.business.name, intakeState: 'skipped', skipReason: e.reason }))
+    ]
+  }]);
+
+  // Simulate live jobs: 1 collecting evidence, 1 ready (unsent), 1 sent, 1 failed
+  const liveJobs = [
+    { fingerprint: fpQueued, stage: 'evidence' },
+    { fingerprint: existingSharedJob.fingerprint, stage: 'ready' },
+    { fingerprint: fpSent, stage: 'sent' },
+    { fingerprint: fpFailed, stage: 'failed' },
+    // Unrelated job added later should NOT inflate snapshot batch counts!
+    { fingerprint: 'd'.repeat(64), stage: 'ready' }
+  ];
+
+  const [rollup] = computeFolderBatchRollups(snapshotBatch, liveJobs);
+  assert.equal(rollup.counts.businessesQueued, 4);
+  assert.equal(rollup.counts.inProgress, 1);
+  assert.equal(rollup.counts.readyToReview, 1);
+  assert.equal(rollup.counts.sent, 1);
+  // Research complete = readyToReview (1) + sent (1) = 2, strictly separate from sent (1)!
+  assert.equal(rollup.counts.researchComplete, 2);
+  assert.notEqual(rollup.counts.researchComplete, rollup.counts.sent);
+  assert.equal(rollup.counts.failed, 1);
+  assert.equal(rollup.counts.skipped, 3);
+});
+
+test('Daily capacity forecast, batch pause parking, and configurable retry controls work accurately', async () => {
+  assert.equal(JOBS_PER_CRON_INVOCATION, 4);
+
+  const fpActive1 = '1'.repeat(64);
+  const fpActive2 = '2'.repeat(64);
+  const fpPausedOnly = '3'.repeat(64);
+  const fpSharedActive = '4'.repeat(64);
+
+  const batches = normalizeResearchBatches([
+    {
+      id: 'b-paused',
+      folderName: 'Paused Folder',
+      status: 'paused',
+      items: [
+        { fingerprint: fpPausedOnly, name: 'Paused Co', intakeState: 'queued' },
+        { fingerprint: fpSharedActive, name: 'Shared Co', intakeState: 'queued' }
+      ]
+    },
+    {
+      id: 'b-active',
+      folderName: 'Active Folder',
+      status: 'active',
+      items: [
+        { fingerprint: fpSharedActive, name: 'Shared Co', intakeState: 'linked' },
+        { fingerprint: fpActive1, name: 'Active 1', intakeState: 'queued' },
+        { fingerprint: fpActive2, name: 'Active 2', intakeState: 'queued' }
+      ]
+    }
+  ]);
+
+  assert.equal(isJobPausedByBatches(fpPausedOnly, batches), true);
+  assert.equal(isJobPausedByBatches(fpSharedActive, batches), false, 'Shared job in an active batch should remain eligible');
+
+  // Capacity drain forecast: 25 unpaused queued jobs + 1 paused job, dailyLimit=10, runsToday=6 -> 4 today + 10 day 2 + 10 day 3 + 1 day 4 = 4 scheduled days
+  const manyJobs = [
+    { fingerprint: fpPausedOnly, stage: 'queued', research_mode: 'standard' },
+    ...Array.from({ length: 25 }, (_, idx) => ({
+      fingerprint: String(idx + 10).padStart(64, 'a'),
+      stage: 'queued',
+      research_mode: idx < 5 ? 'deep' : 'standard'
+    }))
+  ];
+  const forecast = computeResearchCapacityForecast({
+    jobs: manyJobs,
+    config: { dailyLimit: 10, runTime: '09:00', timeZone: 'UTC', paused: false },
+    runsToday: 6,
+    batches,
+    nowMs: Date.parse('2026-12-07T12:00:00Z')
+  });
+  assert.equal(forecast.unpausedActiveJobs, 25);
+  assert.equal(forecast.pausedActiveJobs, 1);
+  assert.equal(forecast.remainingToday, 4);
+  assert.equal(forecast.estimatedScheduledDays, 4);
+  assert.equal(forecast.deepActiveJobs, 5);
+  // 20 standard * 1 pass + 5 deep * 2 passes = 30 passes -> ceil(30 / 4) = 8 worker ticks
+  assert.equal(forecast.remainingWorkerPasses, 30);
+  assert.equal(forecast.estimatedWorkerTicks, 8);
+
+  // Worker parks exclusively paused-batch job with PAUSED_BATCH_SENTINEL_ISO without running crawl
+  let parkedJob = {
+    user_id: 'u-cap',
+    fingerprint: fpPausedOnly,
+    stage: 'queued',
+    business: { name: 'Paused Co', website: 'https://paused.example' },
+    attempts: 0
+  };
+  let crawledPaused = false;
+  const pauseRes = await runResearchJob(parkedJob, {
+    discoveryRowsFn: async (_t, _f, method, patch) => {
+      if (method === 'PATCH') parkedJob = { ...parkedJob, ...patch };
+      return [parkedJob];
+    },
+    preloadedAccount: { id: 'u-cap', email: 'u@example.com' },
+    preloadedWorkspace: { settings: { senderService: 'SEO', researchBatches: batches }, leads: [] },
+    collectEvidenceFn: async () => { crawledPaused = true; return { sources: [], contacts: [] }; }
+  });
+  assert.equal(pauseRes.outcome, 'skipped');
+  assert.equal(pauseRes.paused, true);
+  assert.equal(crawledPaused, false);
+  assert.equal(parkedJob.next_run_at, PAUSED_BATCH_SENTINEL_ISO);
+
+  // Configurable maxRetries=2 and retryBackoffMinutes=30 fails on 2nd failure
+  let failingJob = {
+    user_id: 'u-cap',
+    fingerprint: fpActive1,
+    stage: 'queued',
+    business: { name: 'Flaky Site', website: 'https://flaky.example' },
+    attempts: 1
+  };
+  const beforeFail = Date.now();
+  const failRes = await runResearchJob(failingJob, {
+    discoveryRowsFn: async (_t, _f, method, patch) => {
+      if (method === 'PATCH') failingJob = { ...failingJob, ...patch };
+      return [failingJob];
+    },
+    preloadedAccount: { id: 'u-cap', email: 'u@example.com' },
+    preloadedWorkspace: {
+      settings: { senderService: 'SEO', researchConfig: { maxRetries: 2, retryBackoffMinutes: 30 } },
+      leads: []
+    },
+    collectEvidenceFn: async () => { throw new Error('Connection reset'); }
+  });
+  assert.equal(failRes.outcome, 'failed');
+  assert.equal(failRes.stage, 'failed');
+  assert.equal(failingJob.attempts, 2);
+  assert.ok(Date.parse(failingJob.next_run_at) >= beforeFail + 2 * 30 * 60000 - 2000);
+});
+
+test('Multi-run Deep Research collects evidence across 2 worker runs, attributes pitch sources, enforces contact settings, and classifies Needs Attention reasons', async () => {
+  let deepJob = {
+    user_id: 'u-deep',
+    fingerprint: 'f'.repeat(64),
+    research_mode: 'deep',
+    stage: 'queued',
+    business: { name: 'Lumina Aesthetics', city: 'Austin', website: 'https://lumina.example', _researchMode: 'deep' },
+    evidence: null,
+    dossier: null,
+    attempts: 0
+  };
+
+  const passCalls = [];
+  const mockRowsFn = async (_t, _f, method, patch) => {
+    if (method === 'PATCH') deepJob = { ...deepJob, ...patch };
+    return [deepJob];
+  };
+  const mockDeepCollect = async (_biz, _sig, opts = {}) => {
+    passCalls.push(opts.pass);
+    if (opts.pass === 1) {
+      return {
+        mode: 'deep',
+        pass: 1,
+        targetPasses: 2,
+        pagesScanned: 5,
+        sources: [
+          { url: 'https://lumina.example/services', title: 'Services', content: 'We offer laser facials and medical skincare consultations in Austin.', kind: 'website', pass: 1 }
+        ],
+        contacts: [{ email: 'info@lumina.example', url: 'https://lumina.example/contact', mxValid: true, isGeneric: true }],
+        candidateContacts: [{ email: 'info@lumina.example', url: 'https://lumina.example/contact', mxValid: true, isGeneric: true }],
+        webSearchAvailable: false
+      };
+    }
+    return {
+      mode: 'deep',
+      pass: 2,
+      targetPasses: 2,
+      pagesScanned: 7,
+      sources: [
+        ...(opts.priorEvidence?.sources || []),
+        { url: 'https://austinnews.example/lumina-expansion', title: 'Lumina Expands', content: 'Lumina Aesthetics opened a second clinic downtown without online booking.', kind: 'news', pass: 2 }
+      ],
+      contacts: [
+        { email: 'founder@lumina.example', url: 'https://lumina.example/about', mxValid: true, isGeneric: false },
+        ...(opts.priorEvidence?.contacts || [])
+      ],
+      candidateContacts: [
+        { email: 'founder@lumina.example', url: 'https://lumina.example/about', mxValid: true, isGeneric: false },
+        { email: 'info@lumina.example', url: 'https://lumina.example/contact', mxValid: true, isGeneric: true }
+      ],
+      webSearchAvailable: true
+    };
+  };
+
+  const mockDraft = async (_biz, evidence, settings) => validateResearchDraft({
+    summary: 'Growing Austin aesthetics clinic expanding downtown.',
+    reason: 'Expanded to a second location while still lacking online booking.',
+    fit: 'fit',
+    subject: 'Online booking idea for Lumina Aesthetics',
+    body: 'Hi team, saw you opened a second clinic downtown without online booking and offer laser facials.',
+    findings: [
+      { source: 0, statement: 'Offers laser facials in Austin', quote: 'We offer laser facials and medical skincare consultations' },
+      { source: 1, statement: 'Second clinic lacks online booking', quote: 'opened a second clinic downtown without online booking' }
+    ]
+  }, evidence, settings.researchConfig);
+
+  // Worker Run #1: Executes Pass 1 (website crawl) and checkpoints/defers for Pass 2
+  const run1 = await runResearchJob(deepJob, {
+    deadline: Date.now() + CRON_SAFE_BUDGET_MS,
+    discoveryRowsFn: mockRowsFn,
+    preloadedAccount: { id: 'u-deep', email: 'u@example.com' },
+    preloadedWorkspace: { settings: { senderName: 'Ayoola', senderService: 'Booking Funnels', researchConfig: { requireMxValid: true, allowGenericEmails: false } }, leads: [] },
+    collectEvidenceFn: mockDeepCollect,
+    draftOutreachFn: mockDraft
+  });
+  assert.equal(run1.outcome, 'deferred');
+  assert.equal(run1.stage, 'evidence');
+  assert.deepEqual(passCalls, [1]);
+  assert.equal(deepJob.evidence.pass, 1);
+
+  // Worker Run #2: Executes Pass 2 (external web/news) + Synthesis -> completes as 'ready' with pitchSources & diagnostics!
+  const run2 = await runResearchJob(deepJob, {
+    deadline: Date.now() + CRON_SAFE_BUDGET_MS,
+    discoveryRowsFn: mockRowsFn,
+    preloadedAccount: { id: 'u-deep', email: 'u@example.com' },
+    preloadedWorkspace: { settings: { senderName: 'Ayoola', senderService: 'Booking Funnels', researchConfig: { requireMxValid: true, allowGenericEmails: false } }, leads: [] },
+    collectEvidenceFn: mockDeepCollect,
+    draftOutreachFn: mockDraft
+  });
+  assert.equal(run2.outcome, 'completed');
+  assert.equal(run2.stage, 'ready');
+  assert.deepEqual(passCalls, [1, 2]);
+  assert.equal(deepJob.dossier.contact.email, 'founder@lumina.example');
+  assert.equal(deepJob.dossier.pitchSources.length, 2);
+  assert.equal(deepJob.dossier.diagnostics.passesCompleted, 2);
+  assert.equal(deepJob.dossier.diagnostics.externalSourcesCount, 1);
+
+  // Verify contact quality gates & Needs Attention triage categories:
+  // 1) Generic inbox held when allowGenericEmails=false and no named contact exists -> preserves suggestedDraft!
+  const heldGenericDossier = validateResearchDraft({
+    summary: 'Clinic summary',
+    reason: 'Good fit',
+    fit: 'fit',
+    subject: 'Idea for Clinic',
+    body: 'Hi team, noticed we offer laser facials and medical skincare consultations.',
+    findings: [{ source: 0, statement: 'Laser facials', quote: 'We offer laser facials and medical skincare consultations' }]
+  }, {
+    mode: 'deep',
+    pass: 2,
+    sources: deepJob.evidence.sources,
+    contacts: [{ email: 'info@lumina.example', url: 'https://lumina.example/contact', mxValid: true, isGeneric: true }]
+  }, { allowGenericEmails: false });
+
+  assert.equal(heldGenericDossier.outreach, null);
+  assert.equal(heldGenericDossier.suggestedDraft.subject, 'Idea for Clinic');
+  assert.equal(heldGenericDossier.diagnostics.contactStatus, 'generic_held');
+
+  const attGeneric = classifyResearchAttention(
+    { stage: 'review', business: deepJob.business, dossier: heldGenericDossier },
+    { senderService: 'Booking Funnels' },
+    []
+  );
+  assert.equal(attGeneric.category, 'unverified_contact');
+  assert.equal(attGeneric.hasDraftText, true);
+
+  // 2) Missing sender offer classification
+  const attMissingOffer = classifyResearchAttention(
+    { stage: 'review', business: deepJob.business, dossier: { reason: 'Set your service or offer in Settings, then retry.' } },
+    { senderService: '' },
+    []
+  );
+  assert.equal(attMissingOffer.category, 'missing_offer');
+
+  // 3) Exhausted worker retries classification
+  const attFailed = classifyResearchAttention(
+    { stage: 'failed', attempts: 3, last_error: 'Timeout', business: deepJob.business },
+    { senderService: 'SEO' },
+    []
+  );
+  assert.equal(attFailed.category, 'worker_failed');
 });

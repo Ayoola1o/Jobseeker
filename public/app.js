@@ -49,6 +49,20 @@ const defaultTemplates = [
   }
 ];
 
+const defaultResearchConfig = {
+  runTime: '11:00',
+  timeZone: 'Africa/Lagos',
+  dailyLimit: 20,
+  paused: false,
+  defaultMode: 'standard',
+  requireMxValid: false,
+  allowGenericEmails: true,
+  autoSkipContacted: true,
+  maxRetries: 3,
+  retryBackoffMinutes: 15,
+  defaultExcludeTerms: ''
+};
+
 let currentUser = null;
 let leads = [];
 let settings = {
@@ -59,8 +73,17 @@ let settings = {
   addedTools: [],
   autoEnrichDiscovery: false,
   defaultFollowUpDays: 4,
+  researchConfig: { ...defaultResearchConfig },
+  researchBatches: [],
   templates: defaultTemplates
 };
+
+function getResearchConfig() {
+  return {
+    ...defaultResearchConfig,
+    ...(settings?.researchConfig && typeof settings.researchConfig === 'object' ? settings.researchConfig : {})
+  };
+}
 
 const userLeadsKey = userId => `jobhunta.leads.v2.${userId}`;
 const userSettingsKey = userId => `jobhunta.settings.v2.${userId}`;
@@ -2135,13 +2158,211 @@ function recordInboxActivity(key, update) {
   for (const oldKey of keys.slice(0, Math.max(0, keys.length - 200))) delete metrics[oldKey];
 }
 
-function openResearchQueue() {
+let researchView = 'progress'; // 'batches' | 'progress' | 'drafts' | 'attention' | 'sent'
+let researchProgressStageFilter = 'all';
+let researchAttentionCategoryFilter = 'all';
+let selectedResearchBatchId = '';
+let researchPollTimer;
+
+function getSavedLeadFoldersSummary() {
+  const folderMap = new Map();
+  for (const l of leads) {
+    const fName = (l.folder || '').trim() || 'General / Manual';
+    const entry = folderMap.get(fName) || { name: fName, count: 0, latest: 0 };
+    entry.count++;
+    entry.latest = Math.max(entry.latest, Number(l.savedAt) || 0);
+    folderMap.set(fName, entry);
+  }
+  return [...folderMap.values()].sort((a, b) => b.latest - a.latest);
+}
+
+function openResearchQueue(opts = {}) {
+  if (opts.view) researchView = opts.view;
+  if (opts.batchId !== undefined) selectedResearchBatchId = opts.batchId;
+  if (opts.stageFilter !== undefined) researchProgressStageFilter = opts.stageFilter;
   if (location.hash === '#research') renderResearchQueue();
   else location.hash = '#research';
 }
 
-let researchFilter = 'all';
-let researchPollTimer;
+async function openFolderResearchModal(initialFolderName = '', onStarted = null) {
+  if (!currentUser) return;
+  const folderSummaries = getSavedLeadFoldersSummary();
+  if (!leads.length || !folderSummaries.length) {
+    report('Save at least one business folder in Saved Leads before starting folder research.', true);
+    return;
+  }
+  const cfg = getResearchConfig();
+  let chosenFolder = initialFolderName && (initialFolderName === '__all__' || folderSummaries.some(f => f.name === initialFolderName))
+    ? initialFolderName
+    : folderSummaries[0].name;
+  let chosenMode = cfg.defaultMode === 'deep' ? 'deep' : 'standard';
+  let excludeTerms = cfg.defaultExcludeTerms || '';
+
+  const wrap = create('div', '', 'stack folder-intake-modal');
+  const introNote = create('p', 'Creates a point-in-time snapshot of the selected folder. Leads added to the folder later will leave this batch alone.', 'small');
+
+  const controlsGrid = create('div', '', 'grid-2');
+  const folderOptions = Object.fromEntries([
+    ...folderSummaries.map(f => [f.name, `${f.name} (${f.count} saved)`]),
+    ...(folderSummaries.length > 1 ? [['__all__', `All Saved Leads (${leads.length} total)`]] : [])
+  ]);
+  const folderPicker = selectField('Saved Leads Folder', 'folderName', folderOptions, chosenFolder);
+  const modePicker = selectField('Research Mode', 'mode', {
+    standard: 'Standard Research (Fast · 1 pass + draft)',
+    deep: 'Deep Research (Multi-run · Deep crawl + Web/Reviews + MX)'
+  }, chosenMode);
+  controlsGrid.append(folderPicker, modePicker);
+
+  const excludeField = field('Exclude terms for this batch (optional)', 'excludeTerms', excludeTerms, {
+    placeholder: 'e.g. directory, wikipedia, association, gov',
+    maxLength: 300
+  });
+
+  const previewHost = create('div', '', 'folder-preview-box');
+  const feedbackEl = create('p', '', 'small');
+  const footerActs = create('div', '', 'actions folder-intake-actions');
+  const cancelBtn = button('Cancel', () => dialog.close(), true);
+  const startBtn = btnWithIcon('sparkles', 'Start research', async () => {
+    startBtn.disabled = true;
+    feedbackEl.textContent = 'Creating folder snapshot and queuing businesses…';
+    try {
+      await workspaceWrite;
+      const res = await api('/api/research/jobs', {
+        action: 'start_folder',
+        folderName: chosenFolder,
+        mode: chosenMode,
+        excludeTerms
+      });
+      if (res.batch) {
+        const cur = Array.isArray(settings.researchBatches) ? settings.researchBatches : [];
+        settings.researchBatches = [res.batch, ...cur.filter(b => b.id !== res.batch.id)];
+      }
+      dialog.close();
+      report(`Started research batch "${res.batch?.folderName || chosenFolder}" (${res.queuedCount} queued, ${res.linkedCount} linked, ${res.skippedCount} skipped).`);
+      if (typeof onStarted === 'function') {
+        await onStarted(res.batch);
+      } else {
+        openResearchQueue({ view: 'batches', batchId: res.batch?.id || '' });
+      }
+    } catch (err) {
+      feedbackEl.textContent = err.message;
+      startBtn.disabled = false;
+    }
+  });
+  footerActs.append(cancelBtn, startBtn);
+
+  let previewReqSeq = 0;
+  async function loadPreview() {
+    const seq = ++previewReqSeq;
+    startBtn.disabled = true;
+    feedbackEl.textContent = '';
+    previewHost.replaceChildren(create('p', 'Checking folder against saved leads, active research jobs, and Gmail history…', 'small'));
+    try {
+      await workspaceWrite;
+      const { preview } = await api('/api/research/jobs', {
+        action: 'preview_folder',
+        folderName: chosenFolder,
+        mode: chosenMode,
+        excludeTerms
+      });
+      if (seq !== previewReqSeq) return;
+
+      const statsGrid = create('div', '', 'folder-preview-kpis');
+      const makeStat = (num, label, sub, toneClass) => {
+        const box = create('div', '', `folder-preview-kpi ${toneClass}`);
+        box.append(create('strong', String(num)), create('span', label));
+        if (sub) box.append(create('small', sub));
+        return box;
+      };
+      statsGrid.append(
+        makeStat(preview.willQueueCount, 'Will be queued', chosenMode === 'deep' ? 'Multi-run Deep Research' : 'Standard background run', 'tone-queue'),
+        makeStat(preview.alreadyInResearchCount, 'Already in research', 'Linked to batch (no duplicate work)', 'tone-linked'),
+        makeStat(preview.excludedOrContactedCount, 'Excluded / Contacted', [
+          preview.breakdown?.previouslyContacted ? `${preview.breakdown.previouslyContacted} contacted` : '',
+          preview.breakdown?.suppressedOrBounced ? `${preview.breakdown.suppressedOrBounced} suppressed/bounced` : '',
+          preview.breakdown?.excludedByTerms ? `${preview.breakdown.excludedByTerms} term excluded` : ''
+        ].filter(Boolean).join(' · ') || 'Skipped automatically', 'tone-skipped')
+      );
+
+      const cap = preview.capacityEstimate || {};
+      const capBanner = create('div', '', 'folder-preview-capacity');
+      const actionableTotal = preview.willQueueCount + preview.alreadyInResearchCount;
+      const drainCopy = cap.unpausedActiveJobs > 0
+        ? `Estimated drain: ~${cap.estimatedScheduledDays} scheduled day${cap.estimatedScheduledDays === 1 ? '' : 's'} at ${cap.dailyLimit}/day limit (${cap.runsToday}/${cap.dailyLimit} used today · up to ${cap.jobsPerCronTick || 4} jobs per worker tick).`
+        : `Daily capacity: ${cap.runsToday || 0}/${cap.dailyLimit || cfg.dailyLimit} used today.`;
+      capBanner.append(
+        iconEl('clock', 15),
+        create('span', drainCopy)
+      );
+
+      previewHost.replaceChildren(statsGrid, capBanner);
+      if (preview.duplicateInFolderCount > 0) {
+        previewHost.append(create('p', `Deduplicated ${preview.duplicateInFolderCount} duplicate business entry/entries inside this folder.`, 'small'));
+      }
+
+      const samplesWrap = create('div', '', 'stack');
+      if (preview.willQueueSample?.length) {
+        const det = create('details', '', 'research-findings');
+        det.append(create('summary', `Businesses to queue (${preview.willQueueCount})`));
+        const ul = create('ul', '', 'preview-sample-list');
+        for (const item of preview.willQueueSample) {
+          ul.append(create('li', [item.name, item.city, item.website].filter(Boolean).join(' · ')));
+        }
+        if (preview.willQueueCount > preview.willQueueSample.length) {
+          ul.append(create('li', `+ ${preview.willQueueCount - preview.willQueueSample.length} more…`));
+        }
+        det.append(ul);
+        samplesWrap.append(det);
+      }
+      if (preview.alreadyInResearchSample?.length) {
+        const det = create('details', '', 'research-findings');
+        det.append(create('summary', `Existing jobs linked to batch (${preview.alreadyInResearchCount})`));
+        const ul = create('ul', '', 'preview-sample-list');
+        for (const item of preview.alreadyInResearchSample) {
+          ul.append(create('li', `${item.name}${item.city ? ` (${item.city})` : ''} — currently ${item.stage}`));
+        }
+        det.append(ul);
+        samplesWrap.append(det);
+      }
+      if (preview.excludedSample?.length) {
+        const det = create('details', '', 'research-findings');
+        det.append(create('summary', `Excluded or previously contacted (${preview.excludedOrContactedCount})`));
+        const ul = create('ul', '', 'preview-sample-list');
+        for (const item of preview.excludedSample) {
+          ul.append(create('li', `${item.name}${item.city ? ` (${item.city})` : ''} — ${item.reason}`));
+        }
+        det.append(ul);
+        samplesWrap.append(det);
+      }
+      if (samplesWrap.childNodes.length) previewHost.append(samplesWrap);
+
+      if (actionableTotal === 0) {
+        feedbackEl.textContent = 'All businesses in this folder were already contacted or excluded.';
+        startBtn.disabled = true;
+      } else {
+        startBtn.disabled = false;
+      }
+    } catch (err) {
+      if (seq !== previewReqSeq) return;
+      previewHost.replaceChildren(create('p', err.message, 'small'));
+      startBtn.disabled = true;
+    }
+  }
+
+  folderPicker.lastChild.onchange = () => { chosenFolder = folderPicker.lastChild.value; loadPreview(); };
+  modePicker.lastChild.onchange = () => { chosenMode = modePicker.lastChild.value; loadPreview(); };
+  let excludeTimer = null;
+  excludeField.lastChild.oninput = () => {
+    excludeTerms = excludeField.lastChild.value;
+    clearTimeout(excludeTimer);
+    excludeTimer = setTimeout(loadPreview, 350);
+  };
+
+  wrap.append(introNote, controlsGrid, excludeField, previewHost, feedbackEl, footerActs);
+  show('Research this folder', wrap);
+  await loadPreview();
+}
+
 async function renderResearchQueue() {
   const endpoint = '/api/research/jobs';
   const page = $('#research-content');
@@ -2150,234 +2371,1157 @@ async function renderResearchQueue() {
   clearInterval(researchPollTimer);
   let snapshot = '';
   let searchValue = '';
+
   const heading = create('header', '', 'research-header');
   const title = create('h1', 'Research Queue');
   title.id = 'research-title';
   const intro = create('div', '', 'research-intro');
-  intro.append(title, create('p', 'Track background research and review outreach drafts.', 'small'));
+  intro.append(title, create('p', 'Queue entire Saved Leads folders, monitor worker capacity, resolve items needing attention, and approve Gmail drafts.', 'small'));
   const actions = create('div', '', 'actions');
   heading.append(intro, actions);
+
   const content = create('div', '', 'research-workspace');
   const feedback = create('p', 'Loading research jobs…', 'small');
   feedback.setAttribute('role', 'status');
   page.replaceChildren(heading, feedback, content);
-  actions.append(button('New Matches', openRecurringDiscovery, true),
-    button('Refresh', event => load(event.currentTarget), true));
-  async function update(input, trigger) {
-    trigger.disabled = true;
+
+  actions.append(
+    btnWithIcon('folder', 'Research this folder', () => openFolderResearchModal('', async (batch) => {
+      if (batch?.id) {
+        selectedResearchBatchId = batch.id;
+        researchView = 'batches';
+      }
+      await load();
+    })),
+    button('New Matches', openRecurringDiscovery, true),
+    btnWithIcon('settings', 'Research Settings', () => {
+      settingsTab = 'research';
+      location.hash = '#settings';
+      renderSettings();
+    }, 'btn-soft'),
+    button('Refresh', event => load(event.currentTarget), true)
+  );
+
+  async function update(input, trigger, successMsg = '') {
+    if (trigger) trigger.disabled = true;
     try {
-      await api(endpoint, input);
+      const res = await api(endpoint, input);
+      if (res?.config) {
+        settings.researchConfig = { ...getResearchConfig(), ...res.config };
+        if (currentUser?.id) localStorage.setItem(userSettingsKey(currentUser.id), JSON.stringify(settings));
+      }
       await render();
+      if (successMsg) feedback.textContent = successMsg;
+      return res;
     } catch (error) {
       feedback.textContent = error.message;
+      report(error.message, true);
+      return null;
     } finally {
-      trigger.disabled = false;
+      if (trigger) trigger.disabled = false;
     }
   }
+
   function canPoll() {
     return content.isConnected && currentUser?.id === ownerId && location.hash === '#research' &&
       !document.hidden && !dialog.open && !content.contains(document.activeElement) && !content.querySelector(':disabled');
   }
+
   async function render(poll = false) {
-    const { jobs, schedule } = await api(endpoint);
+    const payload = await api(endpoint);
     if (!content.isConnected || currentUser?.id !== ownerId) return;
-    const nextSnapshot = JSON.stringify([jobs, schedule, jobs.map(job => Date.parse(job.lease_until) > Date.now())]);
+    const jobs = Array.isArray(payload.jobs) ? payload.jobs : [];
+    const batches = Array.isArray(payload.batches) ? payload.batches : [];
+    const config = { ...defaultResearchConfig, ...(payload.config || {}) };
+    const schedule = payload.schedule || { run_time: config.runTime, time_zone: config.timeZone, last_run_on: null };
+    const capacity = payload.capacity || {
+      dailyLimit: config.dailyLimit,
+      runsToday: 0,
+      remainingToday: config.dailyLimit,
+      paused: config.paused,
+      jobsPerCronTick: 4,
+      unpausedActiveJobs: jobs.filter(j => ['queued', 'evidence'].includes(j.stage)).length,
+      pausedActiveJobs: 0,
+      estimatedScheduledDays: 0,
+      estimatedWorkerTicks: 0,
+      nextWindowLabel: ''
+    };
+    settings.researchConfig = config;
+    if (selectedResearchBatchId && !batches.some(b => b.id === selectedResearchBatchId)) {
+      selectedResearchBatchId = '';
+    }
+
+    const nextSnapshot = JSON.stringify([jobs, batches, config, capacity, jobs.map(job => Date.parse(job.lease_until) > Date.now())]);
     if (poll && (!canPoll() || nextSnapshot === snapshot)) return;
     snapshot = nextSnapshot;
     feedback.textContent = '';
+
+    const clock = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: config.timeZone || schedule.time_zone || 'UTC' });
+    const formatTs = ts => {
+      const ms = typeof ts === 'number' ? ts : Date.parse(ts || '');
+      return Number.isFinite(ms) ? clock.format(ms) : '—';
+    };
+
+    const selectedBatch = selectedResearchBatchId ? batches.find(b => b.id === selectedResearchBatchId) : null;
+    const selectedBatchFingerprints = selectedBatch
+      ? new Set((selectedBatch.items || []).filter(i => i.intakeState !== 'skipped').map(i => i.fingerprint))
+      : null;
+    const scopedJobs = selectedBatchFingerprints
+      ? jobs.filter(j => selectedBatchFingerprints.has(j.fingerprint))
+      : jobs;
+
+    // 1. Top 5 KPI Metrics — Explicitly keeping "Research complete" and "Emails sent" separate!
+    const inQueueCount = scopedJobs.filter(j => ['queued', 'evidence'].includes(j.stage)).length;
+    const readyCount = scopedJobs.filter(j => j.stage === 'ready').length;
+    const sentCount = scopedJobs.filter(j => j.stage === 'sent').length;
+    const researchCompleteCount = readyCount + sentCount;
+    const attentionCount = scopedJobs.filter(j => ['review', 'failed'].includes(j.stage)).length;
+
+    const metrics = create('div', '', 'research-metrics research-metrics-5');
+    for (const [key, val, label, sub, icon, tone, onClick] of [
+      ['active', inQueueCount, 'In queue', capacity.pausedActiveJobs ? `${capacity.pausedActiveJobs} paused` : 'Waiting or collecting sources', 'clock', 'active', () => { researchView = 'progress'; researchProgressStageFilter = 'active'; render(); }],
+      ['complete', researchCompleteCount, 'Research complete', `${readyCount} unsent · ${sentCount} sent`, 'checkCircle', 'ready', () => { researchView = 'progress'; researchProgressStageFilter = 'complete'; render(); }],
+      ['ready', readyCount, 'Drafts to review', 'Awaiting Gmail approval', 'mail', 'ready', () => { researchView = 'drafts'; render(); }],
+      ['attention', attentionCount, 'Needs attention', 'Contact, angle, or retry needed', 'alertCircle', 'review', () => { researchView = 'attention'; render(); }],
+      ['sent', sentCount, 'Emails sent', 'Confirmed Gmail threads', 'send', 'sent', () => { researchView = 'sent'; render(); }]
+    ]) {
+      const metric = create('button', '', `surface research-metric research-${tone} clickable-metric`);
+      metric.type = 'button';
+      metric.dataset.metric = key;
+      const mark = create('span', '', 'research-metric-icon');
+      mark.append(iconEl(icon, 17));
+      metric.append(mark, create('strong', String(val)), create('span', label), create('small', sub, 'research-metric-sub'));
+      metric.onclick = onClick;
+      metrics.append(metric);
+    }
+
+    // 2. Daily Capacity, Worker Pace & Drain Estimate Banner
+    const capBar = create('section', '', 'surface research-capacity-bar');
+    const capLeft = create('div', '', 'research-capacity-info');
+    const usedPct = Math.min(100, Math.round(((capacity.runsToday || 0) / Math.max(1, capacity.dailyLimit || 20)) * 100));
+    const capTitleRow = create('div', '', 'research-capacity-head');
+    capTitleRow.append(
+      create('strong', `Today's Capacity: ${capacity.runsToday} of ${capacity.dailyLimit} businesses researched`),
+      create('span', config.paused ? 'Paused' : `${capacity.remainingToday} left today`, config.paused ? 'pill wait' : (capacity.remainingToday === 0 ? 'pill warn' : 'pill'))
+    );
+    const meterTrack = create('div', '', 'research-meter-track');
+    const meterFill = create('div', '', 'research-meter-fill');
+    meterFill.style.width = `${usedPct}%`;
+    meterTrack.append(meterFill);
+
+    const drainSummary = capacity.unpausedActiveJobs > 0
+      ? `Drain estimate: ~${capacity.estimatedScheduledDays} scheduled day${capacity.estimatedScheduledDays === 1 ? '' : 's'} for ${capacity.unpausedActiveJobs} queued business${capacity.unpausedActiveJobs === 1 ? '' : 'es'} (~${capacity.estimatedWorkerTicks} worker tick${capacity.estimatedWorkerTicks === 1 ? '' : 's'} at up to ${capacity.jobsPerCronTick || 4} jobs/invocation${capacity.deepActiveJobs ? ` · ${capacity.deepActiveJobs} Deep multi-run` : ''}).`
+      : 'No active backlog waiting to drain.';
+    capLeft.append(
+      capTitleRow,
+      meterTrack,
+      create('p', `${drainSummary} ${capacity.nextWindowLabel || ''}`.trim(), 'small')
+    );
+
+    const capRight = create('div', '', 'actions research-capacity-actions');
+    capRight.append(
+      button(config.paused ? 'Resume Worker' : 'Pause Worker', ev =>
+        update({ action: 'save_config', paused: !config.paused }, ev.currentTarget, config.paused ? 'Research worker resumed.' : 'Research worker paused.'),
+        config.paused ? '' : 'btn-soft'),
+      button('Limits & Pacing', () => {
+        settingsTab = 'research';
+        location.hash = '#settings';
+        renderSettings();
+      }, true)
+    );
+    capBar.append(capLeft, capRight);
+
+    // 3. Sidebar ("Add to queue" with BOTH Research this folder + Queue a single business + Schedule & Pacing summary)
+    const addQueuePanel = create('div', '', 'surface research-settings stack');
+    addQueuePanel.append(create('h2', 'Add to queue'));
+
+    // 3a. Research this folder under Add to queue!
+    const folderIntakeBox = create('div', '', 'research-intake-block stack');
+    folderIntakeBox.append(
+      create('strong', 'Research a Saved Leads folder'),
+      create('p', 'Preview queued, linked, and excluded businesses and track folder-wide progress.', 'small')
+    );
+    const folderSummaries = getSavedLeadFoldersSummary();
+    if (folderSummaries.length) {
+      const fSelect = selectField('Folder', 'intake-folder', Object.fromEntries([
+        ...folderSummaries.map(f => [f.name, `${f.name} (${f.count})`]),
+        ...(folderSummaries.length > 1 ? [['__all__', `All Saved Leads (${leads.length})`]] : [])
+      ]), folderSummaries[0].name);
+      const previewFolderBtn = btnWithIcon('folder', 'Research this folder', () => {
+        openFolderResearchModal(fSelect.lastChild.value, async (batch) => {
+          if (batch?.id) {
+            selectedResearchBatchId = batch.id;
+            researchView = 'batches';
+          }
+          await render();
+        });
+      });
+      folderIntakeBox.append(fSelect, previewFolderBtn);
+    } else {
+      folderIntakeBox.append(
+        create('p', 'No saved folders yet. Discover and save businesses first.', 'small'),
+        button('Find Businesses', () => { location.hash = '#discover'; }, 'btn-soft')
+      );
+    }
+    addQueuePanel.append(folderIntakeBox);
+
+    // 3b. Queue an individual saved business
+    const singleForm = create('form', '', 'research-intake-block stack');
+    singleForm.append(create('strong', 'Queue a single business'));
+    const eligible = leads.filter(lead => !lead.threads?.length && !['unsubscribe', 'declined', 'bounced'].includes(lead.classification));
+    if (eligible.length) {
+      const saved = selectField('Saved business', 'research-lead', {
+        '': 'Choose a business…',
+        ...Object.fromEntries(eligible.map(lead => [lead.id, [lead.name, lead.city].filter(Boolean).join(' · ')]))
+      });
+      saved.lastChild.required = true;
+      const singleMode = selectField('Research depth', 'mode', {
+        standard: 'Standard Research',
+        deep: 'Deep Research (Multi-run)'
+      }, config.defaultMode || 'standard');
+      const submitSingle = create('button', 'Queue business');
+      submitSingle.className = 'btn-soft';
+      singleForm.append(saved, singleMode, submitSingle);
+      singleForm.onsubmit = event => {
+        event.preventDefault();
+        if (saved.lastChild.value) {
+          update({ action: 'enqueue', leadId: saved.lastChild.value, mode: singleMode.lastChild.value }, submitSingle, 'Business added to Research Queue.');
+        }
+      };
+    } else {
+      singleForm.append(
+        create('p', 'Save a business or queue one from New Matches.', 'small'),
+        button('Open New Matches', openRecurringDiscovery, true)
+      );
+    }
+    addQueuePanel.append(singleForm);
+
+    // 3c. Quick Schedule & Daily Limit Card in Sidebar
     const scheduleForm = create('form', '', 'surface research-settings stack');
-    const runTime = field('Daily run time', 'runTime', schedule.run_time.slice(0, 5), { type: 'time', required: true });
-    const zone = field('Time zone', 'timeZone', schedule.time_zone, { required: true, maxLength: 80 });
+    const runTime = field('Daily run time', 'runTime', (config.runTime || '11:00').slice(0, 5), { type: 'time', required: true });
+    const zone = field('Time zone', 'timeZone', config.timeZone || 'Africa/Lagos', { required: true, maxLength: 80 });
     const zones = create('datalist');
     zones.id = 'research-time-zones';
     for (const value of [...new Set(['Africa/Lagos', 'UTC', ...(Intl.supportedValuesOf?.('timeZone') || [])])]) {
       zones.append(new Option(value, value));
     }
     zone.lastChild.setAttribute('list', zones.id);
-    const saveSchedule = create('button', 'Save schedule');
-    scheduleForm.append(create('h2', 'Daily research schedule'), runTime, zone, zones, saveSchedule);
-    if (schedule.last_run_on) scheduleForm.append(create('p', `Last run ${schedule.last_run_on}`, 'small'));
+    const dailyLimitField = field('Daily research limit (businesses/day)', 'dailyLimit', String(config.dailyLimit || 20), { type: 'number', required: true });
+    dailyLimitField.lastChild.min = '1';
+    dailyLimitField.lastChild.max = '500';
+    const defaultModeField = selectField('Default mode', 'defaultMode', {
+      standard: 'Standard Research',
+      deep: 'Deep Research (Multi-run)'
+    }, config.defaultMode || 'standard');
+    const saveSchedule = create('button', 'Save schedule & limit');
+    scheduleForm.append(create('h2', 'Schedule & daily limit'), runTime, zone, zones, dailyLimitField, defaultModeField, saveSchedule);
+    if (schedule.last_run_on) scheduleForm.append(create('p', `Last active day: ${schedule.last_run_on}`, 'small'));
     scheduleForm.onsubmit = async event => {
       event.preventDefault();
       const values = Object.fromEntries(new FormData(scheduleForm));
-      saveSchedule.disabled = true;
-      try {
-        await api(endpoint, { action: 'schedule', ...values, timeZone: values.timeZone.trim() });
-        await render();
-        feedback.textContent = 'Daily schedule saved.';
-      } catch (error) { feedback.textContent = error.message; }
-      finally { saveSchedule.disabled = false; }
+      await update({
+        action: 'save_config',
+        runTime: values.runTime,
+        timeZone: values.timeZone.trim(),
+        dailyLimit: Number(values.dailyLimit) || 20,
+        defaultMode: values.defaultMode
+      }, saveSchedule, 'Schedule and daily research limit saved.');
     };
-    const controls = create('form', '', 'surface research-settings stack');
-    controls.append(create('h2', 'Queue a business'));
-    const eligible = leads.filter(lead => !lead.threads?.length && !['unsubscribe', 'declined', 'bounced'].includes(lead.classification));
-    if (eligible.length) {
-      const saved = selectField('Saved business', 'research-lead', {
-        '': 'Choose a business',
-        ...Object.fromEntries(eligible.map(lead => [lead.id, [lead.name, lead.city].filter(Boolean).join(' · ')]))
-      });
-      saved.lastChild.required = true;
-      const submit = create('button', 'Queue research');
-      controls.append(saved, submit);
-      controls.onsubmit = event => {
-        event.preventDefault();
-        if (saved.lastChild.value) update({ action: 'enqueue', leadId: saved.lastChild.value }, submit);
-      };
-    } else {
-      controls.append(create('p', 'Save a business or queue one from New Matches.', 'small'),
-        button('Open New Matches', openRecurringDiscovery, true));
-    }
-    const stageGroups = {
-      active: ['queued', 'evidence'], ready: ['ready'], review: ['review', 'failed'], sent: ['sent'], history: ['cancelled']
-    };
-    const metrics = create('div', '', 'research-metrics');
-    for (const [group, label, icon] of [
-      ['active', 'In queue', 'clock'], ['ready', 'Drafts ready', 'mail'],
-      ['review', 'Needs attention', 'alertCircle'], ['sent', 'Emails sent', 'check']
+
+    // 4. Main Multi-View Feed
+    const feed = create('section', '', 'surface research-feed');
+
+    // View Tabs Header
+    const viewTabs = create('div', '', 'research-view-tabs');
+    viewTabs.setAttribute('role', 'tablist');
+    for (const [vKey, vLabel, vCount] of [
+      ['batches', 'Folder batches', batches.length],
+      ['progress', 'Business progress', scopedJobs.length],
+      ['drafts', 'Drafts to review', readyCount],
+      ['attention', 'Needs attention', attentionCount],
+      ['sent', 'Sent mail', sentCount]
     ]) {
-      const metric = create('div', '', `surface research-metric research-${group}`);
-      const mark = create('span', '', 'research-metric-icon');
-      mark.append(iconEl(icon, 17));
-      metric.append(mark, create('strong', String(jobs.filter(job => stageGroups[group].includes(job.stage)).length)), create('span', label));
-      metrics.append(metric);
+      const tabBtn = create('button', '', 'research-view-tab' + (researchView === vKey ? ' active' : ''));
+      tabBtn.type = 'button';
+      tabBtn.setAttribute('role', 'tab');
+      tabBtn.setAttribute('aria-selected', String(researchView === vKey));
+      tabBtn.append(document.createTextNode(vLabel), create('span', String(vCount), 'research-tab-badge'));
+      tabBtn.onclick = () => {
+        researchView = vKey;
+        render();
+      };
+      viewTabs.append(tabBtn);
     }
+
+    // Toolbar (Search + Folder Batch Filter)
     const toolbar = create('div', '', 'research-toolbar');
-    toolbar.append(create('h2', 'Research jobs'));
+    const toolbarLeft = create('div', '', 'actions');
+    if (batches.length > 0 && researchView !== 'batches') {
+      const batchFilterSelect = create('select', '', 'inline-select');
+      batchFilterSelect.setAttribute('aria-label', 'Filter by folder batch');
+      batchFilterSelect.add(new Option('All folder batches & single jobs', ''));
+      for (const b of batches) {
+        batchFilterSelect.add(new Option(`Batch: ${b.folderName} (${b.counts?.businessesQueued || 0})`, b.id));
+      }
+      batchFilterSelect.value = selectedResearchBatchId;
+      batchFilterSelect.onchange = () => {
+        selectedResearchBatchId = batchFilterSelect.value;
+        render();
+      };
+      toolbarLeft.append(batchFilterSelect);
+      if (selectedBatch) {
+        toolbarLeft.append(button('Clear batch filter', () => { selectedResearchBatchId = ''; render(); }, 'link-btn'));
+      }
+    } else {
+      const viewHeadings = {
+        batches: 'Folder batches',
+        progress: 'Business progress',
+        drafts: 'Drafts to review (Gmail approval)',
+        attention: 'Needs attention — Triage & Resolve',
+        sent: 'Sent mail'
+      };
+      toolbarLeft.append(create('h2', viewHeadings[researchView] || 'Research Queue'));
+    }
+
     const search = create('input');
     search.type = 'search';
     search.value = searchValue;
-    search.placeholder = 'Search businesses';
-    search.setAttribute('aria-label', 'Search research jobs');
-    toolbar.append(search);
-    const filters = create('div', '', 'research-filters');
+    search.placeholder = researchView === 'batches' ? 'Search folders…' : 'Search businesses, city, email…';
+    search.setAttribute('aria-label', 'Search research items');
+    toolbar.append(toolbarLeft, search);
+
+    const subBar = create('div', '', 'research-subbar');
     const list = create('div', '', 'research-list');
-    const stageNames = {
-      queued: 'Queued', evidence: 'Sources collected', ready: 'Draft ready', review: 'Needs review',
-      failed: 'Failed', cancelled: 'Cancelled', sent: 'Sent'
-    };
-    function renderJob(job) {
-      const card = create('article', '', 'research-job');
-      const running = Date.parse(job.lease_until) > Date.now();
-      const stage = running && job.stage === 'queued' ? 'Collecting sources'
-        : running && job.stage === 'evidence' ? 'Writing the draft'
-        : running && job.stage === 'ready' ? 'Sending email' : stageNames[job.stage];
-      const row = create('div', '', 'research-job-head');
-      const name = create('div', '', 'research-job-name');
-      name.append(makeAvatar(job.business), create('h3', job.business.name));
-      const group = Object.keys(stageGroups).find(key => stageGroups[key].includes(job.stage));
-      row.append(name, create('span', stage, `research-status research-${group}`));
-      card.append(row);
-      const context = [job.business.industry, job.business.city].filter(Boolean).join(' · ');
-      if (context) card.append(create('p', context, 'small'));
-      const clock = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: schedule.time_zone });
-      const added = Date.parse(job.created_at);
-      if (Number.isFinite(added)) card.append(create('p', `Added ${clock.format(added)}`, 'small'));
-      if (job.last_error) card.append(create('p', job.last_error, 'small'));
-      const dossier = job.dossier;
-      const progress = create('ol', '', 'research-progress');
-      progress.setAttribute('aria-label', 'Research progress');
-      for (const [step, label, complete] of [
-        ['queued', 'Queued', true],
-        ['evidence', 'Sources collected', job.stage === 'evidence' || Boolean(dossier?.sourceCount) || ['ready', 'sent'].includes(job.stage)],
-        ['ready', 'Draft ready', ['ready', 'sent'].includes(job.stage)],
-        ['sent', 'Email sent', job.stage === 'sent']
+
+    function computeNextEligibleRunLabel(job, running) {
+      if (running) return 'Running right now';
+      if (['ready', 'sent', 'cancelled'].includes(job.stage)) return '—';
+      if (['review', 'failed'].includes(job.stage)) return 'Waiting for your action or retry';
+      if (job.pausedByBatch) return 'Paused (Folder batch is paused)';
+      if (config.paused) return 'Paused (Worker paused in Settings)';
+      const dueMs = Date.parse(job.next_run_at || '');
+      if (Number.isFinite(dueMs) && dueMs > Date.now() + 30000) {
+        return `Backoff until ${formatTs(dueMs)}`;
+      }
+      if (capacity.remainingToday <= 0) {
+        return `Tomorrow at ${config.runTime} (${config.timeZone}) — daily limit reached`;
+      }
+      return capacity.windowOpenNow
+        ? 'Next 5-min worker tick'
+        : `Scheduled ${config.runTime} (${config.timeZone})`;
+    }
+
+    function findOrPrepareLeadForJob(job, email) {
+      if (email) upsertLeadIntoFolder({ ...job.business, email }, job.batches?.[0]?.folderName || 'Research Queue');
+      const lead = duplicate(job.business);
+      if (lead && email && !lead.email) lead.email = email;
+      return lead;
+    }
+
+    // VIEW 1: FOLDER BATCHES
+    function renderBatchesView() {
+      subBar.hidden = true;
+      const q = norm(search.value);
+      const filteredBatches = batches.filter(b => !q || norm(b.folderName).includes(q));
+      if (!filteredBatches.length) {
+        list.replaceChildren(empty(
+          'folder',
+          batches.length ? 'No matching folder batches' : 'No folder batches yet',
+          batches.length
+            ? 'Try clearing your search query.'
+            : 'Click "Research this folder" above or inside any Saved Leads folder to research a whole folder and track batch progress.'
+        ));
+        return;
+      }
+
+      const cards = filteredBatches.map(b => {
+        const c = b.counts || {};
+        const card = create('article', '', 'research-batch-card');
+        const head = create('div', '', 'research-job-head');
+        const titleRow = create('div', '', 'actions');
+        titleRow.append(
+          iconEl('folder', 18),
+          create('h3', b.folderName),
+          create('span', b.mode === 'deep' ? 'Deep Research' : 'Standard', b.mode === 'deep' ? 'pill' : 'pill neutral'),
+          create('span', b.status === 'paused' ? 'Batch Paused' : 'Active', b.status === 'paused' ? 'pill wait' : 'research-status research-ready')
+        );
+        const batchActs = create('div', '', 'actions');
+        batchActs.append(
+          button(b.status === 'paused' ? 'Resume batch' : 'Pause batch', ev =>
+            update({ action: b.status === 'paused' ? 'resume_batch' : 'pause_batch', batchId: b.id }, ev.currentTarget,
+              b.status === 'paused' ? `Resumed "${b.folderName}".` : `Paused "${b.folderName}". Completed dossiers remain available.`),
+            b.status === 'paused' ? '' : 'btn-soft'),
+          button('Remove record', ev => {
+            update({ action: 'delete_batch', batchId: b.id }, ev.currentTarget, `Removed batch record "${b.folderName}".`);
+          }, true)
+        );
+        head.append(titleRow, batchActs);
+
+        const meta = create('p', `Snapshot started ${formatTs(b.createdAt)} · ${c.totalSnapshot || 0} total in folder snapshot · ${c.researchComplete || 0} research complete (${c.readyToReview || 0} unsent, ${c.sent || 0} sent)`, 'small');
+
+        // Exact metrics requested: Folder name, businesses queued, in progress, ready to review, sent, skipped, and failed (+ needs attention)
+        const grid = create('div', '', 'batch-stats-grid');
+        for (const [lbl, val, targetView, stageFilt] of [
+          ['Queued', c.businessesQueued || 0, 'progress', 'all'],
+          ['In progress', c.activeRemaining || 0, 'progress', 'active'],
+          ['Ready to review', c.readyToReview || 0, 'drafts', ''],
+          ['Sent', c.sent || 0, 'sent', ''],
+          ['Needs attention', c.needsAttention || 0, 'attention', ''],
+          ['Skipped', c.skipped || 0, 'progress', 'history'],
+          ['Failed', c.failed || 0, 'attention', '']
+        ]) {
+          const cell = create('button', '', 'batch-stat-cell');
+          cell.type = 'button';
+          cell.append(create('strong', String(val)), create('small', lbl));
+          cell.onclick = () => {
+            selectedResearchBatchId = b.id;
+            researchView = targetView;
+            if (stageFilt) researchProgressStageFilter = stageFilt;
+            render();
+          };
+          grid.append(cell);
+        }
+
+        const progTrack = create('div', '', 'research-meter-track');
+        const progFill = create('div', '', 'research-meter-fill');
+        progFill.style.width = `${c.completionPct || 0}%`;
+        progTrack.append(progFill);
+
+        const quickLinks = create('div', '', 'actions');
+        quickLinks.append(
+          button(`View progress (${c.businessesQueued || 0})`, () => { selectedResearchBatchId = b.id; researchView = 'progress'; researchProgressStageFilter = 'all'; render(); }, 'btn-soft'),
+          ...(c.readyToReview > 0 ? [button(`Review drafts (${c.readyToReview})`, () => { selectedResearchBatchId = b.id; researchView = 'drafts'; render(); })] : []),
+          ...((c.needsAttention + c.failed) > 0 ? [button(`Tend to issues (${c.needsAttention + c.failed})`, () => { selectedResearchBatchId = b.id; researchView = 'attention'; render(); }, 'btn-soft')] : []),
+          ...(c.sent > 0 ? [button(`View sent mail (${c.sent})`, () => { selectedResearchBatchId = b.id; researchView = 'sent'; render(); }, true)] : [])
+        );
+
+        card.append(head, meta, progTrack, grid, quickLinks);
+        return card;
+      });
+      list.replaceChildren(...cards);
+    }
+
+    // VIEW 2: BUSINESS PROGRESS
+    function renderProgressView(limit = 15) {
+      subBar.hidden = false;
+      subBar.replaceChildren();
+      const stageGroups = {
+        all: ['queued', 'evidence', 'ready', 'review', 'failed', 'sent', 'cancelled'],
+        active: ['queued', 'evidence'],
+        complete: ['ready', 'sent'],
+        ready: ['ready'],
+        attention: ['review', 'failed'],
+        sent: ['sent'],
+        history: ['cancelled']
+      };
+      for (const [grp, lbl] of [
+        ['all', 'All jobs'],
+        ['active', 'In queue / Running'],
+        ['complete', 'Research complete'],
+        ['ready', 'Unsent drafts'],
+        ['attention', 'Needs attention'],
+        ['sent', 'Emails sent'],
+        ['history', 'Skipped / Cancelled']
       ]) {
-        const milestone = create('li', label, complete ? 'complete' : '');
-        if (step === job.stage) milestone.setAttribute('aria-current', 'step');
-        progress.append(milestone);
+        const pillBtn = button(lbl, () => {
+          researchProgressStageFilter = grp;
+          renderProgressView(15);
+        }, 'secondary');
+        pillBtn.setAttribute('aria-pressed', String(researchProgressStageFilter === grp));
+        subBar.append(pillBtn);
       }
-      card.append(progress);
-      if (job.stage === 'sent') {
-        const receipt = job.receipt;
-        const delivery = create('div', '', 'research-receipt');
-        if (receipt) {
-          delivery.append(create('strong', receipt.subject || 'Sent email'),
-            create('p', [receipt.recipient, clock.format(Number(receipt.time))].filter(Boolean).join(' · '), 'small'));
-          if (receipt.mailbox === account.mailbox) delivery.append(button('Open in Inbox', () => {
-            selectedInboxKey = norm(receipt.recipient);
-            mobileInboxView = 'thread';
-            location.hash = '#inbox';
-          }, 'link-btn'));
-        } else {
-          delivery.append(create('p', 'Marked sent. Gmail message details are unavailable for this older entry.', 'small'));
-        }
-        card.append(delivery);
+
+      const q = norm(search.value);
+      const allowedStages = stageGroups[researchProgressStageFilter] || stageGroups.all;
+      const filtered = scopedJobs.filter(job =>
+        allowedStages.includes(job.stage) &&
+        (!q || [job.business?.name, job.business?.city, job.business?.industry, job.dossier?.contact?.email].some(v => norm(v).includes(q)))
+      );
+
+      if (!filtered.length) {
+        list.replaceChildren(empty('search', scopedJobs.length ? 'No matching businesses' : 'Your research queue is empty',
+          scopedJobs.length ? 'Try another filter or search query.' : 'Click "Research this folder" or queue a saved business to begin.'));
+        return;
       }
-      if (dossier) {
-        if (Number.isFinite(dossier.sourceCount)) {
-          card.append(create('p', `${dossier.sourceCount} sources reviewed · ${dossier.webSearchAvailable ? 'External search included' : 'Website research only'}`, 'small'));
+
+      const stageNames = {
+        queued: 'Queued',
+        evidence: 'Sources collected',
+        ready: 'Research complete · Draft ready',
+        review: 'Needs attention',
+        failed: 'Failed',
+        cancelled: 'Skipped / Cancelled',
+        sent: 'Email sent'
+      };
+
+      const cards = filtered.slice(0, limit).map(job => {
+        const card = create('article', '', 'research-job');
+        const running = Date.parse(job.lease_until) > Date.now();
+        const isDeep = job.research_mode === 'deep';
+        const evPass = job.evidenceMeta?.pass || (job.dossier?.diagnostics?.passesCompleted) || (job.stage === 'queued' ? 0 : 1);
+        const targetPasses = isDeep ? 2 : 1;
+
+        const stageLabel = job.pausedByBatch && ['queued', 'evidence'].includes(job.stage)
+          ? 'Batch Paused'
+          : running && job.stage === 'queued'
+            ? (isDeep ? 'Collecting sources (Pass 1/2)' : 'Collecting sources')
+            : running && job.stage === 'evidence'
+              ? (isDeep && evPass < 2 ? 'Collecting external sources (Pass 2/2)' : 'Writing outreach draft')
+              : running && job.stage === 'ready'
+                ? 'Sending via Gmail'
+                : (job.stage === 'evidence' && isDeep && evPass < 2
+                    ? 'Pass 1/2 checkpointed'
+                    : stageNames[job.stage]);
+
+        const toneGroup = ['queued', 'evidence'].includes(job.stage) ? 'active'
+          : job.stage === 'ready' ? 'ready'
+          : job.stage === 'sent' ? 'sent'
+          : ['review', 'failed'].includes(job.stage) ? 'review'
+          : 'history';
+
+        const head = create('div', '', 'research-job-head');
+        const nameWrap = create('div', '', 'research-job-name');
+        nameWrap.append(makeAvatar(job.business), create('h3', job.business.name));
+        if (isDeep) nameWrap.append(create('span', 'Deep', 'pill'));
+        for (const b of (job.batches || []).slice(0, 2)) {
+          const bPill = create('span', b.folderName, 'pill neutral');
+          nameWrap.append(bPill);
         }
-        if (dossier.summary) card.append(create('p', dossier.summary));
-        if (dossier.reason) card.append(create('p', dossier.reason, 'small'));
-        if (dossier.contact) {
-          const contact = create('p', dossier.contact.email + ' ', 'small');
-          const source = website(dossier.contact.url, 'Contact source');
-          if (source) contact.append(source);
-          card.append(contact);
+        head.append(nameWrap, create('span', stageLabel, `research-status research-${toneGroup}`));
+        card.append(head);
+
+        const subLine = [job.business.industry, job.business.city].filter(Boolean).join(' · ');
+        const siteLink = website(job.business.website, 'Website');
+        if (subLine || siteLink) {
+          const p = create('p', subLine + (subLine && siteLink ? ' · ' : ''), 'small');
+          if (siteLink) p.append(siteLink);
+          card.append(p);
         }
-        if (dossier.findings.length) {
-          const findings = create('details', '', 'research-findings');
-          findings.append(create('summary', `Research findings (${dossier.findings.length})`));
-          for (const finding of dossier.findings) {
-            const paragraph = create('p', finding.statement);
-            const source = website(finding.url, 'View source');
-            if (source) paragraph.append(document.createTextNode(' '), source);
-            findings.append(paragraph, create('blockquote', finding.quote));
+
+        // 4-Milestone Step Bar
+        const progress = create('ol', '', 'research-progress');
+        progress.setAttribute('aria-label', 'Research progress');
+        const sourceCount = job.dossier?.sourceCount ?? job.evidenceMeta?.sourceCount ?? 0;
+        for (const [step, label, complete] of [
+          ['queued', 'Queued', true],
+          ['evidence', isDeep ? `Sources (${Math.min(evPass, targetPasses)}/${targetPasses} runs)` : 'Sources collected', job.stage === 'evidence' || sourceCount > 0 || ['ready', 'sent'].includes(job.stage)],
+          ['ready', 'Research complete', ['ready', 'sent'].includes(job.stage)],
+          ['sent', 'Email sent', job.stage === 'sent']
+        ]) {
+          const milestone = create('li', label, complete ? 'complete' : '');
+          if (step === job.stage) milestone.setAttribute('aria-current', 'step');
+          progress.append(milestone);
+        }
+        card.append(progress);
+
+        // Structured Telemetry Strip: Current step, Source count, Last update, Next eligible run
+        const metaStrip = create('div', '', 'research-telemetry-grid');
+        const srcDetail = sourceCount > 0
+          ? `${sourceCount} source${sourceCount === 1 ? '' : 's'}${job.dossier?.diagnostics ? ` (${job.dossier.diagnostics.websiteSourcesCount || 0} site · ${job.dossier.diagnostics.externalSourcesCount || 0} web)` : ''}`
+          : (job.stage === 'queued' ? 'Pending crawl' : '0 readable sources');
+        for (const [k, v] of [
+          ['Current step', stageLabel],
+          ['Sources reviewed', srcDetail],
+          ['Last update', formatTs(job.updated_at || job.created_at)],
+          ['Next eligible run', computeNextEligibleRunLabel(job, running)]
+        ]) {
+          const item = create('div', '', 'telemetry-cell');
+          item.append(create('small', k), create('span', v));
+          metaStrip.append(item);
+        }
+        card.append(metaStrip);
+
+        // Attention / Error Callout with 1-click jump to "Needs attention"
+        if (job.attention || job.last_error) {
+          const alertBox = create('div', '', 'research-attention-callout');
+          const txt = create('div');
+          txt.append(
+            create('strong', job.attention?.label || 'Needs attention'),
+            create('p', job.attention?.headline || job.last_error, 'small')
+          );
+          alertBox.append(txt);
+          if (['review', 'failed'].includes(job.stage)) {
+            alertBox.append(button('Tend to this →', () => {
+              researchView = 'attention';
+              searchValue = job.business.name;
+              render();
+            }, 'btn-soft'));
           }
-          card.append(findings);
+          card.append(alertBox);
         }
-        if (job.stage === 'ready' && !running && dossier.outreach && dossier.contact) {
-          card.append(button('Review email draft', () => {
-            const email = dossier.contact.email;
-            if (blocked(email)) return report('Outreach is stopped for this address.', true);
-            upsertLeadIntoFolder({ ...job.business, email }, 'Research Queue');
-            const lead = duplicate(job.business);
-            if (!lead || lead.threads?.length || ['unsubscribe', 'declined', 'bounced'].includes(lead.classification)) {
-              return report('This business has already been contacted or excluded.', true);
-            }
-            if (!lead.email) lead.email = email;
-            persist();
-            compose(lead, null, null, {
-              ...dossier.outreach, to: email, researchFingerprint: job.fingerprint,
-              onSent: () => load()
-            });
+
+        if (job.dossier?.summary) card.append(create('p', job.dossier.summary));
+
+        // Action row
+        const actRow = create('div', '', 'actions');
+        if (job.stage === 'ready' && !running) {
+          actRow.append(button('Review & send draft →', () => {
+            researchView = 'drafts';
+            searchValue = job.business.name;
+            render();
+          }));
+        }
+        if (['queued', 'evidence'].includes(job.stage) && !running) {
+          actRow.append(
+            button('Run step now', ev => update({ action: 'run_now', fingerprint: job.fingerprint }, ev.currentTarget, `Executed research step for ${job.business.name}.`), 'btn-soft'),
+            ...(!isDeep ? [button('Switch to Deep Research', ev => update({ action: 'upgrade_deep', fingerprint: job.fingerprint }, ev.currentTarget, `Upgraded ${job.business.name} to Deep Research.`), true)] : []),
+            button('Cancel', ev => update({ action: 'cancel', fingerprint: job.fingerprint }, ev.currentTarget), true)
+          );
+        }
+        if (['failed', 'review', 'cancelled'].includes(job.stage)) {
+          actRow.append(
+            button('Retry', ev => update({ action: 'retry', fingerprint: job.fingerprint }, ev.currentTarget, `Re-queued ${job.business.name}.`), 'btn-soft'),
+            ...(!isDeep ? [button('Retry with Deep Research', ev => update({ action: 'upgrade_deep', fingerprint: job.fingerprint }, ev.currentTarget, `Queued ${job.business.name} for Deep Research.`), true)] : [])
+          );
+        }
+        if (job.stage === 'sent' && job.receipt) {
+          actRow.append(button('View sent receipt →', () => {
+            researchView = 'sent';
+            searchValue = job.business.name;
+            render();
           }, 'btn-soft'));
         }
+        if (actRow.childNodes.length) card.append(actRow);
+        return card;
+      });
+
+      list.replaceChildren(...cards);
+      if (filtered.length > limit) {
+        list.append(button(`Show ${Math.min(15, filtered.length - limit)} more`, () => renderProgressView(limit + 15), true));
       }
-      if (['queued', 'evidence'].includes(job.stage)) card.append(button('Cancel research', event =>
-        update({ action: 'cancel', fingerprint: job.fingerprint }, event.currentTarget), true));
-      if (['failed', 'review', 'cancelled'].includes(job.stage)) card.append(button('Retry research', event =>
-        update({ action: 'retry', fingerprint: job.fingerprint }, event.currentTarget), true));
-      return card;
     }
-    function showJobs(limit = 12) {
-      const query = norm(search.value);
-      const filtered = jobs.filter(job => (researchFilter === 'all' || stageGroups[researchFilter].includes(job.stage)) &&
-        [job.business.name, job.business.city, job.business.industry].some(value => norm(value).includes(query)));
-      list.replaceChildren(...filtered.slice(0, limit).map(renderJob));
-      if (!filtered.length) list.append(empty('search', jobs.length ? 'No matching jobs' : 'Your queue is empty',
-        jobs.length ? 'Try a different search or status.' : 'Queue a saved business or start from New Matches.'));
-      if (filtered.length > limit) list.append(button(`Show ${Math.min(12, filtered.length - limit)} more`, () => showJobs(limit + 12), true));
+
+    // VIEW 3: DRAFTS TO REVIEW (Contact + Supporting Findings/Sources + Editable Email together, with Gmail approval)
+    function renderDraftsView(limit = 10) {
+      subBar.hidden = true;
+      const q = norm(search.value);
+      const drafts = scopedJobs.filter(job =>
+        job.stage === 'ready' &&
+        (!q || [job.business?.name, job.business?.city, job.dossier?.contact?.email, job.dossier?.outreach?.subject].some(v => norm(v).includes(q)))
+      );
+
+      if (!drafts.length) {
+        list.replaceChildren(empty('mail', 'No drafts waiting for review',
+          inQueueCount > 0
+            ? `${inQueueCount} business${inQueueCount === 1 ? ' is' : 'es are'} currently in the queue. Completed drafts appear here for Gmail approval.`
+            : 'Queue a Saved Leads folder or individual business to generate evidence-backed outreach drafts.'));
+        return;
+      }
+
+      const cards = drafts.slice(0, limit).map(job => {
+        const dossier = job.dossier || {};
+        const card = create('article', '', 'research-job research-draft-card');
+        const head = create('div', '', 'research-job-head');
+        const nameWrap = create('div', '', 'research-job-name');
+        nameWrap.append(makeAvatar(job.business), create('h3', job.business.name));
+        if (job.research_mode === 'deep') nameWrap.append(create('span', 'Deep Research', 'pill'));
+        for (const b of (job.batches || []).slice(0, 2)) {
+          nameWrap.append(create('span', b.folderName, 'pill neutral'));
+        }
+        head.append(nameWrap, create('span', 'Draft ready · Unsent', 'research-status research-ready'));
+        card.append(head);
+
+        // 1. Contact Block
+        const contactBox = create('div', '', 'draft-review-section');
+        const cHead = create('div', '', 'actions');
+        cHead.append(create('strong', '1. Verified Contact'));
+        if (dossier.contact?.mxValid) cHead.append(create('span', 'MX Valid', 'verify-pill verified'));
+        if (dossier.contact?.url && dossier.contact.url.startsWith('http')) {
+          const srcLink = website(dossier.contact.url, 'Contact source ↗');
+          if (srcLink) cHead.append(srcLink);
+        }
+        contactBox.append(cHead);
+        if (dossier.diagnostics?.contactExplanation) {
+          contactBox.append(create('p', dossier.diagnostics.contactExplanation, 'small'));
+        }
+
+        const candidateList = Array.isArray(dossier.candidateContacts) ? dossier.candidateContacts : [];
+        const toField = field('Recipient (To)', 'to', dossier.contact?.email || '', { type: 'email', required: true, maxLength: 254 });
+        if (candidateList.length > 1) {
+          const altRow = create('div', '', 'actions');
+          altRow.append(create('small', 'Detected contacts:'));
+          for (const cand of candidateList.slice(0, 5)) {
+            const cBtn = button(`${cand.email}${cand.mxValid ? ' ✓' : ''}`, () => {
+              toField.lastChild.value = cand.email;
+            }, 'secondary');
+            cBtn.style.padding = '3px 9px';
+            cBtn.style.fontSize = '11.5px';
+            altRow.append(cBtn);
+          }
+          contactBox.append(altRow);
+        }
+        contactBox.append(toField);
+
+        // 2. Supporting Findings & Pitch Sources Block
+        const findingsBox = create('div', '', 'draft-review-section');
+        findingsBox.append(create('strong', `2. Evidence Supporting This Pitch (${dossier.findings?.length || 0} cited finding${(dossier.findings?.length || 0) === 1 ? '' : 's'})`));
+        if (dossier.summary) findingsBox.append(create('p', dossier.summary));
+        if (dossier.reason) findingsBox.append(create('p', `Why reach out: ${dossier.reason}`, 'small'));
+
+        if (Array.isArray(dossier.findings) && dossier.findings.length) {
+          const fStack = create('div', '', 'draft-findings-list');
+          for (const f of dossier.findings) {
+            const fItem = create('div', '', 'draft-finding-item');
+            const fTop = create('div', '', 'actions');
+            fTop.append(
+              create('span', f.sourceKind && f.sourceKind !== 'website' ? `External ${f.sourceKind}` : 'Website', 'pill neutral'),
+              create('strong', f.statement)
+            );
+            const src = website(f.url, f.sourceTitle ? `${f.sourceTitle.slice(0, 42)} ↗` : 'View source ↗');
+            if (src) fTop.append(src);
+            fItem.append(fTop, create('blockquote', `“${f.quote}”`));
+            fStack.append(fItem);
+          }
+          findingsBox.append(fStack);
+        }
+
+        // 3. Inline Editable Email + Gmail Approval Controls
+        const editorBox = create('form', '', 'draft-review-section stack');
+        editorBox.append(create('strong', '3. Editable Outreach Email (Requires Your Approval to Send)'));
+        const subjInput = field('Subject', 'subject', dossier.outreach?.subject || '', { required: true, maxLength: 160 });
+        const bodyInput = field('Email message', 'body', dossier.outreach?.body || '', { type: 'textarea', required: true, maxLength: 16000 });
+        bodyInput.lastChild.rows = 7;
+
+        const inlineStatus = create('p', !account.mailbox ? 'Connect Gmail in Settings to approve and send directly.' : '', 'small');
+        const btnRow = create('div', '', 'actions');
+        const requestId = crypto.randomUUID();
+
+        const approveSendBtn = btnWithIcon('send', 'Approve & Send via Gmail', null);
+        approveSendBtn.type = 'submit';
+        approveSendBtn.disabled = !account.mailbox;
+
+        const saveEditsBtn = button('Save draft edits', async ev => {
+          await update({
+            action: 'save_draft',
+            fingerprint: job.fingerprint,
+            to: toField.lastChild.value.trim(),
+            subject: subjInput.lastChild.value.trim(),
+            body: bodyInput.lastChild.value.trim()
+          }, ev.currentTarget, `Saved draft edits for ${job.business.name}.`);
+        }, 'btn-soft');
+
+        const fullComposerBtn = button('Full Composer (+ Attachments)', async () => {
+          const email = toField.lastChild.value.trim();
+          if (blocked(email)) return report('Outreach is stopped for this address.', true);
+          const curSubj = subjInput.lastChild.value.trim();
+          const curBody = bodyInput.lastChild.value.trim();
+          if (email !== dossier.contact?.email || curSubj !== dossier.outreach?.subject || curBody !== dossier.outreach?.body) {
+            await api(endpoint, { action: 'save_draft', fingerprint: job.fingerprint, to: email, subject: curSubj, body: curBody }).catch(() => {});
+          }
+          const lead = findOrPrepareLeadForJob(job, email);
+          if (!lead || lead.threads?.length || ['unsubscribe', 'declined', 'bounced'].includes(lead.classification)) {
+            return report('This business has already been contacted or excluded.', true);
+          }
+          persist();
+          compose(lead, null, null, {
+            subject: curSubj,
+            body: curBody,
+            to: email,
+            researchFingerprint: job.fingerprint,
+            onSent: () => render()
+          });
+        }, true);
+
+        btnRow.append(approveSendBtn, saveEditsBtn, fullComposerBtn);
+        editorBox.append(subjInput, bodyInput, inlineStatus, btnRow);
+
+        editorBox.onsubmit = async ev => {
+          ev.preventDefault();
+          const toAddr = toField.lastChild.value.trim();
+          const finalSubject = subjInput.lastChild.value.trim();
+          const finalBody = bodyInput.lastChild.value.trim();
+          if (!toAddr || !finalSubject || !finalBody) {
+            inlineStatus.textContent = 'Recipient, subject, and message are required.';
+            return;
+          }
+          if (blocked(toAddr)) {
+            inlineStatus.textContent = 'Outreach is stopped for this email address.';
+            return;
+          }
+          approveSendBtn.disabled = true;
+          inlineStatus.textContent = 'Saving final edits & sending via Gmail…';
+          try {
+            if (toAddr !== dossier.contact?.email || finalSubject !== dossier.outreach?.subject || finalBody !== dossier.outreach?.body) {
+              await api(endpoint, { action: 'save_draft', fingerprint: job.fingerprint, to: toAddr, subject: finalSubject, body: finalBody });
+            }
+            const lead = findOrPrepareLeadForJob(job, toAddr);
+            if (!lead || lead.threads?.length || ['unsubscribe', 'declined', 'bounced'].includes(lead.classification)) {
+              throw new Error('This business has already been contacted or excluded.');
+            }
+            persist();
+            await workspaceWrite;
+            const sent = await api('/api/send', {
+              to: toAddr,
+              subject: finalSubject,
+              body: finalBody,
+              leadId: lead.id,
+              researchFingerprint: job.fingerprint,
+              attachments: [],
+              requestId
+            });
+            if (!lead.threads) lead.threads = [];
+            if (!lead.threads.some(i => i.id === sent.threadId)) {
+              lead.threads.push({ id: sent.threadId, mailbox: account.mailbox, subject: finalSubject, time: Date.now(), to: toAddr });
+            }
+            if (!lead.due && settings.defaultFollowUpDays > 0) lead.due = futureDateString(settings.defaultFollowUpDays);
+            if (currentUser?.usage) currentUser.usage.emailsToday = (currentUser.usage.emailsToday || 0) + 1;
+            persist();
+            report(`Email sent to ${toAddr} (${job.business.name}).`);
+            await render();
+          } catch (err) {
+            inlineStatus.textContent = err.message;
+            approveSendBtn.disabled = !account.mailbox;
+          }
+        };
+
+        card.append(contactBox, findingsBox, editorBox);
+        return card;
+      });
+
+      list.replaceChildren(...cards);
+      if (drafts.length > limit) {
+        list.append(button(`Show ${Math.min(10, drafts.length - limit)} more drafts`, () => renderDraftsView(limit + 10), true));
+      }
     }
-    for (const [group, label] of Object.entries({ all: 'All jobs', active: 'In queue', ready: 'Drafts ready', review: 'Needs attention', sent: 'Emails sent', history: 'Cancelled' })) {
-      const filter = button(label, () => {
-        researchFilter = group;
-        for (const peer of filters.children) peer.setAttribute('aria-pressed', String(peer === filter));
-        showJobs();
-      }, 'secondary');
-      filter.setAttribute('aria-pressed', String(researchFilter === group));
-      filters.append(filter);
+
+    // VIEW 4: NEEDS ATTENTION (Interactive Triage & "Tend to It" Center)
+    function renderAttentionView(limit = 15) {
+      const attentionJobs = scopedJobs.filter(j => ['review', 'failed'].includes(j.stage));
+      subBar.hidden = false;
+      subBar.replaceChildren();
+
+      const catDefs = [
+        ['all', 'All'],
+        ['contact', 'Missing / Unverified Contact'],
+        ['angle', 'Thin Evidence / Weak Fit'],
+        ['worker_failed', 'Worker Failed'],
+        ['missing_offer', 'Missing Offer'],
+        ['already_contacted', 'Contacted / Excluded']
+      ];
+      const matchesCat = (job, cat) => {
+        if (cat === 'all') return true;
+        const c = job.attention?.category || (job.stage === 'failed' ? 'worker_failed' : 'weak_fit');
+        if (cat === 'contact') return c === 'missing_contact' || c === 'unverified_contact';
+        if (cat === 'angle') return c === 'weak_fit' || c === 'no_sources';
+        return c === cat;
+      };
+
+      for (const [cKey, cLbl] of catDefs) {
+        const cnt = attentionJobs.filter(j => matchesCat(j, cKey)).length;
+        if (cKey !== 'all' && cnt === 0 && researchAttentionCategoryFilter !== cKey) continue;
+        const pBtn = button(`${cLbl} (${cnt})`, () => {
+          researchAttentionCategoryFilter = cKey;
+          renderAttentionView(15);
+        }, 'secondary');
+        pBtn.setAttribute('aria-pressed', String(researchAttentionCategoryFilter === cKey));
+        subBar.append(pBtn);
+      }
+
+      // Bulk Triage Actions right in subBar!
+      const failedInScope = attentionJobs.filter(j => j.stage === 'failed');
+      const thinStandardInScope = attentionJobs.filter(j =>
+        ['weak_fit', 'no_sources', 'missing_contact'].includes(j.attention?.category) && j.research_mode !== 'deep'
+      );
+      if (failedInScope.length > 0) {
+        subBar.append(button(`Retry all failed (${failedInScope.length})`, ev =>
+          update({ action: 'retry_all_failed', ...(selectedResearchBatchId ? { batchId: selectedResearchBatchId } : {}) }, ev.currentTarget, `Re-queued ${failedInScope.length} failed job(s).`),
+          'btn-soft'));
+      }
+      if (thinStandardInScope.length > 0) {
+        subBar.append(button(`Upgrade ${thinStandardInScope.length} to Deep Research`, ev =>
+          update({ action: 'upgrade_deep', fingerprints: thinStandardInScope.map(j => j.fingerprint) }, ev.currentTarget, `Upgraded ${thinStandardInScope.length} job(s) to multi-run Deep Research.`),
+          'btn-soft'));
+      }
+
+      const q = norm(search.value);
+      const filtered = attentionJobs.filter(job =>
+        matchesCat(job, researchAttentionCategoryFilter) &&
+        (!q || [job.business?.name, job.business?.city, job.attention?.headline, job.last_error].some(v => norm(v).includes(q)))
+      );
+
+      if (!filtered.length) {
+        list.replaceChildren(empty('checkCircle', attentionJobs.length ? 'No items in this category' : 'Nothing needs attention!',
+          attentionJobs.length ? 'Switch category filters above to inspect other items.' : 'All researched businesses either produced ready drafts or were cleanly processed.'));
+        return;
+      }
+
+      const cards = filtered.slice(0, limit).map(job => {
+        const att = job.attention || {
+          category: job.stage === 'failed' ? 'worker_failed' : 'weak_fit',
+          label: job.stage === 'failed' ? 'Failed' : 'Needs review',
+          headline: job.last_error || job.dossier?.reason || 'Manual review required.',
+          detail: '',
+          suggestedEmails: []
+        };
+        const dossier = job.dossier || {};
+        const diag = dossier.diagnostics || {};
+        const card = create('article', '', 'research-job research-attention-card');
+
+        const head = create('div', '', 'research-job-head');
+        const nameWrap = create('div', '', 'research-job-name');
+        nameWrap.append(makeAvatar(job.business), create('h3', job.business.name));
+        if (job.research_mode === 'deep') nameWrap.append(create('span', 'Deep Research', 'pill'));
+        for (const b of (job.batches || []).slice(0, 2)) nameWrap.append(create('span', b.folderName, 'pill neutral'));
+        head.append(nameWrap, create('span', att.label, 'research-status research-review'));
+        card.append(head);
+
+        const metaP = create('p', [job.business.industry, job.business.city].filter(Boolean).join(' · '), 'small');
+        const siteLink = website(job.business.website, 'Open website ↗');
+        if (siteLink) {
+          if (metaP.textContent) metaP.append(document.createTextNode(' · '));
+          metaP.append(siteLink);
+        }
+        if (metaP.childNodes.length) card.append(metaP);
+
+        // Diagnostic explanation box
+        const whyBox = create('div', '', 'research-attention-callout');
+        const whyCopy = create('div', '', 'stack');
+        whyCopy.style.gap = '4px';
+        whyCopy.append(
+          create('strong', `Why this needs attention: ${att.headline}`),
+          ...(att.detail ? [create('p', att.detail, 'small')] : []),
+          ...(diag.sourcesReviewed !== undefined
+            ? [create('p', `Diagnostics: ${diag.passesCompleted || 1} worker pass(es) · ${diag.sourcesReviewed || 0} sources reviewed (${diag.websiteSourcesCount || 0} website, ${diag.externalSourcesCount || 0} external web).`, 'small')]
+            : [])
+        );
+        whyBox.append(whyCopy);
+        card.append(whyBox);
+
+        if (dossier.summary) card.append(create('p', dossier.summary));
+        if (Array.isArray(dossier.findings) && dossier.findings.length) {
+          const det = create('details', '', 'research-findings');
+          det.append(create('summary', `Collected findings (${dossier.findings.length})`));
+          for (const f of dossier.findings) {
+            const p = create('p', f.statement);
+            const s = website(f.url, 'Source ↗');
+            if (s) p.append(document.createTextNode(' '), s);
+            det.append(p, create('blockquote', f.quote));
+          }
+          card.append(det);
+        }
+
+        // INTERACTIVE "TEND TO IT" RESOLUTION WORKFLOWS
+        const tendBox = create('div', '', 'tend-resolution-box stack');
+        tendBox.append(create('strong', 'How to tend to this lead:'));
+
+        if (att.category === 'missing_offer') {
+          const row = create('div', '', 'actions');
+          row.append(
+            btnWithIcon('settings', '1. Set Your Service / Offer in Settings', () => {
+              settingsTab = 'outreach';
+              location.hash = '#settings';
+              renderSettings();
+            }),
+            button('2. Retry Research', ev => update({ action: 'retry', fingerprint: job.fingerprint }, ev.currentTarget, 'Re-queued research job.'), 'btn-soft')
+          );
+          tendBox.append(row);
+        } else if (att.category === 'missing_contact' || att.category === 'unverified_contact') {
+          const contactForm = create('form', '', 'tend-inline-form');
+          const emailField = field('Verify or enter recipient email to unlock draft', 'email', att.suggestedEmails?.[0] || '', {
+            type: 'email',
+            required: true,
+            placeholder: `e.g. hello@${(job.business.website || '').replace(/^https?:\/\/(www\.)?/i, '').split('/')[0] || 'company.com'}`
+          });
+          if (att.suggestedEmails?.length > 0) {
+            const pills = create('div', '', 'actions');
+            pills.append(create('small', 'Candidates found:'));
+            for (const em of att.suggestedEmails) {
+              const b = button(em, () => { emailField.lastChild.value = em; }, 'secondary');
+              b.style.padding = '3px 9px';
+              b.style.fontSize = '11.5px';
+              pills.append(b);
+            }
+            tendBox.append(pills);
+          }
+          const verifyPromoteBtn = create('button', att.hasDraftText ? 'Verify Email & Move to Drafts to Review' : 'Verify Email & Prepare Draft');
+          contactForm.append(emailField, verifyPromoteBtn);
+          contactForm.onsubmit = async ev => {
+            ev.preventDefault();
+            const res = await update({
+              action: 'resolve_contact',
+              fingerprint: job.fingerprint,
+              email: emailField.lastChild.value.trim(),
+              forceAllowMx: att.category === 'unverified_contact'
+            }, verifyPromoteBtn, `Contact verified for ${job.business.name} — ready in Drafts to Review!`);
+            if (res?.ok) {
+              // Sync onto local leads cache too
+              findOrPrepareLeadForJob(job, emailField.lastChild.value.trim());
+              persist();
+            }
+          };
+          tendBox.append(contactForm);
+        } else if (att.category === 'weak_fit' || att.category === 'no_sources') {
+          const angleDetails = create('details', '', 'tend-angle-details');
+          angleDetails.open = true;
+          angleDetails.append(create('summary', 'Add your own spotted issue / research angle or write direct draft'));
+          const angleForm = create('form', '', 'stack');
+          angleForm.style.marginTop = '8px';
+          const noteInput = field('What did you spot on their site / socials? (Guides AI re-research)', 'customNote', job.business?.userResearchNote || '', {
+            placeholder: 'e.g. Slow Shopify product pages, no email capture popup, or outdated booking flow',
+            maxLength: 500
+          });
+          const optEmail = field('Contact email (optional — fill Subject & Message below to create ready draft immediately)', 'email', dossier.contact?.email || att.suggestedEmails?.[0] || '', {
+            type: 'email',
+            placeholder: 'contact@business.com'
+          });
+          const optSubj = field('Direct draft subject (optional)', 'subject', dossier.suggestedDraft?.subject || '', {
+            placeholder: `Quick idea for ${job.business.name}`
+          });
+          const optBody = field('Direct draft body (optional)', 'body', dossier.suggestedDraft?.body || '', {
+            type: 'textarea',
+            placeholder: 'Write or tweak the email directly to move straight to Drafts to Review…'
+          });
+          optBody.lastChild.rows = 4;
+          const formBtns = create('div', '', 'actions');
+          const requeueAngleBtn = create('button', 'Re-research with This Angle');
+          requeueAngleBtn.type = 'submit';
+          formBtns.append(requeueAngleBtn);
+          angleForm.append(noteInput, optEmail, optSubj, optBody, formBtns);
+          angleForm.onsubmit = async ev => {
+            ev.preventDefault();
+            const hasDirectDraft = optEmail.lastChild.value.trim() && optSubj.lastChild.value.trim() && optBody.lastChild.value.trim();
+            await update({
+              action: 'resolve_custom_angle',
+              fingerprint: job.fingerprint,
+              customNote: noteInput.lastChild.value.trim(),
+              email: optEmail.lastChild.value.trim(),
+              subject: optSubj.lastChild.value.trim(),
+              body: optBody.lastChild.value.trim()
+            }, requeueAngleBtn, hasDirectDraft ? `Moved ${job.business.name} to Drafts to Review.` : `Queued ${job.business.name} with your custom angle.`);
+          };
+          angleDetails.append(angleForm);
+          tendBox.append(angleDetails);
+        }
+
+        // Common Resolution Action Bar
+        const commonActs = create('div', '', 'actions');
+        if (att.category !== 'already_contacted') {
+          commonActs.append(
+            button('Run step now', ev => update({ action: 'run_now', fingerprint: job.fingerprint }, ev.currentTarget, `Ran research step for ${job.business.name}.`), 'btn-soft'),
+            ...(job.research_mode !== 'deep'
+              ? [button('Upgrade to Deep Research', ev => update({ action: 'upgrade_deep', fingerprint: job.fingerprint }, ev.currentTarget, `Queued ${job.business.name} for multi-run Deep Research.`), 'btn-soft')]
+              : []),
+            button('Retry in queue', ev => update({ action: 'retry', fingerprint: job.fingerprint }, ev.currentTarget, `Re-queued ${job.business.name}.`), true)
+          );
+        } else if (att.suggestedEmails?.[0]) {
+          commonActs.append(button('View in Inbox', () => {
+            selectedInboxKey = norm(att.suggestedEmails[0]);
+            mobileInboxView = 'thread';
+            location.hash = '#inbox';
+          }, 'btn-soft'));
+        }
+
+        commonActs.append(
+          button('Open Business Dossier', () => {
+            const lead = findOrPrepareLeadForJob(job, dossier.contact?.email || '');
+            if (lead) { persist(); openBusinessPage(lead); }
+            else {
+              upsertLeadIntoFolder(job.business, 'Research Queue');
+              const created = duplicate(job.business);
+              persist();
+              if (created) openBusinessPage(created);
+            }
+          }, true),
+          button('Skip / Dismiss', ev => update({ action: 'dismiss_review', fingerprint: job.fingerprint, reason: 'Dismissed from Needs Attention' }, ev.currentTarget, `Dismissed ${job.business.name}.`), 'danger')
+        );
+        tendBox.append(commonActs);
+        card.append(tendBox);
+        return card;
+      });
+
+      list.replaceChildren(...cards);
+      if (filtered.length > limit) {
+        list.append(button(`Show ${Math.min(15, filtered.length - limit)} more`, () => renderAttentionView(limit + 15), true));
+      }
     }
-    search.oninput = () => { searchValue = search.value; showJobs(); };
-    showJobs();
-    const feed = create('section', '', 'surface research-feed');
-    feed.append(toolbar, filters, list);
+
+    // VIEW 5: SENT MAIL (Actual Gmail subject, recipient, send time, filterable by folder batch, with link to thread)
+    function renderSentView(limit = 20) {
+      subBar.hidden = true;
+      const q = norm(search.value);
+      const sentJobs = scopedJobs.filter(job =>
+        job.stage === 'sent' &&
+        (!q || [job.business?.name, job.receipt?.subject, job.receipt?.recipient, job.business?.city].some(v => norm(v).includes(q)))
+      ).sort((a, b) => (Number(b.receipt?.time) || Date.parse(b.updated_at) || 0) - (Number(a.receipt?.time) || Date.parse(a.updated_at) || 0));
+
+      if (!sentJobs.length) {
+        list.replaceChildren(empty('send', selectedBatch ? `No sent emails in "${selectedBatch.folderName}" yet` : 'No sent research emails yet',
+          readyCount > 0
+            ? `You have ${readyCount} finished draft${readyCount === 1 ? '' : 's'} waiting in Drafts to Review.`
+            : 'Approved drafts sent through Gmail appear here with actual subject, recipient, send time, and thread links.'));
+        return;
+      }
+
+      const cards = sentJobs.slice(0, limit).map(job => {
+        const card = create('article', '', 'research-job');
+        const receipt = job.receipt;
+        const head = create('div', '', 'research-job-head');
+        const nameWrap = create('div', '', 'research-job-name');
+        nameWrap.append(makeAvatar(job.business), create('h3', job.business.name));
+        for (const b of (job.batches || []).slice(0, 2)) {
+          nameWrap.append(create('span', b.folderName, 'pill neutral'));
+        }
+        head.append(nameWrap, create('span', 'Sent via Gmail', 'research-status research-sent'));
+        card.append(head);
+
+        const delivery = create('div', '', 'research-receipt');
+        if (receipt) {
+          delivery.append(
+            create('strong', `Subject: ${receipt.subject || '(No subject)'}`),
+            create('p', `To: ${receipt.recipient} · Sent ${formatTs(Number(receipt.time))}${receipt.mailbox ? ` · via ${receipt.mailbox}` : ''}`, 'small')
+          );
+          const linkActs = create('div', '', 'actions');
+          linkActs.style.marginTop = '6px';
+          if (!receipt.mailbox || receipt.mailbox === account.mailbox) {
+            linkActs.append(button('Open Thread in Job Hunta Inbox', () => {
+              selectedInboxKey = norm(receipt.recipient);
+              mobileInboxView = 'thread';
+              location.hash = '#inbox';
+            }, 'btn-soft'));
+          }
+          if (receipt.threadId) {
+            const gmailLink = create('a', 'Open Gmail Thread ↗', 'secondary gmail-thread-link');
+            gmailLink.href = `https://mail.google.com/mail/u/0/#inbox/${encodeURIComponent(receipt.threadId)}`;
+            gmailLink.target = '_blank';
+            gmailLink.rel = 'noreferrer';
+            linkActs.append(gmailLink);
+          }
+          delivery.append(linkActs);
+        } else {
+          delivery.append(create('p', 'Marked sent. Detailed Gmail message metadata is unavailable for this legacy entry.', 'small'));
+        }
+        card.append(delivery);
+        return card;
+      });
+
+      list.replaceChildren(...cards);
+      if (sentJobs.length > limit) {
+        list.append(button(`Show ${Math.min(20, sentJobs.length - limit)} more sent emails`, () => renderSentView(limit + 20), true));
+      }
+    }
+
+    function renderActiveView() {
+      if (researchView === 'batches') renderBatchesView();
+      else if (researchView === 'drafts') renderDraftsView();
+      else if (researchView === 'attention') renderAttentionView();
+      else if (researchView === 'sent') renderSentView();
+      else renderProgressView();
+    }
+
+    search.oninput = () => {
+      searchValue = search.value;
+      renderActiveView();
+    };
+    renderActiveView();
+
+    feed.append(viewTabs, toolbar, subBar, list);
     const tools = create('div', '', 'research-sidebar');
-    tools.append(controls, scheduleForm);
+    tools.append(addQueuePanel, scheduleForm);
     const columns = create('div', '', 'research-columns');
     columns.append(feed, tools);
-    content.replaceChildren(metrics, columns);
+    content.replaceChildren(metrics, capBar, columns);
   }
+
   async function load(trigger) {
     if (trigger) trigger.disabled = true;
     try { await render(); }
@@ -3083,7 +4227,14 @@ function renderLeads() {
       const fHead = create('div', '', 'folders-head');
       const fTitle = create('strong');
       fTitle.append(iconEl('folder', 15), document.createTextNode(`Search Folders (${folderList.length})`));
-      fHead.append(fTitle, create('span', 'Every search from Find Businesses is automatically saved into its own folder.', 'small'));
+      const fHeadRight = create('div', '', 'actions');
+      fHeadRight.append(
+        create('span', 'Every search from Find Businesses is automatically saved into its own folder.', 'small'),
+        btnWithIcon('sparkles', selectedLeadFolder ? `Research "${selectedLeadFolder}"` : 'Research a folder…', () => {
+          openFolderResearchModal(selectedLeadFolder || folderList[0]?.name || '');
+        }, 'btn-soft', 14)
+      );
+      fHead.append(fTitle, fHeadRight);
 
       const fGrid = create('div', '', 'folders-grid');
       const allChip = create('button', '', 'folder-chip' + (!selectedLeadFolder ? ' active' : ''));
@@ -3196,6 +4347,7 @@ function renderLeads() {
       metaBar.append(create('span', `Folder "${selectedLeadFolder}" · Showing ${filtered.length} lead${filtered.length === 1 ? '' : 's'} — click any business row to open its full dossier.`));
       const metaActs = create('div', '', 'actions');
       metaActs.append(
+        btnWithIcon('sparkles', 'Research this folder', () => openFolderResearchModal(selectedLeadFolder)),
         button('Show All Folders', () => { selectedLeadFolder = ''; leadsPage = 1; renderLeads(); }, true),
         button('Delete Folder', () => {
           const toDelete = selectedLeadFolder;
@@ -6255,6 +7407,7 @@ function renderSettings() {
   const sections = [
     ['integrations', 'mail', 'Integrations'],
     ['outreach', 'sparkles', 'Sender & Outreach'],
+    ['research', 'search', 'Research & Queue'],
     ['data', 'database', 'Data & Workspace'],
     ['account', 'user', 'Account & Plan']
   ];
@@ -6550,6 +7703,185 @@ function renderSettings() {
       renderSettings();
     });
     panel.append(personaCard, idCard, autoCard);
+  } else if (settingsTab === 'research') {
+    const rCfg = getResearchConfig();
+    const saveResearchCfg = async (patch = {}, reRender = false) => {
+      const next = { ...getResearchConfig(), ...patch };
+      settings.researchConfig = next;
+      autoSaveSettings();
+      try {
+        await api('/api/research/jobs', { action: 'save_config', ...next });
+      } catch (err) {
+        report(err.message, true);
+      }
+      if (reRender) renderSettings();
+    };
+
+    const makeToggle = (checked, onChange) => {
+      const wrap = create('label', '', 'toggle-switch');
+      const inp = create('input');
+      inp.type = 'checkbox';
+      inp.checked = Boolean(checked);
+      inp.onchange = () => onChange(Boolean(inp.checked));
+      wrap.append(inp, create('span', '', 'toggle-slider'), create('span', checked ? 'ON' : 'OFF'));
+      return wrap;
+    };
+
+    // 1. Schedule, Worker Pause & Daily Research Capacity
+    const capCard = create('article', '', 'surface card-pad stack');
+    const workerPill = create('span', rCfg.paused ? 'Worker Paused' : `Active · ${rCfg.dailyLimit}/day`, rCfg.paused ? 'pill wait' : 'pill');
+    capCard.append(cardHead(
+      'clock',
+      '',
+      'Schedule & Daily Research Capacity',
+      'Control when background folder research runs, how many businesses drain per day (up to 4 jobs per worker tick), and pause/resume scheduling.',
+      workerPill
+    ));
+
+    const schedGrid = create('div', '', 'grid-2');
+    const rTimeField = field('Daily Scheduled Start Time', 'runTime', (rCfg.runTime || '11:00').slice(0, 5), { type: 'time' });
+    const rZoneField = field('Time Zone (IANA)', 'timeZone', rCfg.timeZone || 'Africa/Lagos', { placeholder: 'e.g. Africa/Lagos, America/New_York, UTC' });
+    const tzDatalist = create('datalist');
+    tzDatalist.id = 'settings-research-tz';
+    for (const tz of [...new Set(['Africa/Lagos', 'UTC', ...(Intl.supportedValuesOf?.('timeZone') || [])])]) {
+      tzDatalist.append(new Option(tz, tz));
+    }
+    rZoneField.lastChild.setAttribute('list', tzDatalist.id);
+    rTimeField.lastChild.onchange = () => {
+      if (/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rTimeField.lastChild.value)) {
+        saveResearchCfg({ runTime: rTimeField.lastChild.value }, true);
+      }
+    };
+    rZoneField.lastChild.onchange = () => {
+      const val = rZoneField.lastChild.value.trim();
+      if (val) saveResearchCfg({ timeZone: val }, true);
+    };
+    schedGrid.append(rTimeField, rZoneField);
+
+    const limitPresets = create('div', '', 'preset-pills');
+    for (const lim of [10, 20, 40, 75, 150]) {
+      const p = create('button', `${lim}/day`, 'preset-pill' + (Number(rCfg.dailyLimit) === lim ? ' active' : ''));
+      p.type = 'button';
+      p.onclick = () => saveResearchCfg({ dailyLimit: lim }, true);
+      limitPresets.append(p);
+    }
+    const customLimitField = field('Custom Daily Business Limit (1–500)', 'dailyLimit', String(rCfg.dailyLimit || 20), { type: 'number' });
+    customLimitField.lastChild.min = '1';
+    customLimitField.lastChild.max = '500';
+    customLimitField.lastChild.onchange = () => {
+      const n = Math.max(1, Math.min(500, Math.round(Number(customLimitField.lastChild.value) || 20)));
+      saveResearchCfg({ dailyLimit: n }, true);
+    };
+
+    const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    capCard.append(
+      actionRow(
+        'Pause Background Research Worker',
+        'Stops new queued jobs from starting on cron ticks while keeping all completed dossiers and ready drafts available to review and send.',
+        makeToggle(rCfg.paused, val => saveResearchCfg({ paused: val }, true))
+      ),
+      schedGrid,
+      tzDatalist,
+      actionRow(
+        'Detected Browser Time Zone',
+        `Your device is currently in ${browserTz}.`,
+        button(`Use ${browserTz}`, () => saveResearchCfg({ timeZone: browserTz }, true), 'btn-soft')
+      ),
+      actionRow(
+        'Daily Research Limit Presets',
+        `Caps daily background research cost. A folder of 100 businesses takes ~${Math.ceil(100 / Math.max(1, rCfg.dailyLimit))} scheduled day(s) at ${rCfg.dailyLimit}/day.`,
+        limitPresets
+      ),
+      customLimitField
+    );
+
+    // 2. Research Mode, Contact Verification & Folder Intake Rules
+    const qualityCard = create('article', '', 'surface card-pad stack');
+    qualityCard.append(cardHead(
+      'sparkles',
+      'amber',
+      'Research Depth, Contact Verification & Folder Intake',
+      'Set default Standard vs Deep multi-run mode, contact quality gates for ready drafts, and folder intake exclusion rules.'
+    ));
+
+    const modePills = create('div', '', 'preset-pills');
+    for (const [mKey, mLbl] of [
+      ['standard', 'Standard (Fast · 1 pass)'],
+      ['deep', 'Deep Research (Multi-run · Web + MX)']
+    ]) {
+      const b = create('button', mLbl, 'preset-pill' + (rCfg.defaultMode === mKey ? ' active' : ''));
+      b.type = 'button';
+      b.onclick = () => saveResearchCfg({ defaultMode: mKey }, true);
+      modePills.append(b);
+    }
+
+    const excludeField = field('Default Folder Exclude Terms (comma-separated)', 'defaultExcludeTerms', rCfg.defaultExcludeTerms || '', {
+      placeholder: 'e.g. directory, wikipedia, association, gov, aggregator',
+      maxLength: 300
+    });
+    excludeField.lastChild.onchange = () => saveResearchCfg({ defaultExcludeTerms: excludeField.lastChild.value.trim() });
+
+    qualityCard.append(
+      actionRow(
+        'Default Research Mode',
+        'Deep Research collects evidence across 2 worker runs (deep internal crawl + external web/reviews/news + DNS MX check) and cites supporting pitch sources.',
+        modePills
+      ),
+      actionRow(
+        'Auto-Skip Previously Contacted & Suppressed Leads',
+        'Automatically excludes businesses with existing Gmail threads, unsubscribed, declined, or bounced status when starting folder research.',
+        makeToggle(rCfg.autoSkipContacted, val => saveResearchCfg({ autoSkipContacted: val }, true))
+      ),
+      actionRow(
+        'Require DNS MX-Valid Domain Email for Ready Drafts',
+        'When ON, discovered emails whose domain has no valid MX mail server records are routed to Needs Attention instead of Drafts to Review.',
+        makeToggle(rCfg.requireMxValid, val => saveResearchCfg({ requireMxValid: val }, true))
+      ),
+      actionRow(
+        'Allow Generic Role Inboxes (info@, hello@, contact@)',
+        'When OFF, generic role addresses are held in Needs Attention so you can verify a founder or named contact before approving outreach.',
+        makeToggle(rCfg.allowGenericEmails, val => saveResearchCfg({ allowGenericEmails: val }, true))
+      ),
+      excludeField
+    );
+
+    // 3. Retry Policy & Queue Shortcut
+    const retryCard = create('article', '', 'surface card-pad stack');
+    retryCard.append(cardHead(
+      'refresh',
+      'blue',
+      'Worker Retries & Error Backoff',
+      'Configure how many times the worker retries unreachable websites or transient AI errors before moving a job to Needs Attention.'
+    ));
+    const retryGrid = create('div', '', 'grid-2');
+    const maxRetriesField = selectField('Max Automatic Retries', 'maxRetries', {
+      '1': '1 attempt (Fail fast)',
+      '2': '2 attempts',
+      '3': '3 attempts (Recommended)',
+      '5': '5 attempts',
+      '8': '8 attempts'
+    }, String(rCfg.maxRetries || 3));
+    const backoffField = selectField('Retry Backoff Base Interval', 'retryBackoffMinutes', {
+      '5': '5 minutes',
+      '15': '15 minutes (Recommended)',
+      '30': '30 minutes',
+      '60': '60 minutes',
+      '120': '2 hours'
+    }, String(rCfg.retryBackoffMinutes || 15));
+    maxRetriesField.lastChild.onchange = () => saveResearchCfg({ maxRetries: Number(maxRetriesField.lastChild.value) || 3 });
+    backoffField.lastChild.onchange = () => saveResearchCfg({ retryBackoffMinutes: Number(backoffField.lastChild.value) || 15 });
+    retryGrid.append(maxRetriesField, backoffField);
+
+    retryCard.append(
+      retryGrid,
+      actionRow(
+        'Open Research Queue & Folder Batches',
+        'View live batch progress, tend to Needs Attention leads, and approve Gmail drafts.',
+        btnWithIcon('search', 'Open Research Queue', () => { location.hash = '#research'; }, 'btn-soft')
+      )
+    );
+
+    panel.append(capCard, qualityCard, retryCard);
   } else if (settingsTab === 'data') {
     const scraperCard = create('article', '', 'surface card-pad');
     const tierLevel = getUserTierLevel();
@@ -9058,8 +10390,14 @@ function applyUserSession(user, serverLeads = [], serverSettings = {}, serverMai
     for (const localLead of cachedLeads) if (!duplicate(localLead)) leads.push(localLead);
   }
   settings = {
-    senderName: user.name || '', senderService: '', autoEnrichDiscovery: false, defaultFollowUpDays: 4, templates: defaultTemplates,
+    senderName: user.name || '', senderService: '', autoEnrichDiscovery: false, defaultFollowUpDays: 4,
+    researchConfig: { ...defaultResearchConfig }, researchBatches: [], templates: defaultTemplates,
     ...cachedSettings, ...(serverSettings && typeof serverSettings === 'object' ? serverSettings : {})
+  };
+  settings.researchConfig = {
+    ...defaultResearchConfig,
+    ...(cachedSettings?.researchConfig || {}),
+    ...(serverSettings?.researchConfig || {})
   };
   if (getUserTierLevel() < 3) settings.autoEnrichDiscovery = false;
   initDiscoverControls();
