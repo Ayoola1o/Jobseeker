@@ -303,4 +303,78 @@ $$;
 revoke all on function public.jobhunta_claim_research_workspace() from public, anon, authenticated;
 grant execute on function public.jobhunta_claim_research_workspace() to service_role;
 
+-- Multi-Platform Discovery Runs, Query History, Website Inspections & Platform Detections
+create table if not exists public.jobhunta_discovery_runs (
+  id uuid primary key default gen_random_uuid(),
+  user_id text not null,
+  industry text not null,
+  country text not null default '',
+  state text not null default '',
+  city text not null default '',
+  telemetry jsonb not null default '{}'::jsonb,
+  status text not null default 'completed',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_jobhunta_discovery_runs_user
+  on public.jobhunta_discovery_runs (user_id, created_at desc);
+
+create table if not exists public.jobhunta_discovery_query_history (
+  id uuid primary key default gen_random_uuid(),
+  run_id uuid references public.jobhunta_discovery_runs(id) on delete cascade,
+  user_id text not null,
+  query text not null,
+  provider text not null,
+  platform_id text not null default '',
+  results_count integer not null default 0,
+  verified_count integer not null default 0,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_jobhunta_discovery_query_history_user
+  on public.jobhunta_discovery_query_history (user_id, created_at desc);
+
+create table if not exists public.jobhunta_website_inspections (
+  id uuid primary key default gen_random_uuid(),
+  domain_key text unique not null,
+  canonical_url text not null,
+  business_name text not null default '',
+  page_types jsonb not null default '[]'::jsonb,
+  discovered_pages jsonb not null default '[]'::jsonb,
+  forms jsonb not null default '[]'::jsonb,
+  location_evidence jsonb not null default '{}'::jsonb,
+  verification_status text not null default 'unverified',
+  relevance_score integer not null default 0,
+  inspected_at timestamptz not null default now()
+);
+
+create index if not exists idx_jobhunta_website_inspections_domain
+  on public.jobhunta_website_inspections (domain_key, inspected_at desc);
+
+create table if not exists public.jobhunta_platform_detections (
+  id uuid primary key default gen_random_uuid(),
+  inspection_id uuid references public.jobhunta_website_inspections(id) on delete cascade,
+  domain_key text not null,
+  platform_id text not null,
+  platform_name text not null,
+  category text not null,
+  usage_role text not null default 'hosted_website',
+  confidence integer not null default 0 check (confidence >= 0 and confidence <= 100),
+  is_custom_domain boolean not null default false,
+  evidence jsonb not null default '[]'::jsonb,
+  detected_at timestamptz not null default now(),
+  unique (domain_key, platform_id)
+);
+
+create index if not exists idx_jobhunta_platform_detections_lookup
+  on public.jobhunta_platform_detections (platform_id, confidence desc);
+
+alter table public.jobhunta_discovery_runs enable row level security;
+alter table public.jobhunta_discovery_query_history enable row level security;
+alter table public.jobhunta_website_inspections enable row level security;
+alter table public.jobhunta_platform_detections enable row level security;
+revoke all on public.jobhunta_discovery_runs, public.jobhunta_discovery_query_history, public.jobhunta_website_inspections, public.jobhunta_platform_detections from public, anon, authenticated;
+grant select, insert, update, delete on public.jobhunta_discovery_runs, public.jobhunta_discovery_query_history, public.jobhunta_website_inspections, public.jobhunta_platform_detections to service_role;
+
 commit;

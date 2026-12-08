@@ -29,10 +29,29 @@ import {
   scoreLead,
   SALES_SEQUENCES_CATALOG
 } from './public/intelligence.mjs';
+import {
+  PLATFORM_REGISTRY,
+  PLATFORM_CATEGORIES,
+  PLATFORM_BY_ID,
+  SHARED_PLATFORM_HOSTS,
+  expandIndustryConcepts,
+  selectPrioritizedPlatformsForIndustry,
+  expandLocationContext,
+  generateDiscoveryQueries,
+  translateQueryForProvider,
+  QueryYieldLearner,
+  confidenceTierLabel,
+  inspectHtmlForPlatforms,
+  classifyPageTypes,
+  extractStructuredBusinessData,
+  computeExplainableRelevanceScore,
+  normalizeBusinessDedupeKey,
+  mergeBusinessRecords
+} from './public/platform-engine.mjs';
 import { createServer } from 'node:http';
 import { randomBytes, randomUUID, createHash, createHmac, createCipheriv, createDecipheriv, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
-import { lookup, resolveMx } from 'node:dns/promises';
+import { lookup, resolveMx, resolveCname } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -3428,6 +3447,188 @@ function queryB2bIndexForLiveSearch(cleanIndustry = '', cleanCity = '') {
   return matches;
 }
 
+async function executeMultiProviderQuery(queryObj, { industry, locationContext, telemetry, isStopped }) {
+  const rawQuery = queryObj.query;
+  const cacheKey = `${rawQuery.toLowerCase()}|${locationContext.primaryLocation.toLowerCase()}`;
+  const cached = searchQueryCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.items;
+  }
+
+  const allItems = [];
+  const locLabel = locationContext.primaryLocation || 'Online';
+
+  // 1. Google Search via Serper (preserves ALL Google operators: site:, inurl:, intitle:, intext:, quotes, OR, -negatives)
+  if (process.env.SERPER_API_KEY?.trim() && !isStopped?.()) {
+    const tr = translateQueryForProvider(rawQuery, 'google_serper');
+    telemetry?.providersUsed?.add('Google (Serper)');
+    try {
+      const gItems = await googleDiscovery(tr.q, industry, locLabel);
+      allItems.push(...gItems.map(it => ({
+        ...it,
+        discoveryProvider: 'Google (Serper)',
+        discoveryQuery: rawQuery,
+        country: locationContext.country || '',
+        state: locationContext.state || '',
+        discoveredAt: new Date().toISOString()
+      })));
+    } catch {
+      if (telemetry) telemetry.errorsSkipped++;
+    }
+  }
+
+  // 2. Tavily (with clean include_domains / exclude_domains translation — never silently corrupting operators)
+  if (process.env.TAVILY_API_KEY?.trim() && !isStopped?.() && allItems.length < 6) {
+    const tr = translateQueryForProvider(rawQuery, 'tavily');
+    telemetry?.providersUsed?.add('Tavily');
+    try {
+      const response = await fetch('https://api.tavily.com/search', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + process.env.TAVILY_API_KEY.trim(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: tr.q || `${industry} ${locationContext.shortLocation}`.trim(),
+          search_depth: 'basic',
+          max_results: 8,
+          ...(tr.includeDomains?.length ? { include_domains: tr.includeDomains } : {}),
+          ...(tr.excludeDomains?.length ? { exclude_domains: tr.excludeDomains } : {})
+        }),
+        signal: AbortSignal.timeout(7000)
+      });
+      if (response.ok) {
+        const data = await response.json();
+        const tItems = webDiscoveryItems(data.results || [], 'Tavily', rawQuery, industry, locLabel);
+        allItems.push(...tItems.map(it => ({
+          ...it,
+          country: locationContext.country || '',
+          state: locationContext.state || '',
+          discoveredAt: new Date().toISOString()
+        })));
+      }
+    } catch {
+      if (telemetry) telemetry.errorsSkipped++;
+    }
+  }
+
+  // 3. Bing Web RSS + DuckDuckGo Lite fallback / supplement (provider-adapted queries)
+  if (!isStopped?.() && allItems.length < 8) {
+    const bingTr = translateQueryForProvider(rawQuery, 'bing');
+    const ddgTr = translateQueryForProvider(rawQuery, 'duckduckgo');
+    telemetry?.providersUsed?.add('Bing Web');
+    telemetry?.providersUsed?.add('DuckDuckGo');
+    const [bingRes, ddgRes] = await Promise.allSettled([
+      searchBingRss(bingTr.q, industry, locLabel, 1, 1, true),
+      searchDuckDuckGoLite(ddgTr.q, industry, locLabel, 1, true)
+    ]);
+    if (bingRes.status === 'fulfilled') {
+      allItems.push(...bingRes.value.map(it => ({
+        ...it,
+        discoveryProvider: 'Bing Web',
+        discoveryQuery: rawQuery,
+        country: locationContext.country || '',
+        state: locationContext.state || '',
+        discoveredAt: new Date().toISOString()
+      })));
+    } else if (telemetry) telemetry.errorsSkipped++;
+
+    if (ddgRes.status === 'fulfilled') {
+      allItems.push(...ddgRes.value.map(it => ({
+        ...it,
+        discoveryProvider: 'DuckDuckGo',
+        discoveryQuery: rawQuery,
+        country: locationContext.country || '',
+        state: locationContext.state || '',
+        discoveredAt: new Date().toISOString()
+      })));
+    } else if (telemetry) telemetry.errorsSkipped++;
+  }
+
+  setBoundedCache(searchQueryCache, cacheKey, { items: allItems, expiresAt: Date.now() + 10 * 60000 }, 400);
+  return allItems;
+}
+
+async function inspectBatchWithConcurrency(candidates = [], { industry, locationContext, telemetry, concurrency = 4, isStopped } = {}) {
+  const enriched = [];
+  for (let i = 0; i < candidates.length; i += concurrency) {
+    if (isStopped?.()) break;
+    const slice = candidates.slice(i, i + concurrency);
+    const settled = await Promise.allSettled(slice.map(async item => {
+      if (!item?.website) return item;
+      if (telemetry) telemetry.websitesInspected++;
+      try {
+        const insp = await inspectBusinessWebsite(item.website, {
+          industry,
+          searchLocation: locationContext,
+          timeoutMs: 5200,
+          checkCname: false
+        });
+        if (!insp.inspected) {
+          if (telemetry) telemetry.errorsSkipped++;
+          return {
+            ...item,
+            inspected: false,
+            verificationStatus: 'unverified',
+            relevance: computeExplainableRelevanceScore(item, { industry })
+          };
+        }
+        const verifiedCount = (insp.detectedPlatforms || []).filter(p => p.confidence >= 75).length;
+        if (telemetry) {
+          telemetry.platformsDetected += (insp.detectedPlatforms || []).length;
+          if (verifiedCount > 0) telemetry.businessesVerified++;
+        }
+        return {
+          ...item,
+          name: insp.name || item.name,
+          website: insp.website || item.website,
+          canonicalUrl: insp.canonicalUrl || item.website,
+          email: item.email || insp.email || '',
+          emails: insp.emails || (item.email ? [item.email] : []),
+          phone: item.phone || insp.phone || '',
+          contactPage: insp.contactPage || item.contactPage || null,
+          aboutPage: insp.aboutPage || null,
+          facebook: item.facebook || insp.facebook || '',
+          instagram: item.instagram || insp.instagram || '',
+          linkedin: item.linkedin || insp.linkedin || '',
+          twitter: item.twitter || insp.twitter || '',
+          platform: insp.platform || item.platform || 'Custom / Website',
+          platformConfidence: insp.platformConfidence || 'Unknown',
+          platformConfidenceScore: insp.platformConfidenceScore || 0,
+          detectedPlatforms: insp.detectedPlatforms || [],
+          platformsByCategory: insp.platformsByCategory || {},
+          ecommercePlatform: insp.ecommercePlatform || null,
+          emailMarketingCrm: insp.emailMarketingCrm || null,
+          newsletterPlatform: insp.newsletterPlatform || null,
+          landingPagePlatform: insp.landingPagePlatform || null,
+          detectedLandingPages: insp.detectedLandingPages || [],
+          detectedNewsletterPages: insp.detectedNewsletterPages || [],
+          pageTypes: insp.pageTypes || [],
+          forms: insp.forms || [],
+          techStack: [...new Set([...(item.techStack || []), ...(insp.techStack || [])])],
+          registeredLocation: insp.registeredLocation || null,
+          serviceCoverage: insp.serviceCoverage || locationContext.primaryLocation,
+          locationConfidence: insp.locationConfidence || 25,
+          locationEvidence: insp.locationEvidence || '',
+          verificationStatus: insp.verificationStatus || 'unverified',
+          relevance: insp.relevance || computeExplainableRelevanceScore({ ...item, ...insp }, { industry }),
+          inspected: true,
+          inspectedAt: insp.inspectedAt
+        };
+      } catch {
+        if (telemetry) telemetry.errorsSkipped++;
+        return {
+          ...item,
+          inspected: false,
+          verificationStatus: 'unverified',
+          relevance: computeExplainableRelevanceScore(item, { industry })
+        };
+      }
+    }));
+    for (const r of settled) {
+      if (r.status === 'fulfilled' && r.value) enriched.push(r.value);
+    }
+  }
+  return enriched;
+}
+
 export function buildScrapeStagePlan({
   cleanIndustry,
   cleanCity,
@@ -3546,6 +3747,92 @@ export function buildScrapeStagePlan({
     return stages;
   }
 
+  const locationContext = expandLocationContext({
+    country: extraOpts.country || '',
+    state: extraOpts.state || '',
+    city: extraOpts.country || extraOpts.state ? '' : cleanCity
+  });
+
+  const buildIntelligentMultiPlatformStages = () => {
+    const generated = generateDiscoveryQueries({
+      industry: cleanIndustry,
+      country: locationContext.country,
+      state: locationContext.state,
+      city: locationContext.country || locationContext.state ? '' : (isOnlineOnlyCity ? '' : cleanCity),
+      maxQueries: 16,
+      yieldScores: globalQueryYieldLearner.getYieldScores()
+    });
+    if (!generated.length) return [];
+    const chunkSize = 4;
+    const mpStages = [];
+    for (let i = 0; i < generated.length; i += chunkSize) {
+      const slice = generated.slice(i, i + chunkSize);
+      const waveNum = Math.floor(i / chunkSize) + 1;
+      const totalWaves = Math.ceil(generated.length / chunkSize);
+      const waveLabels = [...new Set(slice.map(q => q.platformName || q.category))].slice(0, 4).join(', ');
+      mpStages.push({
+        id: `multi-platform-wave-${waveNum}`,
+        label: `Intelligent Multi-Platform Discovery Wave ${waveNum}/${totalWaves}: ${waveLabels} (${locationContext.primaryLocation})…`,
+        run: async ({ emitBusinesses, isStopped, telemetry, emitTelemetry }) => {
+          if (telemetry) telemetry.queriesGenerated += slice.length;
+          emitTelemetry?.();
+          const rawSettled = await Promise.allSettled(slice.map(qObj =>
+            executeMultiProviderQuery(qObj, { industry: cleanIndustry, locationContext, telemetry, isStopped })
+              .then(items => ({ qObj, items }))
+          ));
+          const waveCandidates = [];
+          const seenWaveUrls = new Set();
+          for (const res of rawSettled) {
+            if (res.status !== 'fulfilled') continue;
+            const { qObj, items } = res.value;
+            for (const it of items) {
+              const key = normalizeBusinessDedupeKey(it);
+              if (!key || seenWaveUrls.has(key)) continue;
+              seenWaveUrls.add(key);
+              waveCandidates.push({ ...it, _sourcePlatformId: qObj.platformId });
+            }
+          }
+          if (!waveCandidates.length || isStopped()) return;
+          if (telemetry) telemetry.websitesDiscovered += waveCandidates.length;
+          emitTelemetry?.();
+
+          const toInspect = waveCandidates.slice(0, 12);
+          const rest = waveCandidates.slice(12).map(it => ({
+            ...it,
+            inspected: false,
+            verificationStatus: 'unverified',
+            relevance: computeExplainableRelevanceScore(it, { industry: cleanIndustry })
+          }));
+          const verifiedBatch = await inspectBatchWithConcurrency(toInspect, {
+            industry: cleanIndustry,
+            locationContext,
+            telemetry,
+            concurrency: 4,
+            isStopped
+          });
+
+          const byPlat = new Map();
+          for (const v of verifiedBatch) {
+            const pid = v._sourcePlatformId;
+            if (!pid) continue;
+            const rec = byPlat.get(pid) || { discovered: 0, verified: 0 };
+            rec.discovered++;
+            if ((v.detectedPlatforms || []).some(p => p.id === pid && p.confidence >= 75)) rec.verified++;
+            byPlat.set(pid, rec);
+          }
+          for (const [pid, counts] of byPlat.entries()) {
+            globalQueryYieldLearner.recordOutcome({ platformId: pid, discoveredCount: counts.discovered, verifiedCount: counts.verified });
+          }
+
+          const finalWave = [...verifiedBatch, ...rest].map(({ _sourcePlatformId, ...clean }) => clean);
+          emitTelemetry?.();
+          if (finalWave.length && !isStopped()) await emitBusinesses(finalWave);
+        }
+      });
+    }
+    return mpStages;
+  };
+
   const buildOmnichannelStages = () => {
     if (!omnichannelAllowed) return [];
     return [
@@ -3629,6 +3916,7 @@ export function buildScrapeStagePlan({
         if (merged.length) await emitBusinesses(merged);
       }
     });
+    stages.push(...buildIntelligentMultiPlatformStages());
     stages.push(...buildOmnichannelStages());
     const remainingGlobal = getSearchOffsets(rankMode, false, tierLevel).slice(4, Math.max(8, getMaxSearchPagesForTier(tierLevel)));
     for (let i = 0; i < remainingGlobal.length; i += 4) {
@@ -3739,9 +4027,10 @@ export function buildScrapeStagePlan({
         }
       });
 
-      if (!omniQueued && omnichannelAllowed) {
+      if (!omniQueued) {
         omniQueued = true;
-        stages.push(...buildOmnichannelStages());
+        stages.push(...buildIntelligentMultiPlatformStages());
+        if (omnichannelAllowed) stages.push(...buildOmnichannelStages());
       }
     }
 
@@ -3929,18 +4218,61 @@ export async function streamSearch(res, industry, city, rankMode = 'all', reserv
 
     const seen = new Set(Array.isArray(extraOpts.priorSeenIds) ? extraOpts.priorSeenIds : []);
     const seenDomains = new Set(Array.isArray(extraOpts.priorSeenDomains) ? extraOpts.priorSeenDomains : []);
+    const emittedRecordsByKey = new Map();
     let emittedInChunk = 0;
     const baseFoundCount = Math.max(0, Number(extraOpts.totalFoundSoFar) || 0);
     let stopped = false;
 
+    const telemetry = {
+      queriesGenerated: 0,
+      providersUsed: new Set(),
+      websitesDiscovered: 0,
+      websitesInspected: 0,
+      platformsDetected: 0,
+      businessesVerified: 0,
+      duplicatesRemoved: 0,
+      errorsSkipped: 0
+    };
+    const emitTelemetry = () => {
+      sendEvent({
+        type: 'telemetry',
+        telemetry: {
+          queriesGenerated: telemetry.queriesGenerated,
+          providersUsed: [...telemetry.providersUsed],
+          websitesDiscovered: telemetry.websitesDiscovered,
+          websitesInspected: telemetry.websitesInspected,
+          platformsDetected: telemetry.platformsDetected,
+          businessesVerified: telemetry.businessesVerified,
+          duplicatesRemoved: telemetry.duplicatesRemoved,
+          errorsSkipped: telemetry.errorsSkipped
+        }
+      });
+    };
+
     const emitBusinesses = async items => {
       const deduped = [];
       for (const item of items) {
-        if (!item || seen.has(item.id)) continue;
+        if (!item) continue;
+        if (seen.has(item.id)) {
+          telemetry.duplicatesRemoved++;
+          continue;
+        }
         const host = item.website ? websiteIdentity(publicWebsite(item.website)) : '';
-        if (host && seenDomains.has(host) && !item.redditMeta) continue;
+        const dedupeKey = normalizeBusinessDedupeKey(item);
+        if (dedupeKey && emittedRecordsByKey.has(dedupeKey) && !item.redditMeta) {
+          const merged = mergeBusinessRecords(emittedRecordsByKey.get(dedupeKey), item);
+          emittedRecordsByKey.set(dedupeKey, merged);
+          telemetry.duplicatesRemoved++;
+          sendEvent({ type: 'business_update', item: merged });
+          continue;
+        }
+        if (host && seenDomains.has(host) && !item.redditMeta) {
+          telemetry.duplicatesRemoved++;
+          continue;
+        }
         seen.add(item.id);
         if (host && !item.redditMeta) seenDomains.add(host);
+        if (dedupeKey && !item.redditMeta) emittedRecordsByKey.set(dedupeKey, item);
         deduped.push(item);
       }
       if (closed || !deduped.length) return 0;
@@ -3954,6 +4286,7 @@ export async function streamSearch(res, industry, city, rankMode = 'all', reserv
       }
       for (const item of deduped.slice(0, granted)) {
         emittedInChunk++;
+        if (item.discoveryProvider) telemetry.providersUsed.add(item.discoveryProvider);
         upsertB2bCompanyRecord(item);
         sendEvent({
           type: 'business',
@@ -3961,6 +4294,7 @@ export async function streamSearch(res, industry, city, rankMode = 'all', reserv
           totalFound: baseFoundCount + emittedInChunk
         });
       }
+      emitTelemetry();
       if (granted < deduped.length) {
         stopped = true;
         sendEvent({ type: 'limit', message: 'Daily search result limit reached. Your allowance resets at midnight UTC.' });
@@ -4004,11 +4338,14 @@ export async function streamSearch(res, industry, city, rankMode = 'all', reserv
         await stg.run({
           emitBusinesses,
           sendEvent,
+          telemetry,
+          emitTelemetry,
           isStopped: () => closed || stopped,
           getTotalFound: () => baseFoundCount + emittedInChunk
         });
       } catch {
-        // Individual stage errors never abort subsequent discovery stages
+        telemetry.errorsSkipped++;
+        emitTelemetry();
       }
 
       if (closed || stopped) break;
@@ -5766,46 +6103,344 @@ async function runDiscoverySchedule(schedule, deadline = Date.now() + CRON_SAFE_
   return { status };
 }
 
-function isPrivateAddress(ip) {
-  if (isIP(ip) === 4) {
-    const parts = ip.split('.').map(Number);
-    return parts[0] === 10 || parts[0] === 127 || parts[0] === 0 ||
-      (parts[0] === 169 && parts[1] === 254) ||
-      (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
-      (parts[0] === 192 && parts[1] === 168);
+const websiteInspectionCache = new Map();
+const searchQueryCache = new Map();
+const robotsTxtCache = new Map();
+const globalQueryYieldLearner = new QueryYieldLearner();
+
+function setBoundedCache(cacheMap, key, value, maxSize = 600) {
+  if (cacheMap.size >= maxSize) {
+    const oldestKey = cacheMap.keys().next().value;
+    if (oldestKey !== undefined) cacheMap.delete(oldestKey);
   }
-  if (isIP(ip) === 6) {
-    const lower = ip.toLowerCase();
-    return lower === '::1' || lower === '::' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80');
+  cacheMap.set(key, value);
+}
+
+export function isPrivateAddress(ip) {
+  const raw = String(ip || '').trim().toLowerCase();
+  if (!raw) return true;
+  if (isIP(raw) === 4) {
+    const parts = raw.split('.').map(Number);
+    if (parts.length !== 4 || parts.some(n => Number.isNaN(n) || n < 0 || n > 255)) return true;
+    const [a, b, c] = parts;
+    return a === 0 || a === 10 || a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) || // CGNAT 100.64.0.0/10
+      (a === 169 && b === 254) ||            // Link-local / Cloud metadata
+      (a === 172 && b >= 16 && b <= 31) ||   // Private 172.16.0.0/12
+      (a === 192 && b === 0 && c === 0) ||   // IETF protocol assignments
+      (a === 192 && b === 0 && c === 2) ||   // TEST-NET-1
+      (a === 192 && b === 168) ||            // Private 192.168.0.0/16
+      (a === 198 && (b === 18 || b === 19)) || // Benchmarking
+      (a === 198 && b === 51 && c === 100) || // TEST-NET-2
+      (a === 203 && b === 0 && c === 113) ||  // TEST-NET-3
+      a >= 224;                               // Multicast (224/4) & Reserved (240/4)
+  }
+  if (isIP(raw) === 6) {
+    // Handle IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1)
+    const v4MappedDotted = raw.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+    if (v4MappedDotted) return isPrivateAddress(v4MappedDotted[1]);
+    const v4MappedHex = raw.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (v4MappedHex) {
+      const hi = parseInt(v4MappedHex[1], 16);
+      const lo = parseInt(v4MappedHex[2], 16);
+      return isPrivateAddress(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+    }
+    if (raw === '::' || raw === '::1') return true;
+    const firstHextet = parseInt(raw.split(':')[0] || '0', 16);
+    if ((firstHextet & 0xfe00) === 0xfc00) return true; // fc00::/7 Unique Local
+    if ((firstHextet & 0xffc0) === 0xfe80) return true; // fe80::/10 Link-Local
+    if ((firstHextet & 0xff00) === 0xff00) return true; // ff00::/8 Multicast
+    if (raw.startsWith('2001:db8:') || raw.startsWith('64:ff9b:')) return true;
+    return false;
   }
   return true;
 }
 
-async function assertSafePublicUrl(rawUrl) {
+export async function assertSafePublicUrl(rawUrl, opts = {}) {
   let parsed;
   try {
-    parsed = new URL(rawUrl);
+    parsed = new URL(String(rawUrl || '').trim());
   } catch {
     fail(400, 'Enter a valid website URL.');
   }
-  if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname.includes('.') ||
-      parsed.username || parsed.password || parsed.hostname.endsWith('.local')) {
+  const hostLower = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!['http:', 'https:'].includes(parsed.protocol) ||
+      parsed.username || parsed.password ||
+      hostLower === 'localhost' || hostLower.endsWith('.local') || hostLower.endsWith('.internal') || hostLower.endsWith('.localhost')) {
     fail(400, 'Enter a public http or https website URL.');
   }
-  if (isIP(parsed.hostname)) {
-    if (isPrivateAddress(parsed.hostname)) fail(400, 'Private network addresses are not allowed.');
+  if (isIP(hostLower)) {
+    if (isPrivateAddress(hostLower)) fail(400, 'Private network addresses are not allowed.');
+    parsed.resolvedAddresses = [hostLower];
     return parsed;
   }
+  if (!hostLower.includes('.')) {
+    fail(400, 'Enter a public http or https website URL.');
+  }
+  const lookupFn = opts.lookupFn || lookup;
   try {
-    const records = await lookup(parsed.hostname, { all: true });
-    if (!records.length || records.some(record => isPrivateAddress(record.address))) {
+    const records = await lookupFn(hostLower, { all: true });
+    if (!Array.isArray(records) || !records.length || records.some(record => isPrivateAddress(record.address))) {
       fail(400, 'Website address could not be verified as a public host.');
     }
+    parsed.resolvedAddresses = records.map(r => r.address);
   } catch (error) {
     if (error.status) throw error;
     fail(502, 'Could not resolve website address.');
   }
   return parsed;
+}
+
+export async function isRobotsAllowed(urlObj, opts = {}) {
+  try {
+    const origin = urlObj.origin;
+    const cached = robotsTxtCache.get(origin);
+    let disallowRules = [];
+    if (cached && cached.expiresAt > Date.now()) {
+      disallowRules = cached.disallowRules;
+    } else {
+      const fetchFn = opts.fetchFn || fetch;
+      const res = await fetchFn(origin + '/robots.txt', {
+        headers: { 'User-Agent': 'JobhuntaDiscovery/1.0' },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(2200)
+      }).catch(() => null);
+      if (res && res.ok) {
+        const txt = (await res.text().catch(() => '')).slice(0, 32000);
+        let inWildcard = false;
+        for (const rawLine of txt.split(/\r?\n/)) {
+          const line = rawLine.replace(/#.*$/, '').trim();
+          if (!line) continue;
+          const ua = line.match(/^User-agent\s*:\s*(.+)$/i);
+          if (ua) {
+            const agent = ua[1].trim().toLowerCase();
+            inWildcard = agent === '*' || agent.includes('jobhunta');
+            continue;
+          }
+          if (inWildcard) {
+            const dis = line.match(/^Disallow\s*:\s*(.*)$/i);
+            if (dis && dis[1].trim()) disallowRules.push(dis[1].trim());
+          }
+        }
+      }
+      setBoundedCache(robotsTxtCache, origin, { disallowRules, expiresAt: Date.now() + 15 * 60000 }, 400);
+    }
+    const pathname = urlObj.pathname || '/';
+    return !disallowRules.some(rule => rule === '/' || (rule.startsWith('/') && pathname.startsWith(rule)));
+  } catch {
+    return true;
+  }
+}
+
+export async function safeFetchPublicPage(rawUrl, opts = {}) {
+  const maxRedirects = Number.isInteger(opts.maxRedirects) ? opts.maxRedirects : 3;
+  const maxBytes = Math.max(1024, Number(opts.maxBytes) || 512 * 1024);
+  const timeoutMs = Math.max(1000, Number(opts.timeoutMs) || 7500);
+  const fetchFn = opts.fetchFn || fetch;
+  const lookupFn = opts.lookupFn || lookup;
+  const checkRobots = opts.checkRobots !== false;
+
+  let target = await assertSafePublicUrl(rawUrl, { lookupFn });
+  if (checkRobots && !(await isRobotsAllowed(target, { fetchFn }))) {
+    fail(403, 'Blocked by website robots.txt policy.');
+  }
+
+  const t0 = Date.now();
+  let response = null;
+  const redirectChain = [target.href];
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    // Re-verify DNS on every hop to prevent redirect-based SSRF and DNS rebinding
+    if (hop > 0) {
+      target = await assertSafePublicUrl(target.href, { lookupFn });
+    }
+    response = await fetchFn(target.href, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; JobhuntaDiscovery/2.0)',
+        Accept: 'text/html,application/xhtml+xml'
+      },
+      redirect: 'manual',
+      signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs)
+    });
+    if (![301, 302, 303, 307, 308].includes(response.status)) break;
+    const location = response.headers?.get?.('location');
+    await response.body?.cancel?.().catch(() => {});
+    if (!location || hop === maxRedirects) {
+      fail(502, 'Website exceeded maximum safe redirects.');
+    }
+    const nextHref = new URL(location, target).href;
+    target = await assertSafePublicUrl(nextHref, { lookupFn });
+    redirectChain.push(target.href);
+  }
+
+  const contentLength = Number(response?.headers?.get?.('content-length') || 0);
+  if (contentLength > maxBytes) {
+    await response.body?.cancel?.().catch(() => {});
+    fail(413, 'Website response exceeded maximum allowed size.');
+  }
+
+  const contentType = String(response?.headers?.get?.('content-type') || '').toLowerCase();
+  if (contentType && !contentType.includes('text/html') && !contentType.includes('application/xhtml')) {
+    await response.body?.cancel?.().catch(() => {});
+    return {
+      url: target.href,
+      status: response.status,
+      ttfbMs: Date.now() - t0,
+      headers: response.headers ? Object.fromEntries(response.headers.entries()) : {},
+      html: '',
+      redirectChain,
+      skippedReason: 'non_html_content_type'
+    };
+  }
+
+  let html = '';
+  if (response?.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          fail(413, 'Website response exceeded maximum allowed size.');
+        }
+        html += decoder.decode(value, { stream: true });
+      }
+      html += decoder.decode();
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+  } else if (typeof response?.text === 'function') {
+    const rawText = await response.text();
+    if (Buffer.byteLength(rawText, 'utf8') > maxBytes) {
+      fail(413, 'Website response exceeded maximum allowed size.');
+    }
+    html = rawText;
+  }
+
+  return {
+    url: target.href,
+    status: response?.status || 0,
+    ttfbMs: Date.now() - t0,
+    headers: response?.headers?.entries ? Object.fromEntries(response.headers.entries()) : {},
+    html,
+    redirectChain
+  };
+}
+
+export async function inspectBusinessWebsite(rawUrl, opts = {}) {
+  const cleanUrl = String(rawUrl || '').trim();
+  const parsed = publicWebsite(cleanUrl);
+  if (!parsed) fail(400, 'Enter a valid public website URL.');
+  const cacheKey = normalizeBusinessDedupeKey({ website: parsed.href }) || parsed.origin;
+  if (!opts.forceRefresh) {
+    const cached = websiteInspectionCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return { ...cached.data, fromCache: true };
+  }
+
+  const fetchPageFn = opts.fetchPageFn || safeFetchPublicPage;
+  const page = await fetchPageFn(parsed.href, {
+    timeoutMs: opts.timeoutMs || 6500,
+    maxBytes: opts.maxBytes || 512 * 1024,
+    checkRobots: opts.checkRobots !== false,
+    fetchFn: opts.fetchFn,
+    lookupFn: opts.lookupFn
+  });
+
+  if (!page.html) {
+    return {
+      website: page.url || parsed.href,
+      inspected: false,
+      status: page.status || 0,
+      skippedReason: page.skippedReason || 'empty_html',
+      detectedPlatforms: [],
+      platformsByCategory: { ecommerce: [], newsletter: [], email_crm: [], landing_funnel: [] },
+      pageTypes: [],
+      forms: [],
+      verificationStatus: 'unverified'
+    };
+  }
+
+  // Optional CNAME lookup for custom-domain platform verification
+  let dnsCnames = [];
+  if (opts.checkCname !== false) {
+    const cnameFn = opts.resolveCnameFn || resolveCname;
+    try {
+      dnsCnames = await Promise.race([
+        cnameFn(new URL(page.url).hostname),
+        new Promise(resolve => setTimeout(() => resolve([]), 1500))
+      ]);
+    } catch {
+      dnsCnames = [];
+    }
+  }
+
+  const platformResult = inspectHtmlForPlatforms(page.html, page.url, {
+    dnsCnames: Array.isArray(dnsCnames) ? dnsCnames : [],
+    responseHeaders: page.headers || {}
+  });
+  const pageTypes = classifyPageTypes(page.html, page.url, platformResult);
+  const structured = extractStructuredBusinessData(page.html, page.url, opts.searchLocation || {});
+  const insights = extractWebsiteInsights(page.html, page.url);
+  const hostname = new URL(page.url).hostname;
+  const emails = extractEmailsFromHtml(page.html, hostname);
+  if (structured.jsonLdEmail && !emails.includes(structured.jsonLdEmail)) emails.push(structured.jsonLdEmail);
+  const socials = extractSocialsFromHtml(page.html);
+  const telMatch = page.html.match(/href\s*=\s*["']tel:([+\d().\s-]{7,35})["']/i)?.[1]?.trim() || structured.jsonLdPhone || '';
+  const phone = telMatch && telMatch.replace(/\D/g, '').length >= 7 ? telMatch : '';
+
+  const primaryPlatform = platformResult.detectedPlatforms[0]?.name || insights.platform || 'Custom / Website';
+  const topConfidence = platformResult.detectedPlatforms[0]?.confidence || 0;
+  const businessSnapshot = {
+    name: structured.jsonLdName || insights.brandName || insights.siteTitle?.split(/[|\-–—]/)[0]?.trim() || hostname.replace(/^www\./, ''),
+    website: page.url,
+    canonicalUrl: structured.canonicalUrl || page.url,
+    industry: opts.industry || '',
+    country: opts.searchLocation?.country || '',
+    state: opts.searchLocation?.state || '',
+    city: opts.searchLocation?.city || '',
+    registeredLocation: structured.registeredLocation,
+    serviceCoverage: structured.serviceCoverage,
+    locationConfidence: structured.locationConfidence,
+    locationEvidence: structured.locationEvidence,
+    email: emails[0] || '',
+    emails,
+    phone,
+    contactPage: structured.contactPage,
+    aboutPage: structured.aboutPage,
+    facebook: socials.facebook,
+    instagram: socials.instagram,
+    linkedin: socials.linkedin,
+    twitter: socials.twitter,
+    platform: primaryPlatform,
+    platformConfidence: topConfidence >= 90 ? 'Confirmed' : topConfidence >= 75 ? 'High' : topConfidence >= 50 ? 'Likely' : 'Unknown',
+    platformConfidenceScore: topConfidence,
+    detectedPlatforms: platformResult.detectedPlatforms,
+    platformsByCategory: platformResult.byCategory,
+    ecommercePlatform: platformResult.byCategory.ecommerce[0]?.name || null,
+    emailMarketingCrm: platformResult.byCategory.email_crm[0]?.name || null,
+    newsletterPlatform: platformResult.byCategory.newsletter[0]?.name || null,
+    landingPagePlatform: platformResult.byCategory.landing_funnel[0]?.name || null,
+    detectedLandingPages: structured.detectedLandingPages,
+    detectedNewsletterPages: structured.detectedNewsletterPages,
+    pageTypes,
+    forms: platformResult.forms,
+    techStack: [...new Set([...(insights.techStack || []), ...platformResult.detectedPlatforms.map(p => p.name)])],
+    about: insights.aboutSummary || '',
+    verificationStatus: platformResult.verificationStatus,
+    inspected: true,
+    inspectedAt: new Date().toISOString()
+  };
+
+  businessSnapshot.relevance = computeExplainableRelevanceScore(businessSnapshot, {
+    industry: opts.industry || ''
+  });
+
+  setBoundedCache(websiteInspectionCache, cacheKey, { data: businessSnapshot, expiresAt: Date.now() + 15 * 60000 }, 800);
+  return businessSnapshot;
 }
 
 const ignoredEmailDomains = new Set([
@@ -5984,11 +6619,32 @@ export function detectPlatformAndTech(html = '', siteUrl = '') {
   const themeMatch = html.match(/Shopify\.theme\s*=\s*\{[^}]*?"name"\s*:\s*"([^"]+)"/i);
   const currencyMatch = html.match(/Shopify\.currency\s*=\s*\{[^}]*?"active"\s*:\s*"([^"]+)"/i);
 
+  // Run the full 26-platform multi-category evidence verifier alongside legacy fields
+  const multiPlatform = inspectHtmlForPlatforms(html, siteUrl);
+  const enrichedTechStack = [...new Set([
+    ...techStack,
+    ...multiPlatform.detectedPlatforms.filter(p => p.confidence >= 50).map(p => p.name)
+  ])];
+  // Only promote to primary hosted website `platform` when usageRole is hosted_website / hosted_landing_page (never for tracking scripts or embedded forms!)
+  const hostedTop = multiPlatform.detectedPlatforms.find(p =>
+    p.confidence >= 50 && ['hosted_website', 'hosted_landing_page'].includes(p.usageRole)
+  );
+  if (platform === 'Custom / Website' && hostedTop) {
+    platform = hostedTop.name;
+    platformEvidence = hostedTop.evidence[0]?.detail || `Confidence ${hostedTop.confidence}/100`;
+    platformConfidence = hostedTop.confidence >= 75 ? 'Confirmed' : 'Likely';
+  }
+
   return {
     platform,
     platformEvidence,
     platformConfidence,
-    techStack,
+    platformConfidenceScore: multiPlatform.detectedPlatforms[0]?.confidence || 0,
+    detectedPlatforms: multiPlatform.detectedPlatforms,
+    platformsByCategory: multiPlatform.byCategory,
+    forms: multiPlatform.forms,
+    verificationStatus: multiPlatform.verificationStatus,
+    techStack: enrichedTechStack,
     shopifyMeta: platform === 'Shopify' ? {
       myshopifyDomain: myshopifyMatch?.[1] || '',
       themeName: themeMatch?.[1] || '',
@@ -6476,6 +7132,9 @@ async function fetchWebsiteEmails(websiteUrl) {
   const resolvedSiteUrl = channelResolution?.resolvedStandaloneWebsite || base.href;
   const resolvedBrand = insights.brandName || insights.siteTitle?.split(/[|\-–—]/)[0]?.trim() || base.hostname.replace(/^www\./, '');
   const emailStatus = primaryEmail ? (mxCheck.mxValid ? 'mx_valid' : 'unverified') : '';
+  const multiPlat = inspectHtmlForPlatforms(homepageHtml, resolvedSiteUrl, { responseHeaders: homepageMeta.headers || {} });
+  const pageTypes = classifyPageTypes(homepageHtml, resolvedSiteUrl, multiPlat);
+  const structuredData = extractStructuredBusinessData(homepageHtml, resolvedSiteUrl);
 
   upsertB2bCompanyRecord({
     name: resolvedBrand,
@@ -6527,7 +7186,23 @@ async function fetchWebsiteEmails(websiteUrl) {
     brokenAssets,
     emails: rankedEmails,
     emailSources,
-    contactPage,
+    contactPage: contactPage || structuredData.contactPage || '',
+    aboutPage: structuredData.aboutPage || '',
+    canonicalUrl: structuredData.canonicalUrl || resolvedSiteUrl,
+    registeredLocation: structuredData.registeredLocation,
+    locationConfidence: structuredData.locationConfidence,
+    locationEvidence: structuredData.locationEvidence,
+    detectedPlatforms: multiPlat.detectedPlatforms,
+    platformsByCategory: multiPlat.byCategory,
+    ecommercePlatform: multiPlat.byCategory.ecommerce[0]?.name || null,
+    emailMarketingCrm: multiPlat.byCategory.email_crm[0]?.name || null,
+    newsletterPlatform: multiPlat.byCategory.newsletter[0]?.name || null,
+    landingPagePlatform: multiPlat.byCategory.landing_funnel[0]?.name || null,
+    detectedLandingPages: structuredData.detectedLandingPages,
+    detectedNewsletterPages: structuredData.detectedNewsletterPages,
+    pageTypes,
+    forms: multiPlat.forms,
+    verificationStatus: multiPlat.verificationStatus,
     contactFormSource,
     phone,
     phoneSource,
@@ -8350,7 +9025,10 @@ export async function handleRequest(req, res) {
 
       if (param('expanded') === '1') return await streamDiscovery(res, url.searchParams, session.userId);
 
-      const rawCity = param('city').trim() || 'Online';
+      const rawCountry = param('country').trim();
+      const rawState = param('state').trim();
+      const rawCityInput = param('city').trim();
+      const rawCity = rawCityInput || [rawState, rawCountry].filter(Boolean).join(', ') || 'Online';
       const rawIndustry = param('industry').trim();
       if (!rawIndustry) fail(400, 'Choose or enter an industry or niche keyword to search.');
 
@@ -8417,6 +9095,8 @@ export async function handleRequest(req, res) {
             omnichannelAllowed: advRes.allowed,
             omnichannelCharged: Boolean(advRes.chargedOn),
             omnichannelReason: advRes.reason || '',
+            country: rawCountry,
+            state: rawState,
             targetPlatform: param('targetPlatform') || 'Shopify',
             directoryPack: param('directoryPack') || 'link_in_bio',
             launchMode: param('launchMode') || 'both',
@@ -8443,6 +9123,20 @@ export async function handleRequest(req, res) {
       const { website } = await readJson(req);
       if (typeof website !== 'string' || !website.trim()) fail(400, 'Provide a website URL to scan.');
       return json(await fetchWebsiteEmails(website.trim()));
+    }
+    if (req.method === 'POST' && path === '/api/discover/inspect') {
+      if (!session.userId) fail(401, 'Sign in to inspect websites.');
+      const { website, industry = '', country = '', state = '', city = '', forceRefresh = false } = await readJson(req);
+      if (typeof website !== 'string' || !website.trim()) fail(400, 'Provide a website URL to inspect.');
+      return json(await inspectBusinessWebsite(website.trim(), {
+        industry: String(industry || '').slice(0, 80),
+        searchLocation: {
+          country: String(country || '').slice(0, 80),
+          state: String(state || '').slice(0, 80),
+          city: String(city || '').slice(0, 80)
+        },
+        forceRefresh: Boolean(forceRefresh)
+      }));
     }
     if (req.method === 'POST' && path === '/api/evidence-assets') {
       if (!session.userId) fail(401, 'Sign in to your Job Hunta account first.');

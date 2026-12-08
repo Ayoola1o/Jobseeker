@@ -194,37 +194,57 @@
           <div id="discover-live-wrap">
             <div class="discover-hero-copy">
               <h1>Discover Businesses.<br>Find New Opportunities.</h1>
-              <p>Enter your target industry and location once — Job Hunta automatically runs every search engine, store/marketplace, directory, live new-domain feed, and buyer-intent channel unlocked by your plan.</p>
+              <p>Enter an industry, country, and state or city — Job Hunta automatically generates operator queries, searches multiple providers, inspects websites, verifies ecommerce/email/newsletter/funnel platforms, and extracts public contacts.</p>
             </div>
             <form id="search" class="surface search-bar-card">
               <label class="search-seg"><span id="industry-label">Industry or Niche</span>
-                <input name="industry" id="industry-input" list="industries" placeholder="e.g. Cosmetics &amp; Skincare, Dentists, Clothing" minlength="2" maxlength="60" required>
+                <input name="industry" id="industry-input" list="industries" placeholder="e.g. Beauty and Skincare, Real Estate, Fitness" minlength="2" maxlength="60" required>
                 <datalist id="industries"></datalist>
               </label>
-              <label class="search-seg"><span id="city-label">City, State or Online</span>
-                <input name="city" id="city-input" placeholder="e.g. New York, Lagos, Texas, or Online" minlength="2" maxlength="75" required>
+              <label class="search-seg"><span id="country-label">Country</span>
+                <input name="country" id="country-input" list="countries" placeholder="e.g. United States, United Kingdom, Nigeria" maxlength="60">
+                <datalist id="countries">
+                  <option value="United States"></option>
+                  <option value="United Kingdom"></option>
+                  <option value="Canada"></option>
+                  <option value="Nigeria"></option>
+                  <option value="Australia"></option>
+                  <option value="Germany"></option>
+                  <option value="France"></option>
+                  <option value="South Africa"></option>
+                  <option value="United Arab Emirates"></option>
+                  <option value="Global / Online"></option>
+                </datalist>
               </label>
-              <label class="search-seg no-div" id="seg-rank-mode"><span>Search Depth</span>
-                <select name="rankMode" id="rank-mode">
-                  <option value="all">All Channels &amp; Ranks (Plan Max)</option>
-                  <option value="low" data-min-tier="2">Low-Ranked Focus (Pages 3–11)</option>
-                  <option value="deep_15" data-min-tier="3">Deep Low-Rank Focus (Pages 6–15)</option>
-                  <option value="deep_19" data-min-tier="4">Ultra-Low Rank Focus (Pages 9–19)</option>
-                  <option value="deep_full" data-min-tier="5">Deepest Full Sweep (Pages 1–25+)</option>
-                </select>
+              <label class="search-seg no-div"><span id="city-label">State, Region or City</span>
+                <input name="city" id="city-input" placeholder="e.g. California, Texas, London, Lagos, or Online" minlength="2" maxlength="75" required>
               </label>
               <button type="submit" class="search-submit-btn" id="search-submit-btn">Search Businesses</button>
             </form>
-            <div class="nonstop-controls-row" id="nonstop-controls-row">
-              <label class="nonstop-pill">
-                <input type="checkbox" id="nonstop-toggle" checked>
-                <span>Non-Stop Auto-Relay (35s Chunks · Query &amp; Zone Expansion)</span>
-              </label>
-              <label class="nonstop-pill">
-                <input type="checkbox" id="autocomb-toggle" checked>
-                <span>Live Auto-Comb Websites for Emails &amp; Tech</span>
-              </label>
-            </div>
+            <details class="discover-advanced-details">
+              <summary>Advanced options (optional)</summary>
+              <div class="discover-advanced-body">
+                <label class="advanced-inline-field" id="seg-rank-mode"><span>Search Depth</span>
+                  <select name="rankMode" id="rank-mode" form="search">
+                    <option value="all">All Channels &amp; Ranks (Automatic)</option>
+                    <option value="low" data-min-tier="2">Low-Ranked Focus (Pages 3–11)</option>
+                    <option value="deep_15" data-min-tier="3">Deep Low-Rank Focus (Pages 6–15)</option>
+                    <option value="deep_19" data-min-tier="4">Ultra-Low Rank Focus (Pages 9–19)</option>
+                    <option value="deep_full" data-min-tier="5">Deepest Full Sweep (Pages 1–25+)</option>
+                  </select>
+                </label>
+                <div class="nonstop-controls-row" id="nonstop-controls-row">
+                  <label class="nonstop-pill">
+                    <input type="checkbox" id="nonstop-toggle" checked>
+                    <span>Non-Stop Auto-Relay (35s Chunks · Query &amp; Zone Expansion)</span>
+                  </label>
+                  <label class="nonstop-pill">
+                    <input type="checkbox" id="autocomb-toggle" checked>
+                    <span>Live Auto-Comb Websites for Emails &amp; Tech</span>
+                  </label>
+                </div>
+              </div>
+            </details>
             <div class="discover-meta-bar" id="discover-meta-bar"></div>
             <div class="popular-chips" id="popular-chips-row">
               <span>Popular Searches:</span>
@@ -262,10 +282,50 @@
             <div>
               <h2>Search Results <small id="results-count" class="small"></small></h2>
             </div>
-            <div class="actions">
-              <span class="small">Filter:</span>
+            <div class="actions results-filter-row">
+              <select id="results-platform-filter" class="inline-select" aria-label="Filter by detected platform">
+                <option value="">All Platforms</option>
+                <option value="shopify">Shopify</option>
+                <option value="woocommerce">WooCommerce</option>
+                <option value="bigcommerce">BigCommerce</option>
+                <option value="wix_ecommerce">Wix Ecommerce</option>
+                <option value="squarespace_commerce">Squarespace Commerce</option>
+                <option value="beehiiv">beehiiv</option>
+                <option value="substack">Substack</option>
+                <option value="ghost">Ghost</option>
+                <option value="kit">Kit (ConvertKit)</option>
+                <option value="mailchimp">Mailchimp</option>
+                <option value="mailerlite">MailerLite</option>
+                <option value="brevo">Brevo</option>
+                <option value="aweber">AWeber</option>
+                <option value="getresponse">GetResponse</option>
+                <option value="activecampaign">ActiveCampaign</option>
+                <option value="klaviyo">Klaviyo</option>
+                <option value="constant_contact">Constant Contact</option>
+                <option value="hubspot">HubSpot</option>
+                <option value="systeme_io">Systeme.io</option>
+                <option value="leadpages">Leadpages</option>
+                <option value="unbounce">Unbounce</option>
+                <option value="instapage">Instapage</option>
+                <option value="clickfunnels">ClickFunnels</option>
+                <option value="webflow">Webflow</option>
+                <option value="carrd">Carrd</option>
+                <option value="framer">Framer</option>
+              </select>
+              <select id="results-confidence-filter" class="inline-select" aria-label="Filter by verification confidence">
+                <option value="0">All Confidence</option>
+                <option value="90">Strongly Verified (90+)</option>
+                <option value="75">High Confidence (75+)</option>
+                <option value="50">Possible Usage (50+)</option>
+              </select>
+              <select id="results-contact-filter" class="inline-select" aria-label="Filter by contact availability">
+                <option value="">All Contacts</option>
+                <option value="has_email">Has Email</option>
+                <option value="has_phone">Has Phone</option>
+                <option value="has_pages">Has Landing / Newsletter Pages</option>
+              </select>
               <select id="results-filter" class="inline-select" aria-label="Filter search results">
-                <option value="">All scraped results</option>
+                <option value="">All Channels</option>
                 <option value="shopify">Shopify stores only</option>
                 <option value="ecommerce">Stores, ESPs &amp; Marketplaces</option>
                 <option value="rented_platform">Link-in-Bio &amp; Directories Only</option>
@@ -289,6 +349,7 @@
               <button id="banner-stop-search" class="danger btn-xs" type="button" hidden>Stop Scraping</button>
             </div>
           </div>
+          <div id="discover-telemetry-strip" class="discover-telemetry-strip" hidden></div>
           <div id="results" aria-live="polite"></div>
           <div id="results-pagination" class="pagination" hidden></div>
         </div>

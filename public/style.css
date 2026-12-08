@@ -1032,6 +1032,17 @@ dialog .heading{margin:0 0 16px}
 .playbook-card p{margin:0;font-size:12.5px;color:var(--muted);line-height:1.45}
 .b2b-filter-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
 .b2b-checks-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:4px}
+.discover-advanced-details{margin-top:10px;background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.18);border-radius:12px;padding:8px 14px;color:#e6f7f1}
+.discover-advanced-details summary{cursor:pointer;font-size:12.5px;font-weight:650;list-style:none}
+.discover-advanced-body{display:grid;gap:10px;margin-top:10px}
+.advanced-inline-field{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12.5px}
+.advanced-inline-field select{max-width:280px}
+.results-filter-row{flex-wrap:wrap;gap:6px}
+.discover-telemetry-strip{display:flex;flex-wrap:wrap;gap:8px;padding:10px 16px;background:#f7fbf9;border-bottom:1px solid var(--line)}
+.telemetry-pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:white;border:1px solid #dbe9e4;font-size:11.5px}
+.telemetry-pill small{color:var(--muted);font-weight:600}
+.telemetry-pill strong{color:var(--ink);font-weight:750}
+.platform-conf-pill{font-size:11px;font-weight:700}
 .b2b-check{display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:600;color:var(--ink);cursor:pointer}
 .b2b-check input{width:16px;height:16px;accent-color:var(--green)}
 .score-pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:99px;font-size:11.5px;font-weight:750;letter-spacing:.01em}

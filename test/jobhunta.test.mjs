@@ -31,6 +31,21 @@ import {
   STARTER_LEADGEN_TIPS
 } from '../public/intelligence.mjs';
 import {
+  PLATFORM_REGISTRY,
+  expandIndustryConcepts,
+  selectPrioritizedPlatformsForIndustry,
+  expandLocationContext,
+  generateDiscoveryQueries,
+  translateQueryForProvider,
+  QueryYieldLearner,
+  inspectHtmlForPlatforms,
+  classifyPageTypes,
+  extractStructuredBusinessData,
+  computeExplainableRelevanceScore,
+  normalizeBusinessDedupeKey,
+  mergeBusinessRecords
+} from '../public/platform-engine.mjs';
+import {
   extractMessageBody,
   outreachMessageKind,
   extractEmailsFromHtml,
@@ -77,6 +92,10 @@ import {
   runResearchJob,
   attachResearchReceipts,
   validateResearchDraft,
+  isPrivateAddress,
+  assertSafePublicUrl,
+  safeFetchPublicPage,
+  inspectBusinessWebsite,
   getUserQuotaStatus,
   getAdvancedSearchUsage,
   tryReserveOmnichannelQuota,
@@ -1531,4 +1550,198 @@ test('Multi-run Deep Research collects evidence across 2 worker runs, attributes
     []
   );
   assert.equal(attFailed.category, 'worker_failed');
+});
+
+test('Google Query Generation: dynamic industry/location expansion, operators, deduplication, provider routing, and yield learning', () => {
+  // 1. Dynamic industry expansion (including arbitrary niche)
+  const beautyConcepts = expandIndustryConcepts('Beauty and Skincare');
+  assert.ok(beautyConcepts.some(c => /skincare/i.test(c)));
+  assert.ok(beautyConcepts.some(c => /cosmetics/i.test(c)));
+  const customNiche = expandIndustryConcepts('Solar Battery Recycling');
+  assert.ok(customNiche.length >= 3);
+
+  // 2. Country + State location expansion
+  const loc = expandLocationContext({ country: 'United States', state: 'California' });
+  assert.equal(loc.primaryLocation, 'California, United States');
+  assert.ok(loc.metroCities.includes('Los Angeles'));
+  assert.ok(loc.metroCities.includes('San Francisco'));
+
+  // 3. Operator-rich deduplicated Google queries
+  const queries = generateDiscoveryQueries({
+    industry: 'Beauty and Skincare',
+    country: 'United States',
+    state: 'California',
+    maxQueries: 24
+  });
+  assert.ok(queries.length >= 16);
+  const uniqueStrings = new Set(queries.map(q => q.query.toLowerCase()));
+  assert.equal(uniqueStrings.size, queries.length, 'Should eliminate duplicate queries');
+  const allText = queries.map(q => q.query).join('\n');
+  assert.match(allText, /site:/i, 'Should include site: operator');
+  assert.match(allText, /inurl:/i, 'Should include inurl: operator');
+  assert.match(allText, /intitle:/i, 'Should include intitle: operator');
+  assert.match(allText, /intext:/i, 'Should include intext: operator');
+  assert.match(allText, /"[^"]+"/, 'Should include exact phrase quotes');
+  assert.match(allText, /\bOR\b/, 'Should include OR operator');
+  assert.match(allText, /-jobs/, 'Should include negative operators');
+
+  // 4. Provider-specific query translation (preserves Google operators; cleanly translates for Tavily & Bing)
+  const sampleQ = 'site:beehiiv.com "Beauty and Skincare" "California" inurl:newsletter -jobs -pinterest';
+  const gTr = translateQueryForProvider(sampleQ, 'google_serper');
+  assert.equal(gTr.q, sampleQ, 'Google/Serper must preserve all operators intact');
+  const tTr = translateQueryForProvider(sampleQ, 'tavily');
+  assert.deepEqual(tTr.includeDomains, ['beehiiv.com']);
+  assert.ok(!tTr.q.includes('site:'), 'Tavily query must extract site: into includeDomains');
+  const bTr = translateQueryForProvider('intext:"email" site:myshopify.com skincare -jobs', 'bing');
+  assert.ok(bTr.q.includes('site:myshopify.com') && bTr.q.includes('-jobs') && !bTr.q.includes('intext:'));
+
+  // 5. QueryYieldLearner only boosts verified outcomes
+  const learner = new QueryYieldLearner();
+  learner.recordOutcome({ platformId: 'beehiiv', discoveredCount: 5, verifiedCount: 4 });
+  learner.recordOutcome({ platformId: 'carrd', discoveredCount: 5, verifiedCount: 0 });
+  learner.recordOutcome({ platformId: 'carrd', discoveredCount: 4, verifiedCount: 0 });
+  learner.recordOutcome({ platformId: 'carrd', discoveredCount: 3, verifiedCount: 0 });
+  const scores = learner.getYieldScores();
+  assert.ok(scores.beehiiv > 0);
+  assert.ok(scores.carrd < 0);
+});
+
+test('Platform Detection: verifies all 13+ core platforms across ecommerce, newsletter, email CRM, and funnel builders and rejects text-only mentions', () => {
+  assert.ok(PLATFORM_REGISTRY.length >= 26, 'Registry should cover all 26 platforms');
+
+  const cases = [
+    ['shopify', 'https://glowskin.com', '<script src="https://cdn.shopify.com/s/files/1/app.js"></script><script>Shopify.shop="glow.myshopify.com";</script>'],
+    ['woocommerce', 'https://botanics.com', '<link href="/wp-content/plugins/woocommerce/assets/css/wc.css"><body class="woocommerce-page">'],
+    ['beehiiv', 'https://dailyglow.com', '<script src="https://embeds.beehiiv.com/embed.js"></script><img src="https://media.beehiiv.com/logo.png">'],
+    ['substack', 'https://skincaredigest.com', '<meta content="Substack"><script src="https://substackcdn.com/bundle/app.js"></script>'],
+    ['kit', 'https://coachjen.com', '<form action="https://app.convertkit.com/forms/12345/subscriptions" class="formkit-form"></form>'],
+    ['mailchimp', 'https://radiantbeauty.com', '<form action="https://brand.us12.list-manage.com/subscribe/post" id="mc-embedded-subscribe-form"><input type="email"></form>'],
+    ['mailerlite', 'https://purebotanicals.com', '<script src="https://assets.mailerlite.com/js/universal.js"></script><div class="ml-embedded"></div>'],
+    ['ghost', 'https://beautyjournal.org', '<meta name="generator" content="Ghost 5.82"><script src="https://cdn.jsdelivr.net/ghost/portal.min.js"></script>'],
+    ['systeme_io', 'https://funnels.beautycoach.com', '<script src="https://d1yei2z3i6k35z.cloudfront.net/app.js"></script><form action="https://systeme.io/embedded/123"></form>'],
+    ['getresponse', 'https://offers.glamstudio.com', '<form action="https://app.getresponse.com/add_subscriber.html"><input type="email"></form><script src="https://ga.getresponse.com/script/ga.js"></script>'],
+    ['brevo', 'https://velvetcosmetics.com', '<form action="https://sibforms.com/serve/abc" class="sib-form-container"></form><script src="https://sibautomation.com/sa.js"></script>'],
+    ['activecampaign', 'https://acbeauty.com', '<form action="https://acbeauty.activehosted.com/proc.php"></form><script src="https://trackcmp.net/t_prism.js"></script>'],
+    ['klaviyo', 'https://luxeskin.com', '<script src="https://static.klaviyo.com/onsite/js/klaviyo.js"></script><script>_learnq.push(["track"]);</script>']
+  ];
+
+  for (const [expectedId, url, html] of cases) {
+    const res = inspectHtmlForPlatforms(html, url);
+    const match = res.detectedPlatforms.find(p => p.id === expectedId);
+    assert.ok(match, `Expected to detect platform "${expectedId}" on ${url}`);
+    assert.ok(match.confidence >= 75, `Expected confidence >= 75 for "${expectedId}", got ${match.confidence}`);
+    assert.ok(match.evidence.length >= 1);
+  }
+
+  // Mere text mention must NOT be classified as verified platform usage!
+  const textMentionOnly = inspectHtmlForPlatforms('<p>We wrote a blog post comparing Shopify, Mailchimp, and Klaviyo.</p>', 'https://techblog.example');
+  assert.equal(textMentionOnly.detectedPlatforms.length, 0, 'Text-only mentions must stay below confidence threshold 50');
+});
+
+test('Website Inspection, Custom Domains, Multi-Platform Stack, Page Classification, Business Extraction & Deduplication', async () => {
+  // Multi-platform custom domain: Shopify ecommerce + Klaviyo tracking + Mailchimp embedded form + JSON-LD business info
+  const multiHtml = `<!doctype html><html><head>
+    <title>Solstice Skincare | Organic Beauty in Los Angeles</title>
+    <link rel="canonical" href="https://solsticeskincare.com/">
+    <meta name="description" content="Organic skincare products crafted in California.">
+    <script type="application/ld+json">{"@type":"Organization","name":"Solstice Skincare","telephone":"+1-310-555-0199","email":"hello@solsticeskincare.com","address":{"addressLocality":"Los Angeles","addressRegion":"California","addressCountry":"United States"}}</script>
+    <script src="https://cdn.shopify.com/s/files/1/theme.js"></script>
+    <script src="https://static.klaviyo.com/onsite/js/klaviyo.js"></script>
+  </head><body>
+    <script>Shopify.shop="solstice-ca.myshopify.com"; _learnq.push(["track"]);</script>
+    <a href="/contact">Contact Us</a>
+    <a href="/about">About</a>
+    <a href="/lp/glow-offer">Special Offer</a>
+    <a href="/newsletter">Join Newsletter</a>
+    <a href="https://instagram.com/solsticeskincare">IG</a>
+    <form action="https://solstice.us14.list-manage.com/subscribe/post"><input type="email" name="EMAIL"><button>Subscribe to our newsletter</button></form>
+  </body></html>`;
+
+  const inspection = await inspectBusinessWebsite('https://solsticeskincare.com/', {
+    industry: 'Beauty and Skincare',
+    searchLocation: { country: 'United States', state: 'California' },
+    forceRefresh: true,
+    checkCname: false,
+    fetchPageFn: async () => ({
+      url: 'https://solsticeskincare.com/',
+      status: 200,
+      ttfbMs: 120,
+      headers: { 'content-type': 'text/html; charset=utf-8', 'x-shopid': '99123' },
+      html: multiHtml,
+      redirectChain: ['https://solsticeskincare.com/']
+    })
+  });
+
+  assert.equal(inspection.name, 'Solstice Skincare');
+  assert.equal(inspection.email, 'hello@solsticeskincare.com');
+  assert.equal(inspection.phone, '+1-310-555-0199');
+  assert.equal(inspection.instagram, 'https://instagram.com/solsticeskincare');
+  assert.equal(inspection.ecommercePlatform, 'Shopify');
+  assert.ok(inspection.detectedPlatforms.some(p => p.id === 'shopify' && p.usageRole === 'hosted_website' && p.isCustomDomain === true));
+  assert.ok(inspection.detectedPlatforms.some(p => p.id === 'mailchimp' && p.usageRole === 'embedded_form'));
+  assert.ok(inspection.detectedPlatforms.some(p => p.id === 'klaviyo'));
+  assert.ok(inspection.pageTypes.includes('ecommerce_store'));
+  assert.ok(inspection.pageTypes.includes('email_subscription_form'));
+  assert.ok(inspection.detectedLandingPages.some(u => u.includes('/lp/glow-offer')));
+  assert.ok(inspection.detectedNewsletterPages.some(u => u.includes('/newsletter')));
+  assert.equal(inspection.locationConfidence, 90);
+  assert.ok(inspection.relevance.score >= 80);
+
+  // Multi-page deduplication: different pages of same brand merge under ONE record; shared platform hosts NEVER collide!
+  const k1 = normalizeBusinessDedupeKey({ website: 'https://solsticeskincare.com/' });
+  const k2 = normalizeBusinessDedupeKey({ website: 'https://www.solsticeskincare.com/lp/glow-offer' });
+  assert.equal(k1, k2, 'Different landing pages on same company domain should share dedupe key');
+  const merged = mergeBusinessRecords(
+    { name: 'Solstice Skincare', website: 'https://solsticeskincare.com/', detectedPlatforms: [{ id: 'shopify', name: 'Shopify', confidence: 95 }] },
+    { name: 'Glow Offer', website: 'https://solsticeskincare.com/lp/glow-offer', detectedPlatforms: [{ id: 'unbounce', name: 'Unbounce', confidence: 85 }], pageTypes: ['sales_landing_page'] }
+  );
+  assert.equal(merged.detectedPlatforms.length, 2);
+  assert.ok(merged.discoveredPages.some(p => p.url.includes('/lp/glow-offer')));
+
+  const sharedA = normalizeBusinessDedupeKey({ website: 'https://mailchi.mp/brand-a/signup' });
+  const sharedB = normalizeBusinessDedupeKey({ website: 'https://mailchi.mp/brand-b/signup' });
+  assert.notEqual(sharedA, sharedB, 'Unrelated businesses on mailchi.mp must NEVER merge');
+  const subA = normalizeBusinessDedupeKey({ website: 'https://alpha.beehiiv.com' });
+  const subB = normalizeBusinessDedupeKey({ website: 'https://beta.beehiiv.com' });
+  assert.notEqual(subA, subB, 'Unrelated beehiiv subdomains must NEVER merge');
+});
+
+test('Security: rejects private IPv4, IPv6, IPv4-mapped IPv6, unsupported protocols, redirect SSRF, DNS rebinding, and oversized responses', async () => {
+  // 1. Private & reserved IPv4/IPv6/IPv4-mapped IPv6
+  for (const badIp of ['127.0.0.1', '10.0.0.5', '172.16.0.1', '192.168.1.10', '169.254.169.254', '100.64.0.1', '224.0.0.1', '::1', '::', 'fc00::1', 'fd12::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:169.254.169.254', '::ffff:7f00:1']) {
+    assert.equal(isPrivateAddress(badIp), true, `Expected ${badIp} to be rejected as private/reserved`);
+  }
+  assert.equal(isPrivateAddress('93.184.216.34'), false);
+  assert.equal(isPrivateAddress('2606:2800:220:1:248:1893:25c8:1946'), false);
+
+  // 2. Unsupported protocols & localhost
+  await assert.rejects(() => assertSafePublicUrl('file:///etc/passwd'), /public http or https/i);
+  await assert.rejects(() => assertSafePublicUrl('ftp://example.com/file'), /public http or https/i);
+  await assert.rejects(() => assertSafePublicUrl('http://localhost:8080/admin'), /public http or https/i);
+  await assert.rejects(() => assertSafePublicUrl('http://169.254.169.254/latest/meta-data/'), /Private network addresses/i);
+
+  // 3. DNS rebinding & redirect-based SSRF protection
+  await assert.rejects(() => safeFetchPublicPage('https://public-site.example/', {
+    checkRobots: false,
+    lookupFn: async host => host === 'public-site.example'
+      ? [{ address: '93.184.216.34' }]
+      : [{ address: '127.0.0.1' }],
+    fetchFn: async () => ({
+      status: 302,
+      headers: new Headers({ location: 'http://internal-rebind.example/secret' }),
+      body: { cancel: async () => {} }
+    })
+  }), /could not be verified as a public host/i);
+
+  // 4. Oversized response rejection (HTTP 413)
+  await assert.rejects(() => safeFetchPublicPage('https://huge-site.example/', {
+    checkRobots: false,
+    maxBytes: 2048,
+    lookupFn: async () => [{ address: '93.184.216.34' }],
+    fetchFn: async () => ({
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/html', 'content-length': '9999999' }),
+      body: { cancel: async () => {} }
+    })
+  }), /exceeded maximum allowed size/i);
 });

@@ -3628,23 +3628,78 @@ async function openRecurringDiscovery() {
   catch (error) { content.replaceChildren(create('p', error.message)); }
 }
 
+let discoverTelemetry = null;
+function renderDiscoverTelemetryStrip() {
+  const el = $('#discover-telemetry-strip');
+  if (!el) return;
+  if (!discoverTelemetry) {
+    el.hidden = true;
+    return;
+  }
+  const t = discoverTelemetry;
+  const providersText = Array.isArray(t.providersUsed) && t.providersUsed.length ? t.providersUsed.join(', ') : 'Routing…';
+  el.hidden = false;
+  el.replaceChildren(
+    ...[
+      ['Queries', t.queriesGenerated || 0],
+      ['Providers', providersText],
+      ['Discovered', t.websitesDiscovered || results.length],
+      ['Inspected', t.websitesInspected || 0],
+      ['Platforms', t.platformsDetected || 0],
+      ['Verified', t.businessesVerified || 0],
+      ['Dupes Removed', t.duplicatesRemoved || 0],
+      ['Skipped/Err', t.errorsSkipped || 0]
+    ].map(([k, v]) => {
+      const pill = create('span', '', 'telemetry-pill');
+      pill.append(create('small', k), create('strong', String(v)));
+      return pill;
+    })
+  );
+}
+
 /* ---------------- FIND BUSINESSES (Figma Table + Pagination) ---------------- */
 function getVisibleSearchResults() {
+  let list = results;
   const mode = $('#results-filter')?.value || '';
-  if (mode === 'shopify') return results.filter(item => item.platform === 'Shopify');
-  if (mode === 'ecommerce') return results.filter(item => item.platform && item.platform !== 'Custom / Website' && item.platform !== 'Reddit Lead' || item.targetPlatform);
-  if (mode === 'rented_platform') {
-    return results.filter(item => ['link_in_bio', 'directory', 'social_only'].includes(item.channelMeta?.channel) || classifyRentedOrIntermediaryUrl(item.website).isIntermediary);
+  if (mode === 'shopify') list = list.filter(item => item.platform === 'Shopify' || (item.detectedPlatforms || []).some(p => p.id === 'shopify'));
+  else if (mode === 'ecommerce') list = list.filter(item => (item.platform && item.platform !== 'Custom / Website' && item.platform !== 'Reddit Lead') || item.targetPlatform || (item.detectedPlatforms || []).length > 0);
+  else if (mode === 'rented_platform') {
+    list = list.filter(item => ['link_in_bio', 'directory', 'social_only'].includes(item.channelMeta?.channel) || classifyRentedOrIntermediaryUrl(item.website).isIntermediary);
+  } else if (mode === 'new_domains') {
+    list = list.filter(item => ['new_domain', 'launch'].includes(item.channelMeta?.channel));
+  } else if (mode === 'reddit') {
+    list = list.filter(item => Boolean(item.redditMeta) || item.platform === 'Reddit Lead' || ['job_board', 'ad_funnel'].includes(item.channelMeta?.channel));
+  } else if (mode === 'low') list = list.filter(item => (item.searchRank || 0) >= 21 || (item.searchPage || 0) >= 3);
+  else if (mode === 'ultra_low') list = list.filter(item => (item.searchRank || 0) >= 81 || (item.searchPage || 0) >= 9);
+
+  const platFilter = ($('#results-platform-filter')?.value || '').trim().toLowerCase();
+  if (platFilter) {
+    list = list.filter(item =>
+      (Array.isArray(item.detectedPlatforms) && item.detectedPlatforms.some(p => p.id === platFilter)) ||
+      String(item.platform || '').toLowerCase().replace(/[^a-z0-9]+/g, '_').includes(platFilter) ||
+      (Array.isArray(item.techStack) && item.techStack.some(t => String(t).toLowerCase().replace(/[^a-z0-9]+/g, '_').includes(platFilter)))
+    );
   }
-  if (mode === 'new_domains') {
-    return results.filter(item => ['new_domain', 'launch'].includes(item.channelMeta?.channel));
+
+  const minConf = Number($('#results-confidence-filter')?.value || 0);
+  if (minConf > 0) {
+    list = list.filter(item => {
+      const top = Math.max(
+        Number(item.platformConfidenceScore) || 0,
+        ...(Array.isArray(item.detectedPlatforms) ? item.detectedPlatforms.map(p => Number(p.confidence) || 0) : [])
+      );
+      return top >= minConf;
+    });
   }
-  if (mode === 'reddit') {
-    return results.filter(item => Boolean(item.redditMeta) || item.platform === 'Reddit Lead' || ['job_board', 'ad_funnel'].includes(item.channelMeta?.channel));
+
+  const contactFilter = $('#results-contact-filter')?.value || '';
+  if (contactFilter === 'has_email') list = list.filter(item => Boolean(item.email));
+  else if (contactFilter === 'has_phone') list = list.filter(item => Boolean(item.phone));
+  else if (contactFilter === 'has_pages') {
+    list = list.filter(item => ((item.detectedLandingPages?.length || 0) + (item.detectedNewsletterPages?.length || 0)) > 0);
   }
-  if (mode === 'low') return results.filter(item => (item.searchRank || 0) >= 21 || (item.searchPage || 0) >= 3);
-  if (mode === 'ultra_low') return results.filter(item => (item.searchRank || 0) >= 81 || (item.searchPage || 0) >= 9);
-  return results;
+
+  return list;
 }
 
 function saveDiscoverySession() {
@@ -3784,6 +3839,11 @@ function clearSearchResults() {
   resultsPage = 1;
   activeSearchFolder = '';
   if ($('#results-filter')) $('#results-filter').value = '';
+  if ($('#results-platform-filter')) $('#results-platform-filter').value = '';
+  if ($('#results-confidence-filter')) $('#results-confidence-filter').value = '0';
+  if ($('#results-contact-filter')) $('#results-contact-filter').value = '';
+  discoverTelemetry = null;
+  renderDiscoverTelemetryStrip();
   if (currentUser?.id) {
     try { localStorage.removeItem(userDiscoveryKey(currentUser.id)); } catch {}
   }
@@ -3848,22 +3908,52 @@ function renderResults() {
     tdBiz.append(bizBox);
 
     const tdInd = create('td');
-    tdInd.append(create('div', item.industry || 'Local business'));
+    tdInd.append(create('div', item.industry || 'Business'));
     const badges = create('div', '', 'actions');
+    if (Array.isArray(item.detectedPlatforms) && item.detectedPlatforms.length) {
+      for (const plat of item.detectedPlatforms.slice(0, 4)) {
+        const tone = plat.confidence >= 90 ? 'pill' : plat.confidence >= 75 ? 'pill' : 'pill wait';
+        const roleTag = plat.usageRole === 'embedded_form' ? ' · Form' : plat.usageRole === 'tracking_script' ? ' · Script' : plat.isCustomDomain ? ' · Custom' : '';
+        badges.append(create('span', `${plat.name} ${plat.confidence}%${roleTag}`, `${tone} platform-conf-pill`));
+      }
+    } else if (item.platform && item.platform !== 'Custom / Website') {
+      badges.append(create('span', item.platform, 'pill'));
+    } else if (item.targetPlatform) {
+      badges.append(create('span', item.targetPlatform, 'pill neutral'));
+    }
+    if (item.verificationStatus && item.verificationStatus !== 'unverified') {
+      const vLabel = item.verificationStatus === 'strongly_verified' ? 'Strongly Verified' : item.verificationStatus === 'verified' ? 'Verified' : 'Possible';
+      badges.append(create('span', vLabel, item.verificationStatus === 'possible' ? 'pill wait' : 'verify-pill verified'));
+    }
+    if (Array.isArray(item.pageTypes) && item.pageTypes.length) {
+      const primaryType = item.pageTypes.find(t => t !== 'main_website') || item.pageTypes[0];
+      if (primaryType) badges.append(create('span', primaryType.replace(/_/g, ' '), 'pill neutral'));
+    }
     if (item.searchRank) badges.append(create('span', `Rank #${item.searchRank}`, item.searchRank >= 21 ? 'pill wait' : 'pill neutral'));
     if (item.redditMeta?.intentType) badges.append(create('span', item.redditMeta.intentType, 'pill'));
-    if (item.redditMeta?.budgetHint) badges.append(create('span', item.redditMeta.budgetHint, 'pill neutral'));
-    if (item.platform && item.platform !== 'Custom / Website') badges.append(create('span', item.platform, 'pill'));
-    else if (item.targetPlatform) badges.append(create('span', item.targetPlatform, 'pill neutral'));
     if (item.discoveryProvider) badges.append(create('span', item.discoveryProvider, 'pill neutral'));
     tdInd.append(badges);
 
-    const tdLoc = create('td', [item.city, item.address].filter(Boolean).join(' · ') || '—');
+    const locText = [item.registeredLocation || item.city || item.state, item.country, item.address].filter(Boolean).join(' · ') || '—';
+    const tdLoc = create('td');
+    tdLoc.append(create('div', locText));
+    if (item.locationConfidence) {
+      tdLoc.append(create('small', `Location confidence ${item.locationConfidence}%`, 'small'));
+    }
 
     const tdWeb = create('td');
     if (item.website) tdWeb.append(website(item.website, item.website.replace(/^https?:\/\/(www\.)?/, '').slice(0, 34)));
     else if (item.redditMeta?.permalink) tdWeb.append(website(item.redditMeta.permalink, `reddit.com/r/${item.redditMeta.subreddit}`));
     else tdWeb.append(create('span', 'No website', 'small'));
+    const extraPages = [...(item.detectedLandingPages || []), ...(item.detectedNewsletterPages || [])].slice(0, 2);
+    if (extraPages.length) {
+      const lpRow = create('div', '', 'actions');
+      for (const lp of extraPages) {
+        const lLink = website(lp, lp.replace(/^https?:\/\/(www\.)?/, '').slice(0, 26));
+        if (lLink) lpRow.append(lLink);
+      }
+      tdWeb.append(lpRow);
+    }
     const emailRow = create('div');
     if (item.email) emailRow.append(create('span', item.email, 'pill'));
     else if (item.scanning) emailRow.append(create('span', 'Scanning…', 'pill wait'));
@@ -9158,12 +9248,22 @@ $('#search').onsubmit = async event => {
   if (searchController) searchController.abort();
   searchController = new AbortController();
   const generation = ++searchGeneration;
-  const cityVal = String(formData.get('city') || '').trim() || 'Online';
+  const countryVal = String(formData.get('country') || '').trim();
+  const stateOrCityVal = String(formData.get('city') || '').trim() || 'Online';
+  const cityVal = countryVal && !/^(online|global)/i.test(countryVal) && !stateOrCityVal.toLowerCase().includes(countryVal.toLowerCase())
+    ? `${stateOrCityVal}, ${countryVal}`
+    : stateOrCityVal;
   const previousResults = results.slice();
   const previousFolder = activeSearchFolder;
   const previousPage = resultsPage;
   activeSearchFolder = buildSearchFolderName(industryVal, cityVal, chosenMode, 'all', '');
   activeWorkers = 0; results = []; resultsPage = 1; streamActive = true;
+  discoverTelemetry = {
+    queriesGenerated: 0, providersUsed: [], websitesDiscovered: 0,
+    websitesInspected: 0, platformsDetected: 0, businessesVerified: 0,
+    duplicatesRemoved: 0, errorsSkipped: 0
+  };
+  renderDiscoverTelemetryStrip();
   currentScrapeStep = getUserTierLevel() >= 3
     ? 'Launching Non-Stop 35s Multi-Stage Relay across all unlocked channels…'
     : 'Connecting to Non-Stop Multi-Stage Local & Web relay…';
@@ -9195,6 +9295,8 @@ $('#search').onsubmit = async event => {
         body: JSON.stringify({
           stream: '1',
           industry: industryVal,
+          country: countryVal,
+          state: stateOrCityVal,
           city: cityVal,
           rankMode: chosenMode,
           sourceType: 'all',
@@ -9244,6 +9346,15 @@ $('#search').onsubmit = async event => {
           if (msg.relayToken) relayToken = msg.relayToken;
           if (msg.totalStages) totalStages = msg.totalStages;
           unexpectedDropRetries = 0;
+        } else if (msg.type === 'telemetry' && msg.telemetry) {
+          discoverTelemetry = msg.telemetry;
+          renderDiscoverTelemetryStrip();
+        } else if (msg.type === 'business_update' && msg.item) {
+          const idx = results.findIndex(x => x.id === msg.item.id || (x.website && x.website === msg.item.website));
+          if (idx >= 0) {
+            results[idx] = { ...results[idx], ...msg.item };
+            renderResults();
+          }
         } else if (msg.type === 'business' && msg.item) {
           seenIdsSet.add(msg.item.id);
           const dKey = normalizeClientDomainKey(msg.item.website);
@@ -9430,6 +9541,13 @@ $('#results-filter').onchange = () => {
   renderResults();
   scheduleDiscoveryPersist(true);
 };
+for (const sel of ['#results-platform-filter', '#results-confidence-filter', '#results-contact-filter']) {
+  const el = $(sel);
+  if (el) el.onchange = () => {
+    resultsPage = 1;
+    renderResults();
+  };
+}
 
 function setMobileNav(open) {
   document.body.classList.toggle('nav-open', open);
