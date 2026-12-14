@@ -3527,7 +3527,7 @@ async function renderAgentStudio() {
   const title = create('h1', 'Agent Studio');
   title.id = 'agents-title';
   const headingCopy = create('div', '', 'stack');
-  headingCopy.append(title, create('p', 'Run a background investigation that combines business research, website audit, market signals, competitors, strategy, and an evidence-linked email draft.', 'small'));
+  headingCopy.append(title, create('p', 'Investigations advance automatically while this page is open. For offline progress, schedule GET /api/cron/agents every five minutes with the CRON_SECRET authorization header. Runs combine business research, website audit, market signals, competitors, strategy, and an evidence-linked email draft.', 'small'));
   header.append(headingCopy);
   const status = create('p', 'Loading investigations…', 'small');
   status.setAttribute('role', 'status');
@@ -3560,7 +3560,7 @@ async function renderAgentStudio() {
       const result = await api('/api/agents/runs', payload);
       selectedAgentRunId = result.run.id;
       await load();
-      status.textContent = 'Investigation started. Agent Studio will keep progressing while this page is open; the scheduled worker can continue it while you are offline.';
+      status.textContent = 'Investigation started. It advances automatically while this page is open; configure the agents cron worker above to continue while you are offline.';
     } catch (error) {
       status.textContent = error.message;
       report(error.message, true);
