@@ -62,6 +62,9 @@ const defaultResearchConfig = {
   retryBackoffMinutes: 15,
   defaultExcludeTerms: ''
 };
+const defaultAgentConfig = {
+  defaultMode: 'deep', includeCompetitors: true, dailyRunLimit: 10, maxRetries: 3, pauseNewRuns: false
+};
 
 let currentUser = null;
 let leads = [];
@@ -74,6 +77,7 @@ let settings = {
   autoEnrichDiscovery: false,
   defaultFollowUpDays: 4,
   researchConfig: { ...defaultResearchConfig },
+  agentConfig: { ...defaultAgentConfig },
   researchBatches: [],
   templates: defaultTemplates
 };
@@ -2163,6 +2167,8 @@ let researchProgressStageFilter = 'all';
 let researchAttentionCategoryFilter = 'all';
 let selectedResearchBatchId = '';
 let researchPollTimer;
+let selectedAgentRunId = '';
+let agentPollTimer;
 
 function getSavedLeadFoldersSummary() {
   const folderMap = new Map();
@@ -2595,38 +2601,6 @@ async function renderResearchQueue() {
       );
     }
     addQueuePanel.append(singleForm);
-
-    // 3c. Quick Schedule & Daily Limit Card in Sidebar
-    const scheduleForm = create('form', '', 'surface research-settings stack');
-    const runTime = field('Daily run time', 'runTime', (config.runTime || '11:00').slice(0, 5), { type: 'time', required: true });
-    const zone = field('Time zone', 'timeZone', config.timeZone || 'Africa/Lagos', { required: true, maxLength: 80 });
-    const zones = create('datalist');
-    zones.id = 'research-time-zones';
-    for (const value of [...new Set(['Africa/Lagos', 'UTC', ...(Intl.supportedValuesOf?.('timeZone') || [])])]) {
-      zones.append(new Option(value, value));
-    }
-    zone.lastChild.setAttribute('list', zones.id);
-    const dailyLimitField = field('Daily research limit (businesses/day)', 'dailyLimit', String(config.dailyLimit || 20), { type: 'number', required: true });
-    dailyLimitField.lastChild.min = '1';
-    dailyLimitField.lastChild.max = '500';
-    const defaultModeField = selectField('Default mode', 'defaultMode', {
-      standard: 'Standard Research',
-      deep: 'Deep Research (Multi-run)'
-    }, config.defaultMode || 'standard');
-    const saveSchedule = create('button', 'Save schedule & limit');
-    scheduleForm.append(create('h2', 'Schedule & daily limit'), runTime, zone, zones, dailyLimitField, defaultModeField, saveSchedule);
-    if (schedule.last_run_on) scheduleForm.append(create('p', `Last active day: ${schedule.last_run_on}`, 'small'));
-    scheduleForm.onsubmit = async event => {
-      event.preventDefault();
-      const values = Object.fromEntries(new FormData(scheduleForm));
-      await update({
-        action: 'save_config',
-        runTime: values.runTime,
-        timeZone: values.timeZone.trim(),
-        dailyLimit: Number(values.dailyLimit) || 20,
-        defaultMode: values.defaultMode
-      }, saveSchedule, 'Schedule and daily research limit saved.');
-    };
 
     // 4. Main Multi-View Feed
     const feed = create('section', '', 'surface research-feed');
@@ -3516,7 +3490,7 @@ async function renderResearchQueue() {
 
     feed.append(viewTabs, toolbar, subBar, list);
     const tools = create('div', '', 'research-sidebar');
-    tools.append(addQueuePanel, scheduleForm);
+    tools.append(addQueuePanel);
     const columns = create('div', '', 'research-columns');
     columns.append(feed, tools);
     content.replaceChildren(metrics, capBar, columns);
@@ -3530,6 +3504,238 @@ async function renderResearchQueue() {
   }
   researchPollTimer = setInterval(() => {
     if (canPoll()) render(true).catch(() => {});
+  }, 15000);
+  await load();
+}
+
+async function renderAgentStudio() {
+  const page = $('#agents-content');
+  if (!page || !currentUser) return;
+  clearInterval(agentPollTimer);
+  const ownerId = currentUser.id;
+  const shell = create('div', '', 'agent-studio');
+  const header = create('header', '', 'agent-studio-header');
+  const title = create('h1', 'Agent Studio');
+  title.id = 'agents-title';
+  const headingCopy = create('div', '', 'stack');
+  headingCopy.append(title, create('p', 'Run a background investigation that combines business research, website audit, market signals, competitors, strategy, and an evidence-linked email draft.', 'small'));
+  header.append(headingCopy);
+  const status = create('p', 'Loading investigations…', 'small');
+  status.setAttribute('role', 'status');
+
+  const launchCard = create('section', '', 'surface card-pad stack agent-launch-card');
+  launchCard.append(create('h2', 'Start an investigation'), create('p', 'Choose a saved lead or enter a public business website. Each run is saved and can resume through the background worker.', 'small'));
+  const leadOptions = { '': 'Enter a business below' };
+  for (const lead of leads) leadOptions[lead.id] = [lead.name, lead.city].filter(Boolean).join(' · ');
+  const leadSelect = selectField('Saved lead (optional)', 'leadId', leadOptions);
+  const nameField = field('Business name', 'name', '', { placeholder: 'e.g. Northstar Dental Studio', maxLength: 180 });
+  const urlField = field('Business website', 'website', '', { type: 'url', placeholder: 'https://business.example', maxLength: 2000 });
+  const locGrid = create('div', '', 'grid-2');
+  const cityField = field('City / region', 'city', '', { maxLength: 100 });
+  const industryField = field('Industry', 'industry', '', { maxLength: 120 });
+  locGrid.append(cityField, industryField);
+  const customGrid = create('div', '', 'grid-2');
+  customGrid.append(nameField, urlField);
+  const launchButton = btnWithIcon('sparkles', 'Start full investigation', async ev => {
+    launchButton.disabled = true;
+    status.textContent = 'Creating your saved run…';
+    try {
+      const payload = leadSelect.lastChild.value
+        ? { action: 'start', leadId: leadSelect.lastChild.value }
+        : { action: 'start', business: {
+            name: nameField.lastChild.value.trim(), website: urlField.lastChild.value.trim(),
+            city: cityField.lastChild.value.trim(), industry: industryField.lastChild.value.trim()
+          } };
+      const result = await api('/api/agents/runs', payload);
+      selectedAgentRunId = result.run.id;
+      await load();
+      status.textContent = 'Investigation queued. The scheduled worker will keep progressing while you are offline.';
+    } catch (error) {
+      status.textContent = error.message;
+      report(error.message, true);
+    } finally {
+      launchButton.disabled = false;
+    }
+  });
+  launchButton.type = 'button';
+  leadSelect.lastChild.onchange = () => {
+    const selected = leads.find(lead => lead.id === leadSelect.lastChild.value);
+    if (selected) {
+      nameField.lastChild.value = selected.name || '';
+      urlField.lastChild.value = selected.website || '';
+      cityField.lastChild.value = selected.city || '';
+      industryField.lastChild.value = selected.industry || '';
+    }
+  };
+  launchCard.append(leadSelect, customGrid, locGrid, launchButton);
+
+  const body = create('div', '', 'agent-studio-grid');
+  const historyCard = create('section', '', 'surface card-pad stack agent-history');
+  historyCard.append(create('h2', 'Investigation history'));
+  const detailCard = create('section', '', 'surface card-pad stack agent-run-detail');
+  detailCard.append(create('p', 'Select an investigation or start a new one.', 'small'));
+  body.append(historyCard, detailCard);
+  shell.append(header, launchCard, status, body);
+  page.replaceChildren(shell);
+
+  function fmtDate(value) {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? '—' : new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(date);
+  }
+
+  async function showRun(runId) {
+    selectedAgentRunId = runId;
+    try {
+      const info = await api(`/api/agents/runs/${encodeURIComponent(runId)}`);
+      if (!detailCard.isConnected || currentUser?.id !== ownerId) return;
+      const { run, tasks = [], activity = [], dossier, opportunities = [], draft } = info;
+      const titleRow = create('div', '', 'agent-detail-title');
+      const detailTitle = create('div', '', 'stack');
+      detailTitle.append(create('h2', run.business?.name || 'Business investigation'), create('p', `${run.business?.industry || 'Business'}${run.business?.city ? ` · ${run.business.city}` : ''} · Started ${fmtDate(run.created_at)}`, 'small'));
+      titleRow.append(detailTitle);
+      titleRow.append(create('span', run.status, `pill agent-status-${run.status}`));
+      const progress = create('div', '', 'agent-progress-track');
+      const progressFill = create('div', '', 'agent-progress-fill');
+      progressFill.style.width = `${tasks.length ? Math.round(tasks.filter(task => task.status === 'complete').length / tasks.length * 100) : 0}%`;
+      progress.append(progressFill);
+      const taskList = create('ol', '', 'agent-task-list');
+      for (const task of tasks) {
+        const row = create('li', '', `agent-task agent-task-${task.status}`);
+        const label = info.agents?.[task.agent_key]?.label || task.agent_key.replaceAll('_', ' ');
+        row.append(create('span', label), create('span', task.status));
+        if (task.last_error) row.append(create('small', task.last_error, 'small'));
+        taskList.append(row);
+      }
+      const acts = create('div', '', 'actions agent-run-actions');
+      acts.append(
+        button('Advance one step now', async ev => {
+          ev.currentTarget.disabled = true;
+          try { await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'advance' }); await load(); }
+          catch (error) { status.textContent = error.message; }
+          finally { ev.currentTarget.disabled = false; }
+        }, 'btn-soft'),
+        ...(run.status === 'failed' ? [button('Retry failed steps', async ev => {
+          ev.currentTarget.disabled = true;
+          try { await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'retry_failed' }); await load(); }
+          catch (error) { status.textContent = error.message; }
+          finally { ev.currentTarget.disabled = false; }
+        }, 'btn-soft')] : []),
+        ...(run.status === 'queued' || run.status === 'running' ? [button('Cancel run', async ev => {
+          ev.currentTarget.disabled = true;
+          try { await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'cancel' }); await load(); }
+          catch (error) { status.textContent = error.message; }
+        }, true)] : [])
+      );
+
+      const activityBox = create('div', '', 'agent-activity-list');
+      activityBox.append(create('h3', 'Agent activity'));
+      for (const item of activity.slice(-20).reverse()) {
+        const line = create('div', '', 'agent-activity-item');
+        line.append(create('span', item.message || item.event_type), create('small', fmtDate(item.created_at), 'small'));
+        activityBox.append(line);
+      }
+
+      const sections = [];
+      if (dossier) {
+        const summary = create('section', '', 'agent-result-section stack');
+        summary.append(create('h3', 'Business intelligence dossier'), create('p', dossier.research?.summary || 'Research completed.'));
+        if (dossier.audit?.auditReport?.overallScore !== undefined) summary.append(create('p', `Website health ${dossier.audit.auditReport.overallScore}/100 · ${dossier.audit.auditReport.findings?.length || 0} findings`, 'small'));
+        if (dossier.marketing?.gaps?.length) summary.append(create('p', `Marketing signals: ${dossier.marketing.gaps.slice(0, 4).join(' · ')}`, 'small'));
+        sections.push(summary);
+      }
+      if (opportunities.length) {
+        const opportunityBox = create('section', '', 'agent-result-section stack');
+        opportunityBox.append(create('h3', 'Commercial opportunities'));
+        for (const item of opportunities.slice(0, 12)) {
+          const opportunity = item.opportunity || item;
+          const row = create('article', '', 'agent-opportunity');
+          row.append(create('strong', opportunity.title || 'Opportunity'), create('p', opportunity.problem || opportunity.evidence || '', 'small'), create('p', opportunity.solution || '', 'small'));
+          opportunityBox.append(row);
+        }
+        sections.push(opportunityBox);
+      }
+      if (draft) {
+        const draftRow = draft.outreach_drafts || draft;
+        const outreachBox = create('section', '', 'agent-result-section stack');
+        outreachBox.append(create('h3', 'Personalized email · approval required'));
+        const toField = field('Recipient', 'to', draftRow.recipient || '', { type: 'email', required: true });
+        const subjectInput = field('Subject', 'subject', draftRow.subject || '', { required: true, maxLength: 150 });
+        const bodyInput = field('Message', 'body', draftRow.body || '', { type: 'textarea', required: true });
+        bodyInput.lastChild.rows = 7;
+        const sendStatus = create('p', '', 'small');
+        const sendActs = create('div', '', 'actions');
+        sendActs.append(
+          button('Save draft edits', async ev => {
+            ev.currentTarget.disabled = true;
+            try {
+              await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, {
+                action: 'save_draft', to: toField.lastChild.value, subject: subjectInput.lastChild.value, body: bodyInput.lastChild.value
+              });
+              sendStatus.textContent = 'Draft saved and available in Research Queue → Drafts to review.';
+              await load();
+            } catch (error) { sendStatus.textContent = error.message; }
+            finally { ev.currentTarget.disabled = false; }
+          }, 'btn-soft'),
+          ...(draftRow.status !== 'sent' && account.mailbox ? [button('Send via Gmail', async ev => {
+            ev.currentTarget.disabled = true;
+            sendStatus.textContent = 'Sending the email you approved…';
+            try {
+              await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, {
+                action: 'save_draft', to: toField.lastChild.value, subject: subjectInput.lastChild.value, body: bodyInput.lastChild.value
+              });
+              await workspaceWrite;
+              const researchFingerprint = info.tasks.find(task => task.task_key === 'business_research')?.output?.fingerprint;
+              if (!researchFingerprint) throw new Error('This investigation has no sendable Research Queue draft.');
+              const sent = await api('/api/send', {
+                to: toField.lastChild.value.trim(), subject: subjectInput.lastChild.value.trim(), body: bodyInput.lastChild.value.trim(),
+                leadId: run.business.id, researchFingerprint,
+                attachments: [], requestId: `agent-${run.id}`
+              });
+              const lead = leads.find(item => item.id === run.business.id);
+              if (lead) {
+                lead.threads ||= [];
+                if (!lead.threads.some(thread => thread.id === sent.threadId)) lead.threads.push({ id: sent.threadId, mailbox: account.mailbox, subject: subjectInput.lastChild.value.trim(), time: Date.now(), to: toField.lastChild.value.trim() });
+                persist();
+              }
+              sendStatus.textContent = `Sent to ${toField.lastChild.value.trim()}.`;
+              await load();
+            } catch (error) { sendStatus.textContent = error.message; }
+            finally { ev.currentTarget.disabled = false; }
+          })] : [])
+        );
+        outreachBox.append(toField, subjectInput, bodyInput, sendActs, sendStatus);
+        if (draftRow.status === 'sent') outreachBox.append(create('p', 'Gmail confirmed this message was sent.', 'small'));
+        sections.push(outreachBox);
+      }
+
+      detailCard.replaceChildren(titleRow, progress, taskList, acts, ...sections, activityBox);
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  }
+
+  async function load() {
+    try {
+      const payload = await api('/api/agents/runs');
+      if (!shell.isConnected || currentUser?.id !== ownerId) return;
+      const runs = payload.runs || [];
+      historyCard.replaceChildren(create('h2', 'Investigation history'));
+      if (!runs.length) historyCard.append(create('p', 'Your investigation history will appear here.', 'small'));
+      for (const run of runs) {
+        const selectRun = button('', () => showRun(run.id), 'agent-history-item');
+        selectRun.append(create('strong', run.business?.name || 'Business'), create('small', `${run.status} · ${run.progress?.completed || 0}/${run.progress?.total || 0} steps · ${fmtDate(run.updated_at)}`, 'small'));
+        historyCard.append(selectRun);
+      }
+      if (selectedAgentRunId && runs.some(run => run.id === selectedAgentRunId)) await showRun(selectedAgentRunId);
+      else if (runs.length) await showRun(runs[0].id);
+      else detailCard.replaceChildren(create('p', 'Start an investigation to see the agent plan and activity here.', 'small'));
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  }
+
+  agentPollTimer = setInterval(() => {
+    if (currentUser?.id === ownerId && location.hash === '#agents' && !document.hidden && !dialog.open) load();
   }, 15000);
   await load();
 }
@@ -7795,6 +8001,7 @@ function renderSettings() {
     panel.append(personaCard, idCard, autoCard);
   } else if (settingsTab === 'research') {
     const rCfg = getResearchConfig();
+    const agentCfg = { ...defaultAgentConfig, ...(settings.agentConfig || {}) };
     const saveResearchCfg = async (patch = {}, reRender = false) => {
       const next = { ...getResearchConfig(), ...patch };
       settings.researchConfig = next;
@@ -7804,6 +8011,11 @@ function renderSettings() {
       } catch (err) {
         report(err.message, true);
       }
+      if (reRender) renderSettings();
+    };
+    const saveAgentCfg = (patch = {}, reRender = false) => {
+      settings.agentConfig = { ...agentCfg, ...patch };
+      autoSaveSettings();
       if (reRender) renderSettings();
     };
 
@@ -7971,7 +8183,33 @@ function renderSettings() {
       )
     );
 
-    panel.append(capCard, qualityCard, retryCard);
+    const agentCard = create('article', '', 'surface card-pad stack');
+    agentCard.append(cardHead(
+      'bot', 'blue', 'Agent Studio Settings',
+      'Set investigation depth, daily run capacity, competitor research, retry count, and pause new investigations.'
+    ));
+    const agentMode = selectField('Default investigation depth', 'defaultMode', {
+      deep: 'Deep research (recommended)', standard: 'Standard research'
+    }, agentCfg.defaultMode);
+    agentMode.lastChild.onchange = () => saveAgentCfg({ defaultMode: agentMode.lastChild.value }, true);
+    const agentLimit = field('Maximum new investigations per day (1–100)', 'dailyRunLimit', String(agentCfg.dailyRunLimit), { type: 'number' });
+    agentLimit.lastChild.min = '1';
+    agentLimit.lastChild.max = '100';
+    agentLimit.lastChild.onchange = () => saveAgentCfg({ dailyRunLimit: Math.max(1, Math.min(100, Math.round(Number(agentLimit.lastChild.value) || 10))) }, true);
+    const agentRetries = selectField('Maximum attempts per agent step', 'maxRetries', {
+      '1': '1 attempt', '2': '2 attempts', '3': '3 attempts', '5': '5 attempts', '8': '8 attempts'
+    }, String(agentCfg.maxRetries));
+    agentRetries.lastChild.onchange = () => saveAgentCfg({ maxRetries: Number(agentRetries.lastChild.value) || 3 }, true);
+    agentCard.append(
+      agentMode,
+      agentLimit,
+      agentRetries,
+      actionRow('Competitor research', 'Search for public competitor references and include them in the strategy dossier.', makeToggle(agentCfg.includeCompetitors, value => saveAgentCfg({ includeCompetitors: value }, true))),
+      actionRow('Pause new Agent Studio runs', 'Stops new investigations. Existing runs remain available to the background worker.', makeToggle(agentCfg.pauseNewRuns, value => saveAgentCfg({ pauseNewRuns: value }, true))),
+      actionRow('Open Agent Studio', 'Launch investigations and review completed dossiers and outreach drafts.', btnWithIcon('bot', 'Open Agent Studio', () => { location.hash = '#agents'; }, 'btn-soft'))
+    );
+
+    panel.append(capCard, qualityCard, retryCard, agentCard);
   } else if (settingsTab === 'data') {
     const scraperCard = create('article', '', 'surface card-pad');
     const tierLevel = getUserTierLevel();
@@ -10388,7 +10626,7 @@ async function renderAdminPanel(forceFetch = false) {
 
 function navigate() {
   setMobileNav(false);
-  const validPages = new Set(['dashboard', 'discover', 'leads', 'business', 'research', 'inbox', 'broadcast', 'profile', 'settings', 'admin']);
+  const validPages = new Set(['dashboard', 'discover', 'leads', 'business', 'research', 'agents', 'inbox', 'broadcast', 'profile', 'settings', 'admin']);
   const requested = location.hash.slice(1);
   let page = validPages.has(requested) ? requested : 'dashboard';
   if (page === 'admin' && !currentUser?.isAdmin) page = 'dashboard';
@@ -10402,6 +10640,8 @@ function navigate() {
   if (page === 'business') renderBusinessPage();
   if (page === 'research') renderResearchQueue();
   else clearInterval(researchPollTimer);
+  if (page === 'agents') renderAgentStudio();
+  else clearInterval(agentPollTimer);
   if (page === 'inbox') refresh();
   if (page === 'broadcast') renderBroadcast();
   if (page === 'profile') renderProfile();
@@ -10510,6 +10750,7 @@ function applyUserSession(user, serverLeads = [], serverSettings = {}, serverMai
   settings = {
     senderName: user.name || '', senderService: '', autoEnrichDiscovery: false, defaultFollowUpDays: 4,
     researchConfig: { ...defaultResearchConfig }, researchBatches: [], templates: defaultTemplates,
+    agentConfig: { ...defaultAgentConfig },
     ...cachedSettings, ...(serverSettings && typeof serverSettings === 'object' ? serverSettings : {})
   };
   settings.researchConfig = {
@@ -10517,6 +10758,7 @@ function applyUserSession(user, serverLeads = [], serverSettings = {}, serverMai
     ...(cachedSettings?.researchConfig || {}),
     ...(serverSettings?.researchConfig || {})
   };
+  settings.agentConfig = { ...defaultAgentConfig, ...(cachedSettings?.agentConfig || {}), ...(serverSettings?.agentConfig || {}) };
   if (getUserTierLevel() < 3) settings.autoEnrichDiscovery = false;
   initDiscoverControls();
   if (!Array.isArray(settings.templates) || !settings.templates.length) settings.templates = defaultTemplates;

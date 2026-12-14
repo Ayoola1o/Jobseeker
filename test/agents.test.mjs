@@ -1,0 +1,174 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { planBusinessInvestigation } from '../agents/task-planner.mjs';
+import { createSharedContext } from '../agents/shared-context.mjs';
+import { advanceAgentRun, cancelAgentRun } from '../agents/orchestrator.mjs';
+import { createGeminiAdapter } from '../agents/model-adapter.mjs';
+import { createEvidenceQaAgent, createSpecialistRegistry } from '../agents/specialist-agents.mjs';
+import { createAgentRepository } from '../agents/repository.mjs';
+
+function memoryRepository(run, initialTasks) {
+  const tasks = structuredClone(initialTasks);
+  const messages = [];
+  const activity = [];
+  return {
+    run: structuredClone(run), tasks, messages, activity,
+    async getRun() { return this.run; },
+    async listTasks() { return tasks; },
+    async listMessages() { return messages; },
+    async updateRun(_id, patch) { this.run = { ...this.run, ...patch }; return this.run; },
+    async updateTask(id, patch) {
+      const index = tasks.findIndex(task => task.id === id);
+      tasks[index] = { ...tasks[index], ...patch };
+      return tasks[index];
+    },
+    async claimTask(id, lease) {
+      const task = tasks.find(item => item.id === id);
+      if (!task || !['pending', 'retrying'].includes(task.status) && !(task.status === 'running' && Date.parse(task.lease_until) <= Date.now())) return null;
+      task.status = 'running';
+      task.attempts++;
+      task.lease_until = lease.leaseUntil;
+      return task;
+    },
+    async appendMessage(_runId, message) { messages.push(message); },
+    async appendActivity(_runId, event) { activity.push(event); }
+  };
+}
+
+const minimalRun = () => ({ id: 'run-1', user_id: 'user-1', status: 'queued', business: { name: 'Example' }, cancellation_requested: false });
+const task = (id, key, sequence, dependencies = []) => ({
+  id, run_id: 'run-1', user_id: 'user-1', task_key: key, agent_key: key,
+  sequence, dependencies, status: 'pending', attempts: 0, max_attempts: 3, available_at: new Date(0).toISOString()
+});
+
+test('agent investigation planner creates a dependency-aware, user-owned task graph', () => {
+  const { run, tasks } = planBusinessInvestigation({
+    runId: 'run-1', userId: 'user-1', business: { name: 'Example Co', website: 'https://example.com' },
+    maxAttempts: 5, now: '2026-12-14T10:00:00.000Z'
+  });
+  assert.equal(run.user_id, 'user-1');
+  assert.equal(run.status, 'queued');
+  assert.equal(tasks.length, 7);
+  assert.ok(tasks.every(item => item.user_id === 'user-1' && item.max_attempts === 5));
+  assert.deepEqual(tasks.find(item => item.task_key === 'business_strategy').dependencies,
+    ['business_research', 'website_audit', 'marketing_intelligence', 'competitor_intelligence']);
+  assert.deepEqual(tasks.find(item => item.task_key === 'quality_assurance').dependencies,
+    ['outreach', 'business_research', 'website_audit']);
+});
+
+test('shared agent context exposes completed results and durable checkpoints in task order', () => {
+  const context = createSharedContext(minimalRun(), [
+    { task_key: 'later', sequence: 2, status: 'complete', output: { ok: true } },
+    { task_key: 'active', sequence: 1, status: 'retrying', checkpoint: { page: 4 } },
+    { task_key: 'pending', sequence: 0, status: 'pending', output: { ignored: true } }
+  ], [{ agent_key: 'research', task_key: 'business_research', message_type: 'result', content: { summary: 'Saved.' } }]);
+  assert.deepEqual(context.results, { later: { ok: true } });
+  assert.deepEqual(context.checkpoints, { active: { page: 4 } });
+  assert.equal(context.messages[0].content.summary, 'Saved.');
+});
+
+test('orchestrator respects dependencies, persists outputs, and completes the run', async () => {
+  const repo = memoryRepository(minimalRun(), [task('t1', 'first', 0), task('t2', 'second', 1, ['first'])]);
+  const calls = [];
+  const registry = {
+    first: async () => { calls.push('first'); return { summary: 'One', value: 1 }; },
+    second: async ({ context }) => { calls.push('second'); assert.equal(context.results.first.value, 1); return { summary: 'Two' }; }
+  };
+  assert.equal((await advanceAgentRun({ runId: 'run-1', repository: repo, registry })).task.task_key, 'first');
+  assert.equal((await advanceAgentRun({ runId: 'run-1', repository: repo, registry })).task.task_key, 'second');
+  const done = await advanceAgentRun({ runId: 'run-1', repository: repo, registry });
+  assert.equal(done.outcome, 'complete');
+  assert.equal(repo.run.progress.completed, 2);
+  assert.deepEqual(calls, ['first', 'second']);
+  assert.equal(repo.messages.length, 2);
+});
+
+test('orchestrator checkpoints resumable work and delays its next attempt', async () => {
+  let now = 60_000;
+  const repo = memoryRepository(minimalRun(), [task('t1', 'crawl', 0)]);
+  const result = await advanceAgentRun({
+    runId: 'run-1', repository: repo, clock: () => now,
+    registry: { crawl: async () => ({ __checkpoint: true, checkpoint: { cursor: 'page-2' }, availableAt: new Date(now + 30_000).toISOString() }) }
+  });
+  assert.equal(result.outcome, 'checkpointed');
+  assert.equal(repo.tasks[0].status, 'retrying');
+  assert.deepEqual(repo.tasks[0].checkpoint, { cursor: 'page-2' });
+  const notDue = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, registry: { crawl: async () => ({ done: true }) } });
+  assert.equal(notDue.outcome, 'running');
+  assert.equal(repo.tasks[0].attempts, 1);
+  now += 30_000;
+  const resumed = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, registry: { crawl: async ({ checkpoint }) => ({ cursor: checkpoint.cursor, done: true }) } });
+  assert.equal(resumed.outcome, 'completed');
+  assert.equal(repo.tasks[0].output.cursor, 'page-2');
+});
+
+test('orchestrator retries failures with backoff and stops after the configured attempt count', async () => {
+  let now = 120_000;
+  const repo = memoryRepository(minimalRun(), [task('t1', 'flaky', 0)]);
+  let calls = 0;
+  const retry = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, registry: { flaky: async () => { calls++; throw new Error('Transient failure'); } } });
+  assert.equal(retry.outcome, 'retrying');
+  assert.equal(repo.tasks[0].available_at, new Date(now + 120_000).toISOString());
+  now += 120_000;
+  repo.tasks[0].max_attempts = 2;
+  const fail = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, registry: { flaky: async () => { calls++; throw new Error('Still failing'); } } });
+  assert.equal(fail.outcome, 'failed');
+  const final = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, registry: { flaky: async () => ({}) } });
+  assert.equal(final.outcome, 'failed');
+  assert.equal(calls, 2);
+});
+
+test('orchestrator reclaims an expired worker lease and resumes the durable task', async () => {
+  const now = 10_000_000;
+  const stale = { ...task('t1', 'resumable', 0), status: 'running', attempts: 1, lease_until: new Date(now - 1000).toISOString() };
+  const repo = memoryRepository(minimalRun(), [stale]);
+  const result = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, registry: { resumable: async () => ({ resumed: true }) } });
+  assert.equal(result.outcome, 'completed');
+  assert.equal(repo.tasks[0].attempts, 2);
+  assert.deepEqual(repo.tasks[0].output, { resumed: true });
+});
+
+test('cancellation marks a run and prevents pending task execution', async () => {
+  const repo = memoryRepository(minimalRun(), [task('t1', 'never', 0)]);
+  await cancelAgentRun('run-1', repo);
+  const result = await advanceAgentRun({ runId: 'run-1', repository: repo, registry: { never: async () => { throw new Error('should not run'); } } });
+  assert.equal(result.outcome, 'cancelled');
+  assert.equal(repo.tasks[0].status, 'cancelled');
+});
+
+test('Gemini adapter uses server API key and parses structured JSON', async () => {
+  let seen;
+  const adapter = createGeminiAdapter({
+    apiKey: 'server-secret',
+    fetchFn: async (url, init) => {
+      seen = { url, init };
+      return { ok: true, json: async () => ({ candidates: [{ content: { parts: [{ text: '{"summary":"ok"}' }] } }] }) };
+    }
+  });
+  assert.deepEqual(await adapter.generateJson({ system: 'System', prompt: 'Data' }), { summary: 'ok' });
+  assert.match(seen.url, /gemini-2\.5-flash/);
+  assert.equal(seen.init.headers['x-goog-api-key'], 'server-secret');
+  assert.equal(JSON.parse(seen.init.body).contents[0].parts[0].text, 'Data');
+});
+
+test('specialist registry requires explicit handlers and QA checks recipient and evidence references', async () => {
+  assert.throws(() => createSpecialistRegistry({}), /not configured/);
+  const qa = createEvidenceQaAgent();
+  const result = await qa({ context: { results: {
+    business_research: { sources: [{ url: 'https://example.com' }], findings: [{ statement: 'Has a booking page.' }] },
+    outreach: { draft: { to: 'owner@example.com', claims: [{ sourceIds: [0] }] } }
+  } } });
+  assert.equal(result.status, 'passed');
+  assert.equal(result.sourceCount, 1);
+});
+
+test('agent activity persistence maps event type to the database column', async () => {
+  let inserted;
+  const repository = createAgentRepository({ userId: 'user-1', rows: async (_table, _filters, method, body) => {
+    if (method === 'POST') { inserted = body; return [body]; }
+    return [];
+  }, claimTask: async () => null });
+  await repository.appendActivity('run-1', { type: 'task_completed', task_key: 'research', message: 'Done.' });
+  assert.equal(inserted.event_type, 'task_completed');
+  assert.equal(Object.hasOwn(inserted, 'type'), false);
+});

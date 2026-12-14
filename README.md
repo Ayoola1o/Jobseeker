@@ -94,9 +94,9 @@ Drafts appear for review when supported by a source excerpt and a public
 business email. Sending uses the existing Gmail composer.
 
 Apply `supabase/schema.sql` and configure `GEMINI_API_KEY`, `CRON_SECRET` and
-the Supabase service-role credentials. Set your daily time and time zone in
-**Research Queue → Daily research schedule**. The initial time is 11:00 in
-Africa/Lagos.
+the Supabase service-role credentials. Set the daily time, time zone, limits,
+research quality controls, and Agent Studio defaults in **Settings → Research & Queue**.
+The initial scheduled research time is 11:00 in Africa/Lagos.
 
 Configure a recurring scheduler with a five-minute interval (`*/5 * * * *`),
 an HTTP GET to `https://<your-production-host>/api/cron/research`, and the
@@ -109,3 +109,29 @@ the `22s` mark, it checkpoints `stage = 'evidence'`, returns `200 OK`, and
 completes the Gemini outreach draft on the next five-minute tick. Each check
 processes one due workspace's batch of up to four queued businesses per local
 calendar day at or after the time set in Job Hunta.
+
+## Agent Studio
+
+Agent Studio runs a persistent investigation pipeline for a saved lead or a public business website.
+It combines the existing business research worker, website audit, marketing signals, competitor search,
+commercial strategy, evidence-linked outreach drafting, and a quality check. Agent tasks checkpoint in
+Supabase so a later worker invocation can resume the run. Gmail sending stays behind the user's explicit
+**Send via Gmail** action.
+
+Apply `supabase/migrations/202612140001_agentic_business_intelligence.sql` to an existing database, or
+apply the full `supabase/schema.sql` to a new database. Keep the Supabase service-role key and
+`GEMINI_API_KEY` on the server only. Agent settings are in **Settings → Research & Queue**.
+
+Configure a second recurring HTTP GET job for
+`https://<your-production-host>/api/cron/agents` every five minutes with the header
+`Authorization: Bearer <CRON_SECRET>`. This worker advances up to three investigations per invocation,
+resumes saved checkpoints, and can keep working while the user is offline. Keep the existing
+`/api/cron/research` job for folder research.
+
+Agent Studio endpoints:
+
+* `POST /api/agents/runs` with `{ "action": "start", "leadId": "..." }` or a business object starts a run.
+* `GET /api/agents/runs` lists the signed-in user's runs.
+* `GET /api/agents/runs/<run-id>` returns tasks, messages, activity, evidence, audit, opportunities, dossier, and draft.
+* `POST /api/agents/runs/<run-id>` with `advance`, `cancel`, `retry_failed`, or `save_draft` performs the corresponding user action.
+* `GET /api/cron/agents` advances background tasks and requires the existing cron authorization header.
