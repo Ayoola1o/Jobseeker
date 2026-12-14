@@ -56,6 +56,7 @@ import { advanceAgentRun, cancelAgentRun } from './agents/orchestrator.mjs';
 import { createSpecialistRegistry, createEvidenceQaAgent } from './agents/specialist-agents.mjs';
 import { createModelAdapter } from './agents/model-adapter.mjs';
 import { createAgentRepository } from './agents/repository.mjs';
+import { crawlBusinessWebsite } from './agents/crawlee-site-crawler.mjs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { lookup, resolveMx, resolveCname } from 'node:dns/promises';
 import { isIP } from 'node:net';
@@ -191,7 +192,8 @@ export function createDefaultResearchConfig() {
     autoSkipContacted: true,
     maxRetries: 3,
     retryBackoffMinutes: 15,
-    defaultExcludeTerms: ''
+    defaultExcludeTerms: '',
+    websiteCrawlMaxPages: 25
   };
 }
 
@@ -218,6 +220,10 @@ export function normalizeResearchConfig(raw = {}) {
   const maxRetries = Number.isFinite(maxRetriesNum) ? Math.max(1, Math.min(10, Math.round(maxRetriesNum))) : base.maxRetries;
   const backoffNum = Number(raw.retryBackoffMinutes ?? raw.retry_backoff_minutes);
   const retryBackoffMinutes = Number.isFinite(backoffNum) ? Math.max(1, Math.min(240, Math.round(backoffNum))) : base.retryBackoffMinutes;
+  const websiteCrawlMaxPagesNum = Number(raw.websiteCrawlMaxPages ?? raw.website_crawl_max_pages);
+  const websiteCrawlMaxPages = Number.isFinite(websiteCrawlMaxPagesNum)
+    ? Math.max(5, Math.min(100, Math.round(websiteCrawlMaxPagesNum)))
+    : base.websiteCrawlMaxPages;
   const defaultMode = (raw.defaultMode || raw.default_mode) === 'deep' ? 'deep' : 'standard';
   return {
     runTime,
@@ -230,7 +236,8 @@ export function normalizeResearchConfig(raw = {}) {
     autoSkipContacted: raw.autoSkipContacted !== undefined ? Boolean(raw.autoSkipContacted) : base.autoSkipContacted,
     maxRetries,
     retryBackoffMinutes,
-    defaultExcludeTerms: String(raw.defaultExcludeTerms ?? '').trim().slice(0, 300)
+    defaultExcludeTerms: String(raw.defaultExcludeTerms ?? '').trim().slice(0, 300),
+    websiteCrawlMaxPages
   };
 }
 
@@ -4870,7 +4877,11 @@ async function discoveryRows(table, filters = {}, method = 'GET', body, prefer =
     const fallbackBody = stripOptionalColumnsFromBody(table, body);
     response = await execFetch(fallbackFilters, fallbackBody);
   }
-  if (!response.ok) fail(503, 'Recurring discovery storage is unavailable.');
+  if (!response.ok) {
+    const agentTables = new Set(['agent_runs', 'agent_tasks', 'agent_messages', 'business_evidence', 'business_audits', 'business_dossiers', 'commercial_opportunities', 'outreach_drafts', 'agent_memory', 'agent_activity']);
+    if (agentTables.has(table)) fail(503, 'Agent Studio storage is unavailable. Check Supabase, then apply supabase/migrations/20261214163742_agentic_business_intelligence.sql.');
+    fail(503, 'Recurring discovery storage is unavailable.');
+  }
   return response.status === 204 || prefer.includes('return=minimal') ? [] : response.json();
 }
 
@@ -5600,7 +5611,7 @@ async function collectResearchEvidence(business, budgetSignal, options = {}) {
       [...(prior.sources || []), ...enrichedExternal, ...ext.items.map(it => ({ ...it, pass: 2 }))]
         .reverse()
         .map(s => [s.url, s])
-    ).values()].reverse().slice(0, 20);
+    ).values()].reverse().slice(0, 40);
 
     const mergedContacts = await enrichContactsWithMx(
       [...new Map([...(prior.contacts || []), ...extraDomainContacts].map(c => [c.email.toLowerCase(), c])).values()],
@@ -5618,6 +5629,71 @@ async function collectResearchEvidence(business, budgetSignal, options = {}) {
       pagesScanned: (prior.pagesScanned || 0) + candidateFollowUps.length,
       webSearchAvailable: Boolean(prior.webSearchAvailable || ext.webSearchAvailable),
       updatedAt: new Date().toISOString()
+    };
+  }
+
+  if (mode === 'deep') {
+    if (!primary) {
+      return {
+        mode: 'deep', pass: 1, targetPasses: 2,
+        sources: prior?.sources || [], contacts: prior?.contacts || [],
+        candidateContacts: prior?.candidateContacts || [], siteSignals: prior?.siteSignals || null,
+        pagesScanned: Number(prior?.pagesScanned) || 0, crawlIncomplete: false,
+        webSearchAvailable: false, updatedAt: new Date().toISOString()
+      };
+    }
+    const crawled = await crawlBusinessWebsite({
+      website: primary.href,
+      safeFetchPublicPage,
+      isRobotsAllowed,
+      maxPages: options.maxCrawlPages || 25,
+      batchSize: options.crawlBatchSize || 16,
+      maxDurationMs: options.crawlMaxDurationMs || 6500,
+      checkpoint: prior?.crawlCheckpoint || null,
+      signal
+    });
+    const newSources = crawled.newPages.map(page => ({
+      url: page.url,
+      title: page.title || page.url,
+      content: [page.description, ...(page.headings || []), page.text].filter(Boolean).join('\n').slice(0, 4200),
+      emails: extractEmailsFromHtml(page.html, new URL(crawled.origin).hostname),
+      kind: 'website',
+      pass: 1
+    }));
+    const sources = [...new Map([...(prior?.sources || []), ...newSources].reverse().map(item => [item.url, item])).values()].reverse().slice(0, 100);
+    const rawDomainContacts = [...new Map([
+      ...(prior?.contacts || []),
+      ...newSources.flatMap(source => source.emails.map(email => ({ email, url: source.url, domainMatch: true })))
+    ].map(contact => [String(contact.email || '').toLowerCase(), contact]).filter(([email]) => email)).values()];
+    const contacts = await enrichContactsWithMx(rawDomainContacts, !crawled.hasMore);
+    const savedLeadCandidate = validEmail(business.email)
+      ? [{ email: String(business.email).toLowerCase(), url: business.website || 'saved-lead', domainMatch: false, fromSavedLead: true, isGeneric: isGenericRoleEmail(business.email) }]
+      : [];
+    const candidateContacts = [...new Map([
+      ...(prior?.candidateContacts || []), ...contacts, ...savedLeadCandidate
+    ].map(contact => [String(contact.email || '').toLowerCase(), contact]).filter(([email]) => email)).values()].slice(0, 20);
+    let siteSignals = prior?.siteSignals || null;
+    const homePage = crawled.newPages.find(page => new URL(page.url).pathname === new URL(primary.href).pathname) || crawled.newPages[0];
+    if (!siteSignals && homePage) {
+      try {
+        const tech = detectPlatformAndTech(homePage.html, homePage.url);
+        siteSignals = {
+          platform: tech?.platform || '',
+          techStack: Array.isArray(tech?.techStack) ? tech.techStack.slice(0, 12) : [],
+          socials: extractSocialsFromHtml(homePage.html)
+        };
+      } catch {}
+    }
+    return {
+      mode: 'deep', pass: 1, targetPasses: 2, sources: sources.map(({ emails: _emails, ...source }) => source),
+      contacts, candidateContacts, siteSignals,
+      pagesScanned: crawled.pages.length, crawlIncomplete: crawled.hasMore,
+      crawlPageLimit: crawled.maxPages, crawlQueueRemaining: crawled.pendingUrls.length,
+      crawlCheckpoint: crawled.hasMore ? {
+        origin: crawled.origin, pendingUrls: crawled.pendingUrls, visitedUrls: crawled.visitedUrls,
+        pages: crawled.pages, failedUrls: crawled.failedUrls, sitemapPageCount: crawled.sitemapPageCount
+      } : null,
+      webSearchAvailable: false, updatedAt: new Date().toISOString()
     };
   }
 
@@ -5962,14 +6038,16 @@ export async function runResearchJob(job, opts = {}) {
     const completedPass = evidence ? (Number(evidence.pass) || 1) : 0;
 
     if (!evidence || completedPass < targetPasses) {
-      const nextPass = completedPass + 1;
+      const crawlContinuation = jobMode === 'deep' && Boolean(evidence?.crawlIncomplete);
+      const nextPass = crawlContinuation ? 1 : completedPass + 1;
       const evBudgetMs = Math.max(2500, Math.min(9500, deadline - Date.now() - 2000));
       const collectFn = opts.collectEvidenceFn || collectResearchEvidence;
       // Preserve compatibility with 2-arg custom collectEvidenceFn mocks while passing options as 3rd arg
       evidence = await collectFn(job.business, AbortSignal.timeout(evBudgetMs), {
         mode: jobMode,
         pass: nextPass,
-        priorEvidence: evidence
+        priorEvidence: evidence,
+        maxCrawlPages: researchCfg.websiteCrawlMaxPages
       });
       if (jobMode === 'deep' && evidence && typeof evidence === 'object' && !evidence.pass) {
         evidence = { ...evidence, mode: 'deep', pass: nextPass, targetPasses: 2 };
@@ -5983,6 +6061,14 @@ export async function runResearchJob(job, opts = {}) {
       });
       if (!checkpoint.length) return { outcome: 'skipped' };
       job = checkpoint[0];
+
+      if (jobMode === 'deep' && evidence?.crawlIncomplete) {
+        await rowsFn('research_jobs', owned, 'PATCH', {
+          stage: 'evidence', lease_until: null, last_error: null,
+          next_run_at: new Date(Date.now() + 5 * 60_000).toISOString(), updated_at: new Date().toISOString()
+        });
+        return { outcome: 'deferred', stage: 'evidence', pass: nextPass, crawlPages: evidence.pagesScanned || 0 };
+      }
 
       // In Deep Research mode, after Pass 1 completes, yield cleanly so Pass 2 collects external web evidence on the next worker run
       if (jobMode === 'deep' && nextPass < targetPasses && !opts.completeAllPassesNow) {
@@ -6183,22 +6269,57 @@ function createBusinessAgentRegistry({ userId, account, workspace, repository })
         ))
       };
     },
-    async website_audit({ context }) {
+    async website_audit({ context, checkpoint }) {
       if (!context.business.website) return { summary: 'No public website was supplied.', status: 'unavailable', sources: [], report: null };
-      const inspected = await fetchWebsiteEmails(context.business.website);
-      const { html: _rawHtml, ...publicInspection } = inspected;
+      const researchConfig = normalizeResearchConfig(workspace.settings?.researchConfig);
+      const inspected = await fetchWebsiteEmails(context.business.website, {
+        deepCrawl: true,
+        maxCrawlPages: researchConfig.websiteCrawlMaxPages,
+        crawlCheckpoint: checkpoint?.crawl || null,
+        onProgress: progress => repository.appendActivity(context.runId, {
+          type: 'website_crawl_progress',
+          task_key: 'website_audit',
+          message: `Website research inspected ${progress.visited} pages of up to ${progress.maxPages}${progress.title ? `: ${progress.title}` : '.'}`,
+          details: { visited: progress.visited, maxPages: progress.maxPages, url: progress.url },
+          created_at: new Date().toISOString()
+        })
+      });
+      if (inspected.crawlReport?.hasMore && inspected.crawlCheckpoint) {
+        return {
+          __checkpoint: true,
+          checkpoint: { crawl: inspected.crawlCheckpoint },
+          availableAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+          message: `Deep website research has visited ${inspected.crawlReport.pagesVisited} pages and saved the remaining page queue.`
+        };
+      }
+      const { html: _rawHtml, crawlCheckpoint: _crawlCheckpoint, ...publicInspection } = inspected;
       const lead = { ...context.business, ...publicInspection };
-      const auditReport = inspected.auditReport || null;
-      const sources = (auditReport?.findings || []).slice(0, 30).map((finding, id) => ({
+      const auditReport = inspected.auditReport ? {
+        ...inspected.auditReport,
+        deepCrawl: inspected.crawlReport || null
+      } : null;
+      const findingSources = (auditReport?.findings || []).slice(0, 30).map((finding, id) => ({
         id,
         url: inspected.website || context.business.website,
         title: finding.title || 'Website audit finding',
         content: [finding.detail, finding.businessImpact, finding.recommendation].filter(Boolean).join(' ').slice(0, 1600),
         kind: 'website_audit'
       }));
+      const pageSources = (inspected.crawlReport?.pages || []).slice(0, 40).map((page, id) => ({
+        id: findingSources.length + id,
+        url: page.url,
+        title: page.title || new URL(page.url).pathname || 'Business website page',
+        content: [page.description, ...(page.headings || []), page.text].filter(Boolean).join('\n').slice(0, 4500),
+        kind: 'website_page'
+      }));
+      const sources = [...findingSources, ...pageSources].slice(0, 50);
       const audit = { ...publicInspection, auditReport };
       await repository.saveAudit(context.runId, String(context.business.website).toLowerCase(), audit);
-      return { summary: auditReport?.overview || `Website inspection ${inspected.inspected ? 'completed' : 'could not inspect this site'}.`, status: inspected.inspected ? 'complete' : 'unavailable', report: audit, sources, lead };
+      await repository.saveEvidence(context.runId, String(context.business.website).toLowerCase(), pageSources);
+      const crawlSummary = inspected.crawlReport
+        ? ` Deep crawl visited ${inspected.crawlReport.pagesVisited || 0} pages${inspected.crawlReport.pageLimitReached ? ' (page limit reached)' : inspected.crawlReport.timeLimitReached ? ' (worker time limit reached)' : ''}.`
+        : '';
+      return { summary: (auditReport?.overview || `Website inspection ${inspected.inspected ? 'completed' : 'could not inspect this site'}.`) + crawlSummary, status: inspected.inspected ? 'complete' : 'unavailable', report: audit, sources, lead };
     },
     async marketing_intelligence({ context }) {
       const research = context.results.business_research || {};
@@ -7199,7 +7320,7 @@ async function fetchShopifyProducts(originUrl) {
   }
 }
 
-async function fetchWebsiteEmails(websiteUrl) {
+async function fetchWebsiteEmails(websiteUrl, options = {}) {
   const base = await assertSafePublicUrl(websiteUrl);
   let homepageMeta = { status: 200, ttfbMs: 0, headers: {} };
   const fetchHtml = async (url, captureMeta = false) => {
@@ -7390,6 +7511,96 @@ async function fetchWebsiteEmails(websiteUrl) {
     }
   }
 
+  let crawlReport = null;
+  let crawlCheckpoint = null;
+  if (options.deepCrawl) {
+    try {
+      const savedCrawl = options.crawlCheckpoint || null;
+      const crawlWebsite = savedCrawl?.origin ? `${savedCrawl.origin}/` : channelResolution?.resolvedStandaloneWebsite || base.href;
+      const crawlHostname = new URL(crawlWebsite).hostname;
+      const previousExtracted = savedCrawl?.extracted || {};
+      for (const email of previousExtracted.emails || []) emails.add(email);
+      Object.assign(emailSources, previousExtracted.emailSources || {});
+      if (!phone && previousExtracted.phone) phone = previousExtracted.phone;
+      if (!phoneSource && previousExtracted.phoneSource) phoneSource = previousExtracted.phoneSource;
+      if (!contactFormSource && previousExtracted.contactFormSource) contactFormSource = previousExtracted.contactFormSource;
+      if (!contactPage && previousExtracted.contactPage) contactPage = previousExtracted.contactPage;
+      for (const [key, value] of Object.entries(previousExtracted.socials || {})) {
+        if (!socials[key] && value) socials[key] = value;
+      }
+      if (!insights.aboutSummary && previousExtracted.aboutSummary) insights.aboutSummary = previousExtracted.aboutSummary;
+      for (const heading of previousExtracted.headings || []) {
+        if (insights.headings.length < 16 && !insights.headings.includes(heading)) insights.headings.push(heading);
+      }
+      for (const technology of previousExtracted.techStack || []) {
+        if (!insights.techStack.includes(technology)) insights.techStack.push(technology);
+      }
+      Object.assign(insights.signals, Object.fromEntries(Object.entries(previousExtracted.signals || {}).map(([key, value]) => [key, Boolean(value || insights.signals[key])])));
+      const crawled = await crawlBusinessWebsite({
+        website: crawlWebsite,
+        safeFetchPublicPage,
+        isRobotsAllowed,
+        maxPages: options.maxCrawlPages || 25,
+        maxDurationMs: 10000,
+        checkpoint: savedCrawl,
+        onProgress: options.onProgress
+      });
+      for (const page of crawled.newPages) {
+        if (!crawledPages.includes(page.url)) crawledPages.push(page.url);
+        collectContactDetails(page.html, page.url);
+        for (const email of extractEmailsFromHtml(page.html, crawlHostname)) {
+          emails.add(email);
+          emailSources[email] ||= page.url;
+        }
+        const pageSocials = extractSocialsFromHtml(page.html);
+        for (const key of Object.keys(socials)) {
+          if (!socials[key] && pageSocials[key]) socials[key] = pageSocials[key];
+        }
+        const pageInsights = extractWebsiteInsights(page.html, page.url);
+        if (!insights.aboutSummary && pageInsights.aboutSummary) {
+          insights.aboutSummary = pageInsights.aboutSummary;
+        } else if (pageInsights.aboutSummary && insights.aboutSummary.length < 800 && !insights.aboutSummary.includes(pageInsights.aboutSummary)) {
+          insights.aboutSummary = (insights.aboutSummary + '\n\n' + pageInsights.aboutSummary).slice(0, 1500);
+        }
+        for (const heading of pageInsights.headings || []) {
+          if (insights.headings.length < 16 && !insights.headings.includes(heading)) insights.headings.push(heading);
+        }
+        for (const technology of pageInsights.techStack || []) {
+          if (!insights.techStack.includes(technology)) insights.techStack.push(technology);
+        }
+        insights.signals.hasBookingOrForm ||= pageInsights.signals?.hasBookingOrForm;
+        insights.signals.hasChatWidget ||= pageInsights.signals?.hasChatWidget;
+        insights.signals.hasReviewsApp ||= pageInsights.signals?.hasReviewsApp;
+        if (!contactPage && /(contact|get-in-touch|reach-us|impressum)/i.test(page.url)) contactPage = page.url;
+      }
+      crawlReport = {
+        pagesVisited: crawled.pages.length,
+        pageLimit: crawled.maxPages,
+        pageLimitReached: crawled.capReached,
+        timeLimitReached: crawled.timeLimitReached,
+        hasMore: crawled.hasMore,
+        sitemapPageCount: crawled.sitemapPageCount,
+        durationMs: crawled.durationMs,
+        failedPageCount: crawled.failedUrls.length,
+        pages: crawled.pages.map(({ html: _html, ...page }) => page)
+      };
+      crawlCheckpoint = {
+        origin: crawled.origin,
+        pendingUrls: crawled.pendingUrls,
+        visitedUrls: crawled.visitedUrls,
+        pages: crawled.pages,
+        failedUrls: crawled.failedUrls,
+        sitemapPageCount: crawled.sitemapPageCount,
+        extracted: {
+          emails: [...emails], emailSources, phone, phoneSource, contactFormSource, contactPage,
+          socials, aboutSummary: insights.aboutSummary, headings: insights.headings, techStack: insights.techStack, signals: insights.signals
+        }
+      };
+    } catch (error) {
+      crawlReport = { pagesVisited: 0, pageLimit: options.maxCrawlPages || 25, error: String(error?.message || 'Website crawl failed').slice(0, 240), pages: [] };
+    }
+  }
+
   // Passive technical, SEO, performance & security hygiene checks (robots.txt, sitemap.xml, sample link/asset status)
   const probeStatus = async targetHref => {
     try {
@@ -7522,6 +7733,8 @@ async function fetchWebsiteEmails(websiteUrl) {
       auditedAt: new Date().toISOString()
     },
     crawledPages,
+    crawlReport,
+    crawlCheckpoint,
     robotsTxtUrl: new URL('/robots.txt', base.origin).href,
     robotsTxtOk,
     sitemapXmlUrl: new URL('/sitemap.xml', base.origin).href,
@@ -7852,7 +8065,7 @@ export function buildLeadIntelligence(lead = {}, senderSettings = {}, userIssues
   }).join('\n\n');
   const extraParagraph = cleanExtra
     ? `${/[.!?]$/.test(cleanExtra) ? cleanExtra : cleanExtra + '.'}\n\n`
-    : '';
+        : '';
 
   const pitchSubject = (hasExplicitPersona
     ? `Detailed ${persona.label} audit report for ${name} (${city})`
@@ -8432,7 +8645,7 @@ export async function handleRequest(req, res) {
     }
     if (req.method === 'POST' && path === '/api/workspace') {
       if (!session.userId) fail(401, 'Sign in to save your workspace.');
-      const payload = await readJson(req, 2000000);
+      const payload = await readJson(req, 4 * 1024 * 1024);
       if (payload.userId !== session.userId) fail(409, 'The active workspace changed. Sign in again.');
       const ws = getWorkspace(session.userId);
       const previous = { leads: ws.leads, settings: ws.settings, threadOwners: { ...ws.threadOwners } };
@@ -8827,6 +9040,10 @@ export async function handleRequest(req, res) {
             mode,
             pass: Number(evidence.pass) || 1,
             targetPasses: Number(evidence.targetPasses) || (mode === 'deep' ? 2 : 1),
+            crawlIncomplete: Boolean(evidence.crawlIncomplete),
+            pagesScanned: Number(evidence.pagesScanned) || 0,
+            crawlPageLimit: Number(evidence.crawlPageLimit) || 0,
+            crawlQueueRemaining: Number(evidence.crawlQueueRemaining) || 0,
             sourceCount: Array.isArray(evidence.sources) ? evidence.sources.length : 0,
             websiteSources: Array.isArray(evidence.sources) ? evidence.sources.filter(s => s.kind === 'website').length : 0,
             externalSources: Array.isArray(evidence.sources) ? evidence.sources.filter(s => s.kind !== 'website').length : 0,

@@ -118,7 +118,13 @@ commercial strategy, evidence-linked outreach drafting, and a quality check. Age
 Supabase so a later worker invocation can resume the run. Gmail sending stays behind the user's explicit
 **Send via Gmail** action.
 
-Apply `supabase/migrations/202612140001_agentic_business_intelligence.sql` to an existing database, or
+Website audits use Crawlee to follow same-site links and sitemap entries, record page-level evidence, and
+report progress in the agent activity feed. The crawl respects `robots.txt`, rechecks public URLs and
+redirects, and uses a configurable page cap under **Settings → Research & Queue**.
+Deep Research for saved-lead folders also saves its page queue in Supabase and resumes it on later
+`/api/cron/research` worker ticks; the Research Queue shows pages visited and pages still queued.
+
+Apply `supabase/migrations/20261214163742_agentic_business_intelligence.sql` to an existing database, or
 apply the full `supabase/schema.sql` to a new database. Keep the Supabase service-role key and
 `GEMINI_API_KEY` on the server only. Agent settings are in **Settings → Research & Queue**.
 

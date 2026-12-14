@@ -73,6 +73,7 @@ export async function advanceAgentRun({ runId, repository, registry, clock = Dat
       await repository.updateTask(claimed.id, {
         status: 'retrying',
         checkpoint: output.checkpoint || {},
+        attempts: Math.max(0, claimed.attempts - 1),
         available_at: output.availableAt || new Date(clock() + 60_000).toISOString(),
         lease_until: null,
         updated_at: checkpointAt

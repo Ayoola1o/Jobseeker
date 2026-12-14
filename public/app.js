@@ -60,7 +60,8 @@ const defaultResearchConfig = {
   autoSkipContacted: true,
   maxRetries: 3,
   retryBackoffMinutes: 15,
-  defaultExcludeTerms: ''
+  defaultExcludeTerms: '',
+  websiteCrawlMaxPages: 25
 };
 const defaultAgentConfig = {
   defaultMode: 'deep', includeCompetitors: true, dailyRunLimit: 10, maxRetries: 3, pauseNewRuns: false
@@ -1294,7 +1295,7 @@ async function api(path, payload) {
   });
   const text = await response.text();
   if (response.status === 413) {
-    throw new Error('Attachment is too large for the server (max 3 MB total). Try a smaller file or image.');
+    throw new Error('This workspace save is larger than the server limit (4 MB). Remove unusually large images or research attachments, then try again.');
   }
   let data = {};
   try {
@@ -2840,10 +2841,14 @@ async function renderResearchQueue() {
           : running && job.stage === 'queued'
             ? (isDeep ? 'Collecting sources (Pass 1/2)' : 'Collecting sources')
             : running && job.stage === 'evidence'
-              ? (isDeep && evPass < 2 ? 'Collecting external sources (Pass 2/2)' : 'Writing outreach draft')
+              ? (job.evidenceMeta?.crawlIncomplete
+                  ? `Crawling business pages (${job.evidenceMeta.pagesScanned || 0}/${job.evidenceMeta.crawlPageLimit || '…'})`
+                  : isDeep && evPass < 2 ? 'Preparing external sources (Pass 2/2)' : 'Writing outreach draft')
               : running && job.stage === 'ready'
                 ? 'Sending via Gmail'
-                : (job.stage === 'evidence' && isDeep && evPass < 2
+                : (job.stage === 'evidence' && job.evidenceMeta?.crawlIncomplete
+                    ? `Website crawl queued (${job.evidenceMeta.pagesScanned || 0}/${job.evidenceMeta.crawlPageLimit || '…'})`
+                    : job.stage === 'evidence' && isDeep && evPass < 2
                     ? 'Pass 1/2 checkpointed'
                     : stageNames[job.stage]);
 
@@ -2878,7 +2883,9 @@ async function renderResearchQueue() {
         const sourceCount = job.dossier?.sourceCount ?? job.evidenceMeta?.sourceCount ?? 0;
         for (const [step, label, complete] of [
           ['queued', 'Queued', true],
-          ['evidence', isDeep ? `Sources (${Math.min(evPass, targetPasses)}/${targetPasses} runs)` : 'Sources collected', job.stage === 'evidence' || sourceCount > 0 || ['ready', 'sent'].includes(job.stage)],
+          ['evidence', job.evidenceMeta?.crawlIncomplete
+            ? `Website pages (${job.evidenceMeta.pagesScanned || 0}/${job.evidenceMeta.crawlPageLimit || '…'})`
+            : isDeep ? `Sources (${Math.min(evPass, targetPasses)}/${targetPasses} runs)` : 'Sources collected', job.stage === 'evidence' || sourceCount > 0 || ['ready', 'sent'].includes(job.stage)],
           ['ready', 'Research complete', ['ready', 'sent'].includes(job.stage)],
           ['sent', 'Email sent', job.stage === 'sent']
         ]) {
@@ -2890,7 +2897,9 @@ async function renderResearchQueue() {
 
         // Structured Telemetry Strip: Current step, Source count, Last update, Next eligible run
         const metaStrip = create('div', '', 'research-telemetry-grid');
-        const srcDetail = sourceCount > 0
+        const srcDetail = job.evidenceMeta?.crawlIncomplete
+          ? `${job.evidenceMeta.pagesScanned || 0} pages visited · ${job.evidenceMeta.crawlQueueRemaining || 0} queued`
+          : sourceCount > 0
           ? `${sourceCount} source${sourceCount === 1 ? '' : 's'}${job.dossier?.diagnostics ? ` (${job.dossier.diagnostics.websiteSourcesCount || 0} site · ${job.dossier.diagnostics.externalSourcesCount || 0} web)` : ''}`
           : (job.stage === 'queued' ? 'Pending crawl' : '0 readable sources');
         for (const [k, v] of [
@@ -3522,6 +3531,8 @@ async function renderAgentStudio() {
   header.append(headingCopy);
   const status = create('p', 'Loading investigations…', 'small');
   status.setAttribute('role', 'status');
+  let advancingAgentRun = false;
+  let lastAgentAdvanceAt = 0;
 
   const launchCard = create('section', '', 'surface card-pad stack agent-launch-card');
   launchCard.append(create('h2', 'Start an investigation'), create('p', 'Choose a saved lead or enter a public business website. Each run is saved and can resume through the background worker.', 'small'));
@@ -3549,7 +3560,7 @@ async function renderAgentStudio() {
       const result = await api('/api/agents/runs', payload);
       selectedAgentRunId = result.run.id;
       await load();
-      status.textContent = 'Investigation queued. The scheduled worker will keep progressing while you are offline.';
+      status.textContent = 'Investigation started. Agent Studio will keep progressing while this page is open; the scheduled worker can continue it while you are offline.';
     } catch (error) {
       status.textContent = error.message;
       report(error.message, true);
@@ -3583,7 +3594,33 @@ async function renderAgentStudio() {
     return Number.isNaN(date.getTime()) ? '—' : new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(date);
   }
 
-  async function showRun(runId) {
+  async function advanceVisibleRun(run, tasks) {
+    if (advancingAgentRun || !['queued', 'running'].includes(run.status) || location.hash !== '#agents' || document.hidden || dialog.open) return;
+    const completed = new Set(tasks.filter(task => task.status === 'complete').map(task => task.task_key));
+    const now = Date.now();
+    const hasRunnableTask = tasks.some(task => {
+      const readyStatus = ['pending', 'retrying'].includes(task.status) && (!task.available_at || Date.parse(task.available_at) <= now);
+      const expiredLease = task.status === 'running' && (!task.lease_until || Date.parse(task.lease_until) <= now);
+      return (readyStatus || expiredLease) && (task.dependencies || []).every(key => completed.has(key));
+    });
+    if (!hasRunnableTask || now - lastAgentAdvanceAt < 1000) return;
+
+    advancingAgentRun = true;
+    lastAgentAdvanceAt = now;
+    try {
+      await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'advance' });
+      await load(false);
+      setTimeout(() => {
+        if (currentUser?.id === ownerId && location.hash === '#agents' && !document.hidden && !dialog.open) load();
+      }, 1200);
+    } catch (error) {
+      status.textContent = `Agent step could not run: ${error.message}`;
+    } finally {
+      advancingAgentRun = false;
+    }
+  }
+
+  async function showRun(runId, autoAdvance = true) {
     selectedAgentRunId = runId;
     try {
       const info = await api(`/api/agents/runs/${encodeURIComponent(runId)}`);
@@ -3709,12 +3746,13 @@ async function renderAgentStudio() {
       }
 
       detailCard.replaceChildren(titleRow, progress, taskList, acts, ...sections, activityBox);
+      if (autoAdvance) await advanceVisibleRun(run, tasks);
     } catch (error) {
       status.textContent = error.message;
     }
   }
 
-  async function load() {
+  async function load(autoAdvance = true) {
     try {
       const payload = await api('/api/agents/runs');
       if (!shell.isConnected || currentUser?.id !== ownerId) return;
@@ -3726,8 +3764,8 @@ async function renderAgentStudio() {
         selectRun.append(create('strong', run.business?.name || 'Business'), create('small', `${run.status} · ${run.progress?.completed || 0}/${run.progress?.total || 0} steps · ${fmtDate(run.updated_at)}`, 'small'));
         historyCard.append(selectRun);
       }
-      if (selectedAgentRunId && runs.some(run => run.id === selectedAgentRunId)) await showRun(selectedAgentRunId);
-      else if (runs.length) await showRun(runs[0].id);
+      if (selectedAgentRunId && runs.some(run => run.id === selectedAgentRunId)) await showRun(selectedAgentRunId, autoAdvance);
+      else if (runs.length) await showRun(runs[0].id, autoAdvance);
       else detailCard.replaceChildren(create('p', 'Start an investigation to see the agent plan and activity here.', 'small'));
     } catch (error) {
       status.textContent = error.message;
@@ -8122,11 +8160,18 @@ function renderSettings() {
       maxLength: 300
     });
     excludeField.lastChild.onchange = () => saveResearchCfg({ defaultExcludeTerms: excludeField.lastChild.value.trim() });
+    const crawlPagesField = selectField('Maximum business website pages to crawl', 'websiteCrawlMaxPages', {
+      '10': '10 pages (quick)',
+      '25': '25 pages (recommended)',
+      '50': '50 pages (deep)',
+      '100': '100 pages (maximum)'
+    }, String(rCfg.websiteCrawlMaxPages || 25));
+    crawlPagesField.lastChild.onchange = () => saveResearchCfg({ websiteCrawlMaxPages: Number(crawlPagesField.lastChild.value) || 25 }, true);
 
     qualityCard.append(
       actionRow(
         'Default Research Mode',
-        'Deep Research collects evidence across 2 worker runs (deep internal crawl + external web/reviews/news + DNS MX check) and cites supporting pitch sources.',
+        'Deep Research continues its Crawlee website crawl across worker runs, then gathers external web/reviews/news and checks email domains before citing pitch sources.',
         modePills
       ),
       actionRow(
@@ -8143,6 +8188,11 @@ function renderSettings() {
         'Allow Generic Role Inboxes (info@, hello@, contact@)',
         'When OFF, generic role addresses are held in Needs Attention so you can verify a founder or named contact before approving outreach.',
         makeToggle(rCfg.allowGenericEmails, val => saveResearchCfg({ allowGenericEmails: val }, true))
+      ),
+      actionRow(
+        'Deep Website Crawl Limit',
+        'Crawlee follows same-site links and sitemap pages, respects robots.txt, and extracts contact details and business evidence up to this page limit.',
+        crawlPagesField.lastChild
       ),
       excludeField
     );

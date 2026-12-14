@@ -10,7 +10,10 @@
     "test": "node --test"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.15.0"
   },
-  "private": true
+  "private": true,
+  "dependencies": {
+    "crawlee": "^4.0.1"
+  }
 }
