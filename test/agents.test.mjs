@@ -6,6 +6,8 @@ import { advanceAgentRun, cancelAgentRun } from '../agents/orchestrator.mjs';
 import { createGeminiAdapter } from '../agents/model-adapter.mjs';
 import { createEvidenceQaAgent, createSpecialistRegistry } from '../agents/specialist-agents.mjs';
 import { createAgentRepository } from '../agents/repository.mjs';
+import { computeAgentStudioMetrics } from '../agents/metrics.mjs';
+import { crawlBusinessWebsite } from '../agents/crawlee-site-crawler.mjs';
 
 function memoryRepository(run, initialTasks) {
   const tasks = structuredClone(initialTasks);
@@ -171,4 +173,80 @@ test('agent activity persistence maps event type to the database column', async 
   await repository.appendActivity('run-1', { type: 'task_completed', task_key: 'research', message: 'Done.' });
   assert.equal(inserted.event_type, 'task_completed');
   assert.equal(Object.hasOwn(inserted, 'type'), false);
+});
+
+test('metrics aggregator computes success rates, reply counts, durations, anomalies, and execution logs', () => {
+  const nowMs = Date.parse('2026-12-18T12:00:00.000Z');
+  const data = computeAgentStudioMetrics({
+    nowMs,
+    runs: [
+      {
+        id: 'run-ok', status: 'complete', business_key: 'https://acme.example',
+        business: { id: 'lead-1', name: 'Acme', website: 'https://acme.example' },
+        created_at: '2026-12-18T11:50:00.000Z', started_at: '2026-12-18T11:50:00.000Z',
+        completed_at: '2026-12-18T11:51:00.000Z', updated_at: '2026-12-18T11:51:00.000Z'
+      },
+      {
+        id: 'run-fail', status: 'failed', business_key: 'https://beta.example',
+        business: { id: 'lead-2', name: 'Beta', website: 'https://beta.example' },
+        created_at: '2026-12-18T11:30:00.000Z', started_at: '2026-12-18T11:30:00.000Z',
+        completed_at: '2026-12-18T11:32:00.000Z', updated_at: '2026-12-18T11:32:00.000Z'
+      },
+      {
+        id: 'run-stalled', status: 'running', business_key: 'https://gamma.example',
+        business: { name: 'Gamma', website: 'https://gamma.example' },
+        created_at: '2026-12-18T11:00:00.000Z', updated_at: '2026-12-18T11:00:00.000Z'
+      }
+    ],
+    tasks: [
+      { id: 't1', run_id: 'run-ok', task_key: 'outreach', agent_key: 'outreach', sequence: 5, status: 'complete', attempts: 1, max_attempts: 3, created_at: '2026-12-18T11:50:20.000Z', completed_at: '2026-12-18T11:50:50.000Z' },
+      { id: 't2', run_id: 'run-fail', task_key: 'outreach', agent_key: 'outreach', sequence: 5, status: 'failed', attempts: 3, max_attempts: 3, last_error: 'Timeout', created_at: '2026-12-18T11:30:00.000Z', updated_at: '2026-12-18T11:32:00.000Z' },
+      { id: 't3', run_id: 'run-fail', task_key: 'quality_assurance', agent_key: 'quality_assurance', sequence: 6, status: 'pending', dependencies: ['outreach'], attempts: 0, max_attempts: 3 },
+      { id: 't4', run_id: 'run-stalled', task_key: 'business_research', agent_key: 'business_research', sequence: 0, status: 'running', attempts: 1, max_attempts: 3, lease_until: '2026-12-18T11:05:00.000Z' }
+    ],
+    drafts: [{ id: 'd1', run_id: 'run-ok', status: 'sent' }],
+    leads: [{ id: 'lead-1', name: 'Acme', website: 'https://acme.example', classification: 'interested', threads: [{ id: 'th-1' }] }],
+    activity: [{ id: 1, run_id: 'run-ok', task_key: 'outreach', event_type: 'task_completed', message: 'Outreach completed.', created_at: '2026-12-18T11:50:50.000Z' }],
+    messages: [{ id: 2, run_id: 'run-fail', task_key: 'outreach', agent_key: 'outreach', message_type: 'error', content: { message: 'Timeout' }, created_at: '2026-12-18T11:32:00.000Z' }]
+  });
+  assert.equal(data.summary.totalRuns, 3);
+  assert.equal(data.summary.completedRuns, 1);
+  assert.equal(data.summary.failedRuns, 1);
+  assert.equal(data.summary.activeRuns, 1);
+  assert.equal(data.summary.successRate, 50);
+  assert.equal(data.summary.avgDurationMs, 90000);
+  assert.equal(data.summary.sentCount, 1);
+  assert.equal(data.summary.replyCount, 1);
+  assert.equal(data.summary.interestedCount, 1);
+  assert.equal(data.summary.replyRate, 100);
+  assert.equal(data.summary.totalRetries, 2);
+  const outreachStats = data.agents.find(a => a.agentKey === 'outreach');
+  assert.equal(outreachStats.successRate, 50);
+  assert.equal(outreachStats.avgAttempts, 2);
+  assert.equal(outreachStats.lastError, 'Timeout');
+  assert.ok(data.anomalies.some(a => a.code === 'expired_lease'));
+  assert.ok(data.anomalies.some(a => a.code === 'blocked_dependency'));
+  assert.ok(data.anomalies.some(a => a.code === 'attempts_exhausted'));
+  assert.ok(data.anomalies.some(a => a.code === 'stalled_run'));
+  assert.equal(data.executionLogs.length, 2);
+  assert.equal(data.executionLogs[0].category, 'transition');
+  assert.equal(data.executionLogs[1].category, 'error');
+});
+
+test('crawlBusinessWebsite supplies valid response URLs for Crawlee v4 enqueueLinks', async () => {
+  const site = {
+    'https://crawl.example/': '<html><head><title>Home</title></head><body><a href="/pricing">Pricing</a></body></html>',
+    'https://crawl.example/pricing': '<html><head><title>Pricing</title></head><body><h1>Plans</h1></body></html>'
+  };
+  const result = await crawlBusinessWebsite({
+    website: 'https://crawl.example/',
+    maxPages: 5,
+    batchSize: 5,
+    safeFetchPublicPage: async url => site[url]
+      ? { url, status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, html: site[url] }
+      : { url, status: 404, headers: { 'content-type': 'text/plain' }, html: '' },
+    isRobotsAllowed: async () => true
+  });
+  assert.deepEqual(result.pages.map(p => p.title), ['Home', 'Pricing']);
+  assert.deepEqual(result.failedUrls, []);
 });

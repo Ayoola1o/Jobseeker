@@ -20,10 +20,34 @@ import {
   getActivePersonaModules,
   filterAuditFindingsForPersona
 } from './audit.mjs';
+import {
+  initGmailAuth,
+  connectGmailPopup,
+  getGmailAccessToken,
+  forgetGmailTokenOnly,
+  clearGmailToken,
+  createGoogleSignInButton
+} from './gmail-auth.mjs';
 
 const $ = selector => document.querySelector(selector);
 const dialog = $('#dialog');
 const pageSize = 20;
+
+window.gm_authFailure = () => {
+  window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+};
+const _origConsoleError = console.error;
+console.error = (...args) => {
+  _origConsoleError.apply(console, args);
+  const msg = args.map(a => String(a)).join(' ');
+  if (msg.includes('OverQuotaMapError') || msg.includes('QuotaExceededError')) {
+    window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+  }
+};
+window.addEventListener('gmp-quota-exceeded', () => {
+  const banner = $('#gmp-quota-banner');
+  if (banner) banner.hidden = false;
+});
 
 const defaultTemplates = [
   {
@@ -1290,9 +1314,13 @@ function renderPagination(container, currentPage, totalPages, totalItems, onPage
 }
 
 async function api(path, payload) {
-  const response = await fetch(path, payload === undefined ? undefined : {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
-  });
+  const gmailToken = getGmailAccessToken();
+  const headers = {};
+  if (gmailToken) headers.Authorization = `Bearer ${gmailToken}`;
+  if (payload !== undefined) headers['Content-Type'] = 'application/json';
+  const response = await fetch(path, payload === undefined
+    ? (gmailToken ? { headers } : undefined)
+    : { method: 'POST', headers, body: JSON.stringify(payload) });
   const text = await response.text();
   if (response.status === 413) {
     throw new Error('This workspace save is larger than the server limit (4 MB). Remove unusually large images or research attachments, then try again.');
@@ -1305,6 +1333,11 @@ async function api(path, payload) {
   }
   if (!response.ok) {
     const errMsg = data.error || 'Request failed.';
+    if (response.status === 401 && gmailToken && /gmail|mailbox/i.test(errMsg)) {
+      forgetGmailTokenOnly();
+      if (account) account.mailbox = null;
+      renderAccount();
+    }
     if (response.status === 429 || /limit|quota/i.test(errMsg)) {
       pushNotification({
         icon: 'barChart',
@@ -2170,6 +2203,69 @@ let selectedResearchBatchId = '';
 let researchPollTimer;
 let selectedAgentRunId = '';
 let agentPollTimer;
+let agentAdvanceTimer;
+let selectedAgentTab = 'studio';
+let selectedDiagnosticRunId = '';
+const autoSentAttemptedRunIds = new Set();
+
+function isValidOutreachEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '').trim());
+}
+
+async function sendToAgentStudio(item, triggerBtn = null) {
+  if (!item || !currentUser) return;
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    const existing = leads.find(l => l.id === item.id) || duplicate(item);
+    const payload = existing
+      ? { action: 'start', leadId: existing.id }
+      : {
+          action: 'start',
+          business: {
+            name: String(item.name || '').trim(),
+            website: String(item.website || '').trim(),
+            city: String(item.city || item.registeredLocation || '').trim(),
+            industry: String(item.industry || '').trim(),
+            address: String(item.address || '').trim(),
+            email: String(item.email || '').trim(),
+            phone: String(item.phone || '').trim(),
+            source: String(item.source || '').trim()
+          }
+        };
+    const result = await api('/api/agents/runs', payload);
+    if (!existing && result.savedLeadId) {
+      const savedCopy = {
+        ...item,
+        id: result.savedLeadId,
+        savedAt: item.savedAt || Date.now(),
+        folder: item.folder || 'Agent Studio',
+        threads: Array.isArray(item.threads) ? item.threads : [],
+        notes: item.notes || ''
+      };
+      delete savedCopy.scanning;
+      delete savedCopy.scanned;
+      leads.unshift(savedCopy);
+      persist();
+    }
+    selectedAgentRunId = result.run.id;
+    selectedAgentTab = 'studio';
+    if (dialog.open) dialog.close();
+    if (location.hash === '#agents') {
+      await renderAgentStudio();
+    } else {
+      location.hash = '#agents';
+    }
+    report(
+      result.reused
+        ? `Opened active Agent Studio investigation for ${item.name || 'this business'}.`
+        : `Sent ${item.name || 'business'} to Agent Studio. Investigation started.`
+    );
+  } catch (error) {
+    report(error.message, true);
+  } finally {
+    if (triggerBtn) triggerBtn.disabled = false;
+  }
+}
 
 function getSavedLeadFoldersSummary() {
   const folderMap = new Map();
@@ -3521,18 +3617,49 @@ async function renderAgentStudio() {
   const page = $('#agents-content');
   if (!page || !currentUser) return;
   clearInterval(agentPollTimer);
+  clearTimeout(agentAdvanceTimer);
   const ownerId = currentUser.id;
   const shell = create('div', '', 'agent-studio');
   const header = create('header', '', 'agent-studio-header');
   const title = create('h1', 'Agent Studio');
   title.id = 'agents-title';
   const headingCopy = create('div', '', 'stack');
-  headingCopy.append(title, create('p', 'Investigations advance automatically while this page is open. For offline progress, schedule GET /api/cron/agents every five minutes with the CRON_SECRET authorization header. Runs combine business research, website audit, market signals, competitors, strategy, and an evidence-linked email draft.', 'small'));
-  header.append(headingCopy);
+  headingCopy.append(title, create('p', 'Run investigations, monitor agent success rates and replies, and verify state transitions and execution logs.', 'small'));
+  const headerControls = create('div', '', 'agent-header-controls');
+  const tabBar = create('div', '', 'agent-tab-bar');
+  tabBar.setAttribute('role', 'tablist');
+  tabBar.setAttribute('aria-label', 'Agent Studio views');
+  const tabButtons = {};
+  const tabDefs = [
+    ['studio', 'Studio'],
+    ['metrics', 'Metrics'],
+    ['diagnostics', 'Diagnostics']
+  ];
+  for (const [id, label] of tabDefs) {
+    const tabBtn = document.createElement('button');
+    tabBtn.type = 'button';
+    tabBtn.className = 'agent-tab-btn';
+    tabBtn.textContent = label;
+    tabBtn.setAttribute('role', 'tab');
+    tabBtn.setAttribute('aria-selected', selectedAgentTab === id ? 'true' : 'false');
+    tabBtn.onclick = () => switchTab(id);
+    tabButtons[id] = tabBtn;
+    tabBar.append(tabBtn);
+  }
+  const refreshTabBtn = btnWithIcon('refresh', 'Refresh', () => {
+    if (selectedAgentTab === 'studio') load();
+    else loadMetrics(true);
+  }, 'secondary');
+  refreshTabBtn.type = 'button';
+  headerControls.append(tabBar, refreshTabBtn);
+  header.append(headingCopy, headerControls);
   const status = create('p', 'Loading investigations…', 'small');
   status.setAttribute('role', 'status');
   let advancingAgentRun = false;
   let lastAgentAdvanceAt = 0;
+  let latestMetrics = null;
+  let logCategoryFilter = 'all';
+  let logQueryText = '';
 
   const launchCard = create('section', '', 'surface card-pad stack agent-launch-card');
   launchCard.append(create('h2', 'Start an investigation'), create('p', 'Choose a saved lead or enter a public business website. Each run is saved and can resume through the background worker.', 'small'));
@@ -3560,7 +3687,9 @@ async function renderAgentStudio() {
       const result = await api('/api/agents/runs', payload);
       selectedAgentRunId = result.run.id;
       await load();
-      status.textContent = 'Investigation started. It advances automatically while this page is open; configure the agents cron worker above to continue while you are offline.';
+      status.textContent = result.reused
+        ? 'An active investigation already exists for this business—opened it below.'
+        : 'Investigation started. It advances automatically while this page is open; configure the agents cron worker to continue offline.';
     } catch (error) {
       status.textContent = error.message;
       report(error.message, true);
@@ -3578,7 +3707,104 @@ async function renderAgentStudio() {
       industryField.lastChild.value = selected.industry || '';
     }
   };
-  launchCard.append(leadSelect, customGrid, locGrid, launchButton);
+  const autoSendLabel = document.createElement('label');
+  autoSendLabel.className = 'agent-autosend-row';
+  const autoSendToggle = document.createElement('input');
+  autoSendToggle.type = 'checkbox';
+  autoSendToggle.checked = Boolean(settings.agentConfig?.autoSendAfterQa);
+  autoSendToggle.onchange = () => {
+    settings.agentConfig = { ...(settings.agentConfig || {}), autoSendAfterQa: autoSendToggle.checked };
+    persist();
+    report(autoSendToggle.checked
+      ? 'Auto-send enabled: verified drafts will send via Gmail while this tab stays open.'
+      : 'Auto-send disabled: all drafts will wait for your manual approval.');
+  };
+  const autoSendCopy = create('span', '', 'agent-autosend-copy');
+  autoSendCopy.append(
+    create('strong', 'Auto-send when QA passes'),
+    create('small', 'Only sends while Gmail is connected in this tab, QA status is passed, recipient is valid, and the lead has no prior outreach.')
+  );
+  autoSendLabel.append(autoSendToggle, autoSendCopy);
+  const launchActions = create('div', '', 'agent-launch-actions');
+  launchActions.append(launchButton, autoSendLabel);
+  launchCard.append(leadSelect, customGrid, locGrid, launchActions);
+
+  const searchCard = create('section', '', 'surface card-pad stack agent-search-card');
+  searchCard.append(
+    create('h2', 'Live Web Search Brief'),
+    create('p', 'Run an up-to-date Google Search grounded brief using gemini-helium for the selected lead or business above, with clickable web citations.', 'small')
+  );
+  const searchQueryField = field('Research focus (optional)', 'searchQuery', '', {
+    placeholder: 'e.g. Recent news, reviews, top local competitors, and growth signals',
+    maxLength: 600
+  });
+  const searchStatus = create('p', '', 'small');
+  searchStatus.setAttribute('role', 'status');
+  const searchOutput = create('div', '', 'stack agent-brief-output');
+  searchOutput.hidden = true;
+  const searchBtn = btnWithIcon('search', 'Run Google Search Brief', async () => {
+    searchBtn.disabled = true;
+    searchStatus.textContent = 'Searching the live web with Google Search…';
+    searchOutput.hidden = true;
+    searchOutput.replaceChildren();
+    try {
+      const payload = {
+        leadId: leadSelect.lastChild.value || '',
+        business: {
+          name: nameField.lastChild.value.trim(),
+          website: urlField.lastChild.value.trim(),
+          city: cityField.lastChild.value.trim(),
+          industry: industryField.lastChild.value.trim()
+        },
+        query: searchQueryField.lastChild.value.trim()
+      };
+      const res = await api('/api/agents/search-brief', payload);
+      const brief = res.brief || {};
+      const bodyText = create('div', '', 'agent-brief-text');
+      for (const para of String(brief.summary || '').split(/\n{2,}/)) {
+        const clean = para.trim();
+        if (clean) bodyText.append(create('p', clean));
+      }
+      searchOutput.append(bodyText);
+      if (Array.isArray(brief.searchQueries) && brief.searchQueries.length) {
+        const qWrap = create('div', '', 'agent-search-queries');
+        qWrap.append(create('small', 'Search queries used: ', 'small'));
+        for (const q of brief.searchQueries) {
+          qWrap.append(create('span', q, 'pill neutral'));
+        }
+        searchOutput.append(qWrap);
+      }
+      if (Array.isArray(brief.sources) && brief.sources.length) {
+        const sWrap = create('div', '', 'agent-search-sources stack');
+        sWrap.append(create('h3', `Sources (${brief.sources.length})`));
+        const list = create('div', '', 'agent-source-list');
+        for (const src of brief.sources) {
+          try {
+            const parsed = new URL(src.url);
+            if (!['http:', 'https:'].includes(parsed.protocol)) continue;
+            const link = document.createElement('a');
+            link.href = parsed.href;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.className = 'agent-source-link';
+            link.textContent = src.title || parsed.hostname.replace(/^www\./i, '');
+            list.append(link);
+          } catch {}
+        }
+        sWrap.append(list);
+        searchOutput.append(sWrap);
+      }
+      searchOutput.hidden = false;
+      searchStatus.textContent = `Updated brief ready · ${brief.sources?.length || 0} cited web source${brief.sources?.length === 1 ? '' : 's'}.`;
+    } catch (error) {
+      searchStatus.textContent = error.message;
+      report(error.message, true);
+    } finally {
+      searchBtn.disabled = false;
+    }
+  }, 'btn-soft');
+  searchBtn.type = 'button';
+  searchCard.append(searchQueryField, searchBtn, searchStatus, searchOutput);
 
   const body = create('div', '', 'agent-studio-grid');
   const historyCard = create('section', '', 'surface card-pad stack agent-history');
@@ -3586,7 +3812,27 @@ async function renderAgentStudio() {
   const detailCard = create('section', '', 'surface card-pad stack agent-run-detail');
   detailCard.append(create('p', 'Select an investigation or start a new one.', 'small'));
   body.append(historyCard, detailCard);
-  shell.append(header, launchCard, status, body);
+
+  const studioPanel = create('div', '', 'agent-panel-stack');
+  studioPanel.append(launchCard, searchCard, status, body);
+
+  const metricsPanel = create('section', '', 'agent-panel-stack');
+  metricsPanel.setAttribute('role', 'tabpanel');
+  metricsPanel.setAttribute('aria-label', 'Performance metrics dashboard');
+  const metricsStatus = create('p', 'Loading metrics…', 'small');
+  metricsStatus.setAttribute('role', 'status');
+  const metricsBody = create('div', '', 'agent-panel-stack');
+  metricsPanel.append(metricsStatus, metricsBody);
+
+  const diagnosticsPanel = create('section', '', 'agent-panel-stack');
+  diagnosticsPanel.setAttribute('role', 'tabpanel');
+  diagnosticsPanel.setAttribute('aria-label', 'Diagnostics and execution logs');
+  const diagnosticsStatus = create('p', 'Loading transition diagnostics…', 'small');
+  diagnosticsStatus.setAttribute('role', 'status');
+  const diagnosticsBody = create('div', '', 'agent-panel-stack');
+  diagnosticsPanel.append(diagnosticsStatus, diagnosticsBody);
+
+  shell.append(header, studioPanel, metricsPanel, diagnosticsPanel);
   page.replaceChildren(shell);
 
   function fmtDate(value) {
@@ -3594,23 +3840,427 @@ async function renderAgentStudio() {
     return Number.isNaN(date.getTime()) ? '—' : new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(date);
   }
 
+  function fmtDuration(ms) {
+    if (ms === null || ms === undefined || !Number.isFinite(Number(ms))) return '—';
+    const totalSec = Math.max(0, Math.round(Number(ms) / 1000));
+    if (totalSec < 60) return `${totalSec}s`;
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    if (mins < 60) return secs ? `${mins}m ${secs}s` : `${mins}m`;
+    const hours = Math.floor(mins / 60);
+    return `${hours}h ${mins % 60}m`;
+  }
+
+  function fmtPct(value) {
+    return value === null || value === undefined || !Number.isFinite(Number(value)) ? '—' : `${Number(value).toFixed(1).replace(/\.0$/, '')}%`;
+  }
+
+  function syncTabVisibility() {
+    for (const [id, btn] of Object.entries(tabButtons)) {
+      const active = selectedAgentTab === id;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    studioPanel.hidden = selectedAgentTab !== 'studio';
+    metricsPanel.hidden = selectedAgentTab !== 'metrics';
+    diagnosticsPanel.hidden = selectedAgentTab !== 'diagnostics';
+  }
+
+  function switchTab(id) {
+    selectedAgentTab = id;
+    syncTabVisibility();
+    if (id === 'metrics' || id === 'diagnostics') {
+      if (latestMetrics) {
+        if (id === 'metrics') renderMetricsPanel(latestMetrics);
+        else renderDiagnosticsPanel(latestMetrics);
+      }
+      loadMetrics(false);
+    }
+  }
+
+  function makeKpiCell(label, value, detail) {
+    const cell = create('div', '', 'agent-kpi-cell');
+    const lbl = create('span', label, 'agent-kpi-label');
+    const val = create('strong', String(value), 'agent-kpi-value');
+    const sub = create('span', detail, 'agent-kpi-detail');
+    cell.append(lbl, val, sub);
+    return cell;
+  }
+
+  function statusTextClass(state) {
+    const s = String(state || '').toLowerCase();
+    if (s === 'complete' || s === 'interested' || s === 'passed' || s === 'ready') return 'agent-state-ok';
+    if (s === 'failed' || s === 'error' || s === 'bounced' || s === 'declined' || s === 'unsubscribe') return 'agent-state-bad';
+    if (s === 'retrying' || s === 'running' || s === 'queued' || s === 'warn') return 'agent-state-active';
+    return 'agent-state-muted';
+  }
+
+  function renderMetricsPanel(data) {
+    const s = data?.summary || {};
+    const kpiGrid = create('section', '', 'surface agent-kpi-strip');
+    kpiGrid.append(
+      makeKpiCell('Success rate', fmtPct(s.successRate), `${s.completedRuns || 0} completed · ${s.failedRuns || 0} failed`),
+      makeKpiCell('Reply count', String(s.replyCount || 0), `${s.sentCount || 0} sent · ${fmtPct(s.replyRate)} reply rate`),
+      makeKpiCell('Average duration', fmtDuration(s.avgDurationMs), `Median ${fmtDuration(s.medianDurationMs)} · Slowest ${fmtDuration(s.maxDurationMs)}`),
+      makeKpiCell('Active runs', String(s.activeRuns || 0), `${s.totalRuns || 0} total runs · ${s.totalRetries || 0} retries`)
+    );
+
+    const outcomesCard = create('section', '', 'surface card-pad stack');
+    outcomesCard.append(
+      create('h2', 'Outreach reply breakdown'),
+      create('p', 'Counts are derived from Agent Studio runs matched to sent drafts and recorded lead responses.', 'small')
+    );
+    const outcomeRow = create('div', '', 'agent-outcome-grid');
+    outcomeRow.append(
+      makeKpiCell('Interested', String(s.interestedCount || 0), 'Positive replies'),
+      makeKpiCell('Declined or opt-out', String(s.declinedCount || 0), 'Stopped outreach'),
+      makeKpiCell('Other replies', String(s.otherRepliesCount || 0), 'Questions or follow-ups'),
+      makeKpiCell('Bounced', String(s.bouncedCount || 0), 'Undeliverable addresses'),
+      makeKpiCell('Saved drafts', String(s.draftsCount || 0), 'Awaiting review or sent')
+    );
+    outcomesCard.append(outcomeRow);
+
+    const agentCard = create('section', '', 'surface card-pad stack');
+    agentCard.append(
+      create('h2', 'Specialist agent performance'),
+      create('p', 'Per-agent completion rates, average retry depth, and average task execution duration.', 'small')
+    );
+    const agentWrap = create('div', '', 'agent-table-scroll');
+    const agentTable = document.createElement('table');
+    agentTable.className = 'agent-data-table';
+    const aHead = document.createElement('thead');
+    const aHeadRow = document.createElement('tr');
+    for (const col of ['Agent', 'Runs', 'Success rate', 'Avg attempts', 'Avg duration', 'Active / Retrying', 'Failed']) {
+      const th = document.createElement('th');
+      th.scope = 'col';
+      th.textContent = col;
+      if (col !== 'Agent') th.className = 'num';
+      aHeadRow.append(th);
+    }
+    aHead.append(aHeadRow);
+    const aBody = document.createElement('tbody');
+    for (const agent of data.agents || []) {
+      const tr = document.createElement('tr');
+      const nameTd = document.createElement('td');
+      nameTd.append(create('strong', agent.label || agent.agentKey));
+      if (agent.lastError) {
+        const err = create('div', agent.lastError, 'agent-table-note');
+        nameTd.append(err);
+      }
+      const totalTd = create('td', `${agent.complete}/${agent.total}`, 'num');
+      const rateTd = document.createElement('td');
+      rateTd.className = 'num';
+      const meterWrap = create('div', '', 'agent-rate-cell');
+      const bar = document.createElement('progress');
+      bar.className = 'agent-rate-meter';
+      bar.max = 100;
+      bar.value = agent.successRate ?? 0;
+      bar.setAttribute('aria-label', `${agent.label} success rate`);
+      meterWrap.append(bar, create('span', fmtPct(agent.successRate)));
+      rateTd.append(meterWrap);
+      const attTd = create('td', agent.avgAttempts === null ? '—' : String(agent.avgAttempts), 'num');
+      const durTd = create('td', fmtDuration(agent.avgDurationMs), 'num');
+      const actTd = create('td', String((agent.running || 0) + (agent.retrying || 0)), 'num');
+      const failTd = create('td', String(agent.failed || 0), agent.failed ? 'num agent-state-bad' : 'num');
+      tr.append(nameTd, totalTd, rateTd, attTd, durTd, actTd, failTd);
+      aBody.append(tr);
+    }
+    agentTable.append(aHead, aBody);
+    agentWrap.append(agentTable);
+    agentCard.append(agentWrap);
+
+    const runsCard = create('section', '', 'surface card-pad stack');
+    runsCard.append(create('h2', 'Recent investigation runs'));
+    const summaries = data.runSummaries || [];
+    if (!summaries.length) {
+      runsCard.append(create('p', 'No investigations have been recorded yet. Start a run in the Studio tab to collect performance metrics.', 'small'));
+    } else {
+      const rWrap = create('div', '', 'agent-table-scroll');
+      const rTable = document.createElement('table');
+      rTable.className = 'agent-data-table';
+      const rHead = document.createElement('thead');
+      const rHeadRow = document.createElement('tr');
+      for (const col of ['Business', 'Status', 'Steps', 'Duration', 'Retries', 'Outreach / Reply', 'Created', 'Action']) {
+        const th = document.createElement('th');
+        th.scope = 'col';
+        th.textContent = col;
+        if (['Steps', 'Duration', 'Retries'].includes(col)) th.className = 'num';
+        rHeadRow.append(th);
+      }
+      rHead.append(rHeadRow);
+      const rBody = document.createElement('tbody');
+      for (const item of summaries) {
+        const tr = document.createElement('tr');
+        const bTd = create('td', item.businessName || 'Business');
+        const stTd = create('td', item.status, statusTextClass(item.status));
+        const stepTd = create('td', `${item.completedTasks}/${item.totalTasks}`, 'num');
+        const durTd = create('td', fmtDuration(item.durationMs), 'num');
+        const retTd = create('td', String(item.retryCount || 0), 'num');
+        const outText = item.replyStatus
+          ? item.replyStatus
+          : item.sent
+            ? 'Sent'
+            : item.draftStatus
+              ? `Draft (${item.draftStatus})`
+              : '—';
+        const outTd = create('td', outText, item.replyStatus ? statusTextClass(item.replyStatus) : '');
+        const createdTd = create('td', fmtDate(item.createdAt), 'nowrap-cell');
+        const actTd = document.createElement('td');
+        const inspectBtn = button('Inspect', () => {
+          selectedDiagnosticRunId = item.id;
+          switchTab('diagnostics');
+        }, 'link-btn');
+        inspectBtn.type = 'button';
+        actTd.append(inspectBtn);
+        tr.append(bTd, stTd, stepTd, durTd, retTd, outTd, createdTd, actTd);
+        rBody.append(tr);
+      }
+      rTable.append(rHead, rBody);
+      rWrap.append(rTable);
+      runsCard.append(rWrap);
+    }
+
+    metricsBody.replaceChildren(kpiGrid, outcomesCard, agentCard, runsCard);
+    metricsStatus.textContent = `Updated ${fmtDate(data.generatedAt)} · ${s.totalRuns || 0} run${s.totalRuns === 1 ? '' : 's'} analyzed.`;
+  }
+
+  function renderLogRows(container, allLogs) {
+    const q = logQueryText.trim().toLowerCase();
+    const filtered = allLogs.filter(entry => {
+      if (logCategoryFilter !== 'all') {
+        if (logCategoryFilter === 'messages' && entry.source !== 'message') return false;
+        if (logCategoryFilter !== 'messages' && entry.category !== logCategoryFilter) return false;
+      }
+      if (!q) return true;
+      return `${entry.businessName} ${entry.taskKey} ${entry.eventType} ${entry.message}`.toLowerCase().includes(q);
+    });
+    if (!filtered.length) {
+      container.replaceChildren(create('p', 'No execution logs match the current filter.', 'small'));
+      return;
+    }
+    const wrap = create('div', '', 'agent-table-scroll');
+    const table = document.createElement('table');
+    table.className = 'agent-data-table agent-log-table';
+    const thead = document.createElement('thead');
+    const hrow = document.createElement('tr');
+    for (const col of ['Time', 'Event', 'Business / Task', 'Message']) {
+      const th = document.createElement('th');
+      th.scope = 'col';
+      th.textContent = col;
+      hrow.append(th);
+    }
+    thead.append(hrow);
+    const tbody = document.createElement('tbody');
+    for (const entry of filtered) {
+      const tr = document.createElement('tr');
+      const timeTd = create('td', fmtDate(entry.timestamp), 'nowrap-cell mono-cell');
+      const eventTd = create('td', entry.eventType, `mono-cell ${entry.category === 'error' ? 'agent-state-bad' : entry.category === 'retry' ? 'agent-state-active' : ''}`);
+      const ctxParts = [entry.businessName, entry.taskKey].filter(Boolean).join(' · ') || '—';
+      const ctxTd = create('td', ctxParts);
+      const msgTd = create('td', entry.message || '—');
+      tr.append(timeTd, eventTd, ctxTd, msgTd);
+      tbody.append(tr);
+    }
+    table.append(thead, tbody);
+    wrap.append(table);
+    container.replaceChildren(wrap);
+  }
+
+  function renderDiagnosticsPanel(data) {
+    const checks = data.runtimeChecks || {};
+    const readinessCard = create('section', '', 'surface card-pad stack');
+    readinessCard.append(
+      create('h2', 'Runtime readiness'),
+      create('p', 'Live server capability checks for automated outreach transitions. Secret values are never exposed.', 'small')
+    );
+    const checksGrid = create('div', '', 'agent-checks-grid');
+    const checkItems = [
+      ['Gemini API', checks.geminiConfigured ? 'Configured' : 'Missing', Boolean(checks.geminiConfigured)],
+      ['Storage backend', checks.supabaseConfigured ? 'Supabase' : 'Local file', Boolean(checks.supabaseConfigured)],
+      ['Cron worker', checks.cronConfigured ? 'Configured' : 'Missing CRON_SECRET', Boolean(checks.cronConfigured)],
+      ['Tavily search', checks.tavilyConfigured ? 'Configured' : 'Bing RSS fallback', Boolean(checks.tavilyConfigured)],
+      ['Service offer', checks.offerConfigured ? 'Set in Settings' : 'Missing offer', Boolean(checks.offerConfigured)],
+      ['Gmail sender', checks.gmailConnected ? 'Connected' : 'Not connected', Boolean(checks.gmailConnected)],
+      ['Queue gate', checks.pauseNewRuns ? 'Paused' : 'Active', !checks.pauseNewRuns],
+      ['Daily quota', `${checks.runsToday || 0} / ${checks.dailyRunLimit || 0} used`, (checks.runsToday || 0) < (checks.dailyRunLimit || 1)]
+    ];
+    for (const [label, value, ok] of checkItems) {
+      const row = create('div', '', 'agent-check-item');
+      row.append(create('span', label, 'agent-check-label'), create('strong', value, ok ? 'agent-state-ok' : 'agent-state-bad'));
+      checksGrid.append(row);
+    }
+    readinessCard.append(checksGrid);
+
+    const anomalyCard = create('section', '', 'surface card-pad stack');
+    const anomalies = data.anomalies || [];
+    anomalyCard.append(create('h2', `Transition checks (${anomalies.length})`));
+    if (!anomalies.length) {
+      anomalyCard.append(create('p', 'No stalled runs, expired leases, blocked dependencies, or exhausted retries detected.', 'small'));
+    } else {
+      const list = create('div', '', 'agent-anomaly-list');
+      for (const item of anomalies) {
+        const row = create('div', '', 'agent-anomaly-row');
+        const head = create('div', '', 'agent-anomaly-head');
+        head.append(
+          create('strong', `${item.severity.toUpperCase()} · ${item.businessName}${item.taskKey ? ` · ${item.taskKey}` : ''}`, statusTextClass(item.severity === 'error' ? 'failed' : item.severity === 'warn' ? 'retrying' : 'queued')),
+          create('span', fmtDate(item.timestamp), 'small mono-cell')
+        );
+        row.append(head, create('p', item.message, 'small'));
+        list.append(row);
+      }
+      anomalyCard.append(list);
+    }
+
+    const matrixCard = create('section', '', 'surface card-pad stack');
+    const summaries = data.runSummaries || [];
+    matrixCard.append(create('h2', 'Run state transition matrix'));
+    if (!summaries.length) {
+      matrixCard.append(create('p', 'No runs available to inspect yet. Start an investigation in the Studio tab.', 'small'));
+    } else {
+      const runOptions = {};
+      for (const r of summaries.slice(0, 20)) {
+        runOptions[r.id] = `${r.businessName} · ${r.status} · ${fmtDate(r.createdAt)}`;
+      }
+      if (!selectedDiagnosticRunId || !data.tasksByRunId?.[selectedDiagnosticRunId]) {
+        selectedDiagnosticRunId = summaries.find(r => data.tasksByRunId?.[r.id])?.id || summaries[0].id;
+      }
+      const runPicker = selectField('Select investigation run', 'diagnosticRun', runOptions, selectedDiagnosticRunId);
+      const matrixContainer = create('div', '', 'agent-table-scroll');
+      const paintMatrix = runId => {
+        const runTasks = data.tasksByRunId?.[runId] || [];
+        if (!runTasks.length) {
+          matrixContainer.replaceChildren(create('p', 'No task transition rows found for this run.', 'small'));
+          return;
+        }
+        const statusByKey = new Map(runTasks.map(t => [t.task_key, t.status]));
+        const mTable = document.createElement('table');
+        mTable.className = 'agent-data-table';
+        const mHead = document.createElement('thead');
+        const mhRow = document.createElement('tr');
+        for (const col of ['Step', 'State', 'Attempts', 'Dependencies', 'Next eligible', 'Lease', 'Last error']) {
+          const th = document.createElement('th');
+          th.scope = 'col';
+          th.textContent = col;
+          if (col === 'Attempts') th.className = 'num';
+          mhRow.append(th);
+        }
+        mHead.append(mhRow);
+        const mBody = document.createElement('tbody');
+        for (const t of runTasks) {
+          const tr = document.createElement('tr');
+          const deps = (t.dependencies || []).map(d => `${d} (${statusByKey.get(d) || 'missing'})`).join(', ') || 'None';
+          const availMs = t.available_at ? Date.parse(t.available_at) : null;
+          const availText = !availMs || availMs <= Date.now() ? 'Ready' : `In ${Math.max(1, Math.round((availMs - Date.now()) / 1000))}s`;
+          const leaseMs = t.lease_until ? Date.parse(t.lease_until) : null;
+          const leaseText = !leaseMs ? '—' : leaseMs <= Date.now() ? 'Expired' : `Active until ${fmtDate(t.lease_until)}`;
+          tr.append(
+            create('td', t.task_key, 'mono-cell'),
+            create('td', t.status, statusTextClass(t.status)),
+            create('td', `${t.attempts || 0}/${t.max_attempts || 3}`, 'num'),
+            create('td', deps, 'small'),
+            create('td', t.status === 'complete' || t.status === 'cancelled' || t.status === 'skipped' ? '—' : availText, 'nowrap-cell'),
+            create('td', leaseText, leaseMs && leaseMs <= Date.now() ? 'nowrap-cell agent-state-bad' : 'nowrap-cell small'),
+            create('td', t.last_error || '—', t.last_error ? 'small agent-state-bad' : 'small')
+          );
+          mBody.append(tr);
+        }
+        mTable.append(mHead, mBody);
+        matrixContainer.replaceChildren(mTable);
+      };
+      runPicker.lastChild.onchange = () => {
+        selectedDiagnosticRunId = runPicker.lastChild.value;
+        paintMatrix(selectedDiagnosticRunId);
+      };
+      paintMatrix(selectedDiagnosticRunId);
+      matrixCard.append(runPicker, matrixContainer);
+    }
+
+    const logCard = create('section', '', 'surface card-pad stack');
+    const logHeader = create('div', '', 'agent-log-header');
+    logHeader.append(create('h2', `Execution logs (${(data.executionLogs || []).length})`));
+    const copyLogBtn = btnWithIcon('copy', 'Copy JSON', async () => {
+      try {
+        await navigator.clipboard.writeText(JSON.stringify(data.executionLogs || [], null, 2));
+        report('Copied execution logs JSON to clipboard.');
+      } catch {
+        report('Could not access clipboard.', true);
+      }
+    }, 'secondary');
+    copyLogBtn.type = 'button';
+    logHeader.append(copyLogBtn);
+
+    const logControls = create('div', '', 'agent-log-controls');
+    const filterGroup = create('div', '', 'agent-tab-bar');
+    const filterButtons = {};
+    const logTableWrap = create('div');
+    const updateFilterUI = () => {
+      for (const [k, btn] of Object.entries(filterButtons)) {
+        btn.classList.toggle('is-active', logCategoryFilter === k);
+        btn.setAttribute('aria-pressed', logCategoryFilter === k ? 'true' : 'false');
+      }
+      renderLogRows(logTableWrap, data.executionLogs || []);
+    };
+    for (const [k, label] of [['all', 'All'], ['transition', 'Transitions'], ['retry', 'Retries'], ['error', 'Errors'], ['messages', 'Messages']]) {
+      const fBtn = document.createElement('button');
+      fBtn.type = 'button';
+      fBtn.className = 'agent-tab-btn';
+      fBtn.textContent = label;
+      fBtn.onclick = () => { logCategoryFilter = k; updateFilterUI(); };
+      filterButtons[k] = fBtn;
+      filterGroup.append(fBtn);
+    }
+    const searchInput = document.createElement('input');
+    searchInput.type = 'search';
+    searchInput.className = 'agent-log-search';
+    searchInput.placeholder = 'Filter by business, task, or error…';
+    searchInput.value = logQueryText;
+    searchInput.oninput = () => { logQueryText = searchInput.value; updateFilterUI(); };
+    logControls.append(filterGroup, searchInput);
+    updateFilterUI();
+    logCard.append(logHeader, logControls, logTableWrap);
+
+    diagnosticsBody.replaceChildren(readinessCard, anomalyCard, matrixCard, logCard);
+    diagnosticsStatus.textContent = `Updated ${fmtDate(data.generatedAt)} · ${anomalies.length} transition alert${anomalies.length === 1 ? '' : 's'} · ${(data.executionLogs || []).length} log entries.`;
+  }
+
+  async function loadMetrics(showBusy = false) {
+    if (showBusy) {
+      metricsStatus.textContent = 'Refreshing metrics…';
+      diagnosticsStatus.textContent = 'Refreshing diagnostics…';
+    }
+    try {
+      const data = await api('/api/agents/metrics');
+      if (!shell.isConnected || currentUser?.id !== ownerId) return;
+      latestMetrics = data;
+      renderMetricsPanel(data);
+      renderDiagnosticsPanel(data);
+    } catch (error) {
+      metricsStatus.textContent = error.message;
+      diagnosticsStatus.textContent = error.message;
+    }
+  }
+
+  syncTabVisibility();
+
   async function advanceVisibleRun(run, tasks) {
     if (advancingAgentRun || !['queued', 'running'].includes(run.status) || location.hash !== '#agents' || document.hidden || dialog.open) return;
     const completed = new Set(tasks.filter(task => task.status === 'complete').map(task => task.task_key));
     const now = Date.now();
     const hasRunnableTask = tasks.some(task => {
       const readyStatus = ['pending', 'retrying'].includes(task.status) && (!task.available_at || Date.parse(task.available_at) <= now);
-      const expiredLease = task.status === 'running' && (!task.lease_until || Date.parse(task.lease_until) <= now);
+      const expiredLease = task.status === 'running' && task.lease_until && Date.parse(task.lease_until) <= now;
       return (readyStatus || expiredLease) && (task.dependencies || []).every(key => completed.has(key));
     });
-    if (!hasRunnableTask || now - lastAgentAdvanceAt < 1000) return;
+    const allTasksTerminal = tasks.length > 0 && tasks.every(task => ['complete', 'cancelled', 'skipped'].includes(task.status));
+    if ((!hasRunnableTask && !allTasksTerminal) || now - lastAgentAdvanceAt < 1000) return;
 
     advancingAgentRun = true;
     lastAgentAdvanceAt = now;
     try {
       await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'advance' });
       await load(false);
-      setTimeout(() => {
+      clearTimeout(agentAdvanceTimer);
+      agentAdvanceTimer = setTimeout(() => {
         if (currentUser?.id === ownerId && location.hash === '#agents' && !document.hidden && !dialog.open) load();
       }, 1200);
     } catch (error) {
@@ -3747,6 +4397,68 @@ async function renderAgentStudio() {
 
       detailCard.replaceChildren(titleRow, progress, taskList, acts, ...sections, activityBox);
       if (autoAdvance) await advanceVisibleRun(run, tasks);
+      const completedRecently = !run.completed_at || (Date.now() - Date.parse(run.completed_at) < 15 * 60_000);
+      if (run.status === 'complete' && completedRecently && settings.agentConfig?.autoSendAfterQa && draft && account?.mailbox && !autoSentAttemptedRunIds.has(run.id)) {
+        const draftRow = draft.outreach_drafts || draft;
+        const qa = tasks.find(t => t.task_key === 'quality_assurance')?.output || dossier?.quality || {};
+        const researchFingerprint = tasks.find(t => t.task_key === 'business_research')?.output?.fingerprint || '';
+        const recipient = String(draftRow.recipient || '').trim().toLowerCase();
+        const subject = String(draftRow.subject || '').trim();
+        const bodyText = String(draftRow.body || '').trim();
+        const matchedLead = leads.find(item => item.id === run.business?.id);
+        const alreadyContacted = Boolean(
+          matchedLead && (
+            matchedLead.threads?.length ||
+            ['unsubscribe', 'declined', 'bounced'].includes(matchedLead.classification) ||
+            (Array.isArray(matchedLead.suppressed) && matchedLead.suppressed.some(addr => norm(addr) === recipient))
+          )
+        );
+        const blockedByGate =
+          draftRow.status === 'sent'
+            ? ''
+            : qa.status !== 'passed'
+              ? 'QA did not pass — draft held for manual review.'
+              : !isValidOutreachEmail(recipient)
+                ? 'Valid recipient email is missing — draft held for manual review.'
+                : !researchFingerprint
+                  ? 'Missing research draft link — draft held for manual review.'
+                  : !subject || !bodyText
+                    ? 'Draft is incomplete — held for manual review.'
+                    : alreadyContacted
+                      ? 'Lead already contacted or suppressed — auto-send skipped.'
+                      : '';
+        if (blockedByGate) {
+          autoSentAttemptedRunIds.add(run.id);
+          status.textContent = blockedByGate;
+        } else if (draftRow.status !== 'sent') {
+          autoSentAttemptedRunIds.add(run.id);
+          status.textContent = `QA passed — auto-sending outreach to ${recipient}…`;
+          try {
+            await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, {
+              action: 'save_draft', to: recipient, subject, body: bodyText
+            });
+            await workspaceWrite;
+            const sent = await api('/api/send', {
+              to: recipient, subject, body: bodyText,
+              leadId: run.business.id, researchFingerprint,
+              attachments: [], requestId: `agent-${run.id}`
+            });
+            if (matchedLead) {
+              matchedLead.threads ||= [];
+              if (!matchedLead.threads.some(thread => thread.id === sent.threadId)) {
+                matchedLead.threads.push({ id: sent.threadId, mailbox: account.mailbox, subject, time: Date.now(), to: recipient });
+              }
+              persist();
+            }
+            status.textContent = `Auto-sent verified outreach email to ${recipient}.`;
+            report(`Agent Studio sent verified outreach to ${recipient}.`);
+            await load(false);
+          } catch (error) {
+            status.textContent = `Auto-send blocked: ${error.message}`;
+            report(`Auto-send failed: ${error.message}`, true);
+          }
+        }
+      }
     } catch (error) {
       status.textContent = error.message;
     }
@@ -3773,9 +4485,13 @@ async function renderAgentStudio() {
   }
 
   agentPollTimer = setInterval(() => {
-    if (currentUser?.id === ownerId && location.hash === '#agents' && !document.hidden && !dialog.open) load();
+    if (currentUser?.id === ownerId && location.hash === '#agents' && !document.hidden && !dialog.open) {
+      if (selectedAgentTab === 'studio') load();
+      else loadMetrics(false);
+    }
   }, 15000);
   await load();
+  if (selectedAgentTab !== 'studio') await loadMetrics(false);
 }
 
 async function openRecurringDiscovery() {
@@ -4208,7 +4924,8 @@ function renderResults() {
     const actGroup = create('div', '', 'actions');
     actGroup.onclick = e => e.stopPropagation();
     const viewBtn = button(saved ? 'View' : 'Save & View', () => openBusinessPage(item), 'btn-soft');
-    actGroup.append(viewBtn);
+    const agentBtn = button('Agent Studio', event => sendToAgentStudio(item, event.currentTarget), true);
+    actGroup.append(viewBtn, agentBtn);
     if (!item.email && item.website && !item.scanning && !item.scanned) {
       actGroup.append(button('Comb', event => enrichItemEmail(item, event.currentTarget), true));
     }
@@ -4810,6 +5527,7 @@ function renderLeads() {
     actGroup.onclick = e => e.stopPropagation();
     actGroup.append(
       button('View', () => openBusinessPage(lead), 'btn-soft'),
+      button('Agent Studio', event => sendToAgentStudio(lead, event.currentTarget), true),
       button('Email', () => compose(lead)),
       button('Call', () => openColdCallCockpit(lead), 'btn-soft'),
       button('Edit', () => editLead(lead), true),
@@ -4856,6 +5574,7 @@ function renderLeads() {
     mActs.onclick = e => e.stopPropagation();
     mActs.append(
       button('Open Dossier', () => openBusinessPage(lead), 'btn-soft'),
+      button('Agent Studio', event => sendToAgentStudio(lead, event.currentTarget), true),
       button('Email', () => compose(lead))
     );
     mCard.append(mHead, mPills, mActs);
@@ -4949,6 +5668,7 @@ function renderBusinessPage() {
     );
   }
   queueRight.append(
+    btnWithIcon('bot', 'Send to Agent Studio', event => sendToAgentStudio(lead, event.currentTarget), 'btn-soft'),
     btnWithIcon('phone', 'Call & Script', () => openColdCallCockpit(lead), 'btn-soft'),
     btnWithIcon('mail', 'Draft Email', () => compose(lead)),
     button('Delete', () => deleteLead(lead), 'danger')
@@ -7831,26 +8551,47 @@ function renderSettings() {
           }), 'btn-soft'),
           btnWithIcon('refresh', 'Sync Inbox', () => { location.hash = '#inbox'; refresh(true); }, true),
           button('Disconnect Gmail', async () => {
-            try { await api('/api/disconnect', {}); account.mailbox = null; messages.clear(); renderAccount(); report('Disconnected Gmail.'); }
-            catch (e) { report(e.message, true); }
+            try {
+              await clearGmailToken();
+              await api('/api/disconnect', {});
+              account.mailbox = null;
+              messages.clear();
+              renderAccount();
+              report('Disconnected Gmail.');
+            } catch (e) { report(e.message, true); }
           }, 'danger')
         )
       );
     } else {
-      const connectBtn = btnWithIcon('mail', 'Connect Gmail', async event => {
+      const connectBtn = createGoogleSignInButton('Sign in with Google', async event => {
         const btn = event.currentTarget;
-        btn.disabled = true; btn.textContent = 'Redirecting…';
-        try { location.assign((await api('/api/connect', {})).url); }
-        catch (e) { btn.disabled = false; btn.replaceChildren(iconEl('mail', 15), document.createTextNode('Connect Gmail')); report(e.message, true); }
+        const label = btn.querySelector('.gsi-material-button-contents');
+        btn.disabled = true;
+        if (label) label.textContent = 'Connecting…';
+        try {
+          await connectGmailPopup();
+          const verified = await api('/api/gmail/verify', {});
+          account.mailbox = verified.mailbox;
+          renderAccount();
+          renderDashboard();
+          report(`Connected Gmail: ${verified.mailbox}`);
+          refresh(true);
+        } catch (e) {
+          forgetGmailTokenOnly();
+          btn.disabled = false;
+          if (label) label.textContent = 'Sign in with Google';
+          const msg = /popup-blocked|popup-closed-by-user/i.test(e?.code || e?.message || '')
+            ? 'Google sign-in was cancelled or blocked. Please allow pop-ups and try again.'
+            : (e.message || 'Could not connect Gmail. Please try again.');
+          report(msg, true);
+        }
       });
-      const copyUriBtn = btnWithIcon('copy', 'Copy Redirect URI', async e => {
-        const copyBtn = e.currentTarget;
-        try { await navigator.clipboard.writeText(expectedUri); if (copyBtn) copyBtn.textContent = 'Copied!'; } catch {}
-      }, 'btn-soft');
       gmailCard.append(
-        kvItem('OAuth Client ID', account.clientId || 'Configure GOOGLE_CLIENT_ID in .env'),
-        kvItem('Authorized Redirect URI', expectedUri),
-        actionRow('Authorize Gmail Access', 'Connect your Google account to unlock 1-to-1 sending and Broadcast campaigns.', connectBtn, copyUriBtn)
+        actionRow(
+          'Connect Your Gmail Account',
+          'Sign in with Google to read inbox replies and send 1-to-1 outreach emails from Job Hunta. Access is cleared automatically when you disconnect or sign out.',
+          connectBtn
+        )
       );
     }
 
@@ -9674,6 +10415,9 @@ $('#search').onsubmit = async event => {
             targetHash: '#profile'
           });
           report(msg.message || 'Daily search result limit reached.', true);
+        } else if (msg.type === 'quota_exceeded') {
+          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+          report(msg.message || 'Google Places quota reached.', true);
         } else if (msg.type === 'error') {
           throw new Error(msg.error);
         }
@@ -10853,6 +11597,8 @@ function applyUserSession(user, serverLeads = [], serverSettings = {}, serverMai
 }
 
 function showAuthScreen() {
+  clearGmailToken();
+  if (account) account.mailbox = null;
   currentUser = null; adminOverviewData = null; leads = []; results = []; resultsPage = 1; activeBusinessId = null; selectedInboxKey = null; messages.clear();
   inboxCopilotResults.clear();
   inboxCopilotDrafts.clear();
@@ -10889,6 +11635,7 @@ $('#auth-form').onsubmit = async event => {
 };
 
 $('#logout-btn').onclick = async () => {
+  await clearGmailToken();
   try { await api('/api/auth/logout', {}); } catch {}
   showAuthScreen();
 };
@@ -10909,6 +11656,13 @@ try {
     }
   }
 } catch {}
+
+initGmailAuth(() => {
+  if (account && !getGmailAccessToken() && account.firebaseGmailConfigured && account.mailbox) {
+    account.mailbox = null;
+    renderAccount();
+  }
+});
 
 try {
   account = await api('/api/status');

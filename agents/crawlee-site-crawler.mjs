@@ -91,13 +91,23 @@ export async function crawlBusinessWebsite({
     seedUrls.push(...sitemapUrls.slice(0, pageLimit - 1));
   }
 
+  const makeCrawlerResponse = (body, url, init = {}) => {
+    const response = new Response(body, init);
+    const resolvedUrl = String(url || origin || '').trim();
+    if (resolvedUrl) {
+      Object.defineProperty(response, 'url', { value: resolvedUrl, configurable: true });
+    }
+    return response;
+  };
+
   const crawler = new CheerioCrawler({
     storageBackend: new MemoryStorageBackend(),
     httpClient: {
       async sendRequest(request, options = {}) {
+        const reqUrl = String(request?.url || '');
         try {
-          const safeUrl = crawlableUrl(request.url, origin);
-          if (!safeUrl) return new Response('', { status: 404 });
+          const safeUrl = crawlableUrl(reqUrl, origin);
+          if (!safeUrl) return makeCrawlerResponse('', reqUrl || origin, { status: 404 });
           const page = await safeFetchPublicPage(safeUrl, {
             timeoutMs: Math.min(4500, Math.max(1500, options.timeoutMillis || 4000)),
             maxBytes: 300000,
@@ -107,10 +117,13 @@ export async function crawlBusinessWebsite({
           const headers = new Headers();
           const contentType = page.headers?.['content-type'];
           if (contentType) headers.set('content-type', contentType);
-          return new Response(page.html || '', { status: Math.max(200, Math.min(599, page.status || 404)), headers });
+          return makeCrawlerResponse(page.html || '', page.url || safeUrl, {
+            status: Math.max(200, Math.min(599, page.status || 404)),
+            headers
+          });
         } catch (error) {
           if (options.signal?.aborted) throw error;
-          return new Response('', { status: error?.status === 403 ? 403 : 404 });
+          return makeCrawlerResponse('', reqUrl || origin, { status: error?.status === 403 ? 403 : 404 });
         }
       }
     },

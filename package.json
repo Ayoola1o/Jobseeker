@@ -5,7 +5,8 @@
   "type": "module",
   "main": "server.mjs",
   "scripts": {
-    "dev": "node --watch-path=server.mjs --watch-path=public server.mjs",
+    "dev": "node server.mjs",
+    "build": "node --check server.mjs",
     "start": "node server.mjs",
     "test": "node --test"
   },
@@ -14,6 +15,7 @@
   },
   "private": true,
   "dependencies": {
+    "@google/genai": "^2.4.0",
     "crawlee": "^4.0.1"
   }
 }

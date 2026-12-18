@@ -73,7 +73,6 @@ export async function advanceAgentRun({ runId, repository, registry, clock = Dat
       await repository.updateTask(claimed.id, {
         status: 'retrying',
         checkpoint: output.checkpoint || {},
-        attempts: Math.max(0, claimed.attempts - 1),
         available_at: output.availableAt || new Date(clock() + 60_000).toISOString(),
         lease_until: null,
         updated_at: checkpointAt
@@ -101,10 +100,13 @@ export async function advanceAgentRun({ runId, repository, registry, clock = Dat
     const updatedTasks = await repository.listTasks(runId);
     const doneCount = updatedTasks.filter(task => task.status === 'complete').length;
     const failedCount = updatedTasks.filter(task => task.status === 'failed').length;
+    const allDone = updatedTasks.every(task => ['complete', 'cancelled', 'skipped'].includes(task.status));
+    const nextRunStatus = allDone ? (failedCount ? 'failed' : 'complete') : 'running';
     run = await repository.updateRun(runId, {
-      status: 'running',
+      status: nextRunStatus,
       progress: { total: updatedTasks.length, completed: doneCount, failed: failedCount },
-      updated_at: doneAt
+      updated_at: doneAt,
+      ...(allDone ? { completed_at: doneAt } : {})
     });
     return { run, task: { ...claimed, output }, outcome: 'completed' };
   } catch (error) {
