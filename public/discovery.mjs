@@ -283,3 +283,214 @@ export function websiteIdentity(url) {
   }
   return host;
 }
+
+const SHARED_PLATFORM_DOMAINS = new Set([
+  'myshopify.com', 'mybigcommerce.com', 'wixsite.com', 'squarespace.com',
+  'wordpress.com', 'beehiiv.com', 'substack.com', 'ghost.io', 'kit.com', 'ck.page',
+  'mailchi.mp', 'eepurl.com', 'mailerlite.io', 'subscribepage.io', 'subscribepage.com',
+  'sibforms.com', 'aweber.page', 'gr8.com', 'grwebsite.com', 'activehosted.com',
+  'constantcontactpages.com', 'hubspotpagebuilder.com', 'hs-sites.com',
+  'systeme.io', 'lpages.co', 'leadpages.co', 'leadpages.net', 'unbouncepages.com',
+  'pagedemo.co', 'clickfunnels.com', 'myclickfunnels.com', 'webflow.io',
+  'carrd.co', 'framer.website', 'framer.ai', 'buttondown.com',
+  'linktr.ee', 'beacons.ai', 'stan.store', 'bio.site', 'lnk.bio', 'taplink.cc',
+  'etsy.com', 'faire.com', 'ebay.com', 'booksy.com', 'fresha.com', 'vagaro.com',
+  'mindbodyonline.com', 'styleseat.com', 'houzz.com', 'thumbtack.com', 'clutch.co',
+  'designrush.com', 'greenhouse.io', 'lever.co', 'workable.com', 'ashbyhq.com',
+  'weworkremotely.com', 'wellfound.com', 'producthunt.com', 'kickstarter.com',
+  'indiegogo.com', 'indiehackers.com', 'reddit.com', 'instagram.com', 'facebook.com',
+  'tiktok.com', 'linkedin.com'
+]);
+
+const MULTI_PART_PUBLIC_SUFFIXES = new Set([
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk', 'net.uk',
+  'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au',
+  'co.nz', 'org.nz', 'net.nz',
+  'co.za', 'org.za', 'net.za',
+  'com.br', 'net.br', 'org.br',
+  'co.jp', 'ne.jp', 'or.jp',
+  'co.in', 'net.in', 'org.in',
+  'com.mx', 'com.ng', 'com.sg', 'co.il', 'com.tr', 'com.ar', 'com.co', 'com.ph', 'com.my', 'com.hk', 'co.kr', 'com.tw'
+]);
+
+const LANDING_PAGE_PATH_RE = /(?:^|\/)(?:lp|l|landing|offer|offers|promo|funnel|webinar|book|booking|demo|free-[a-z0-9-]+|squeeze|waitlist|optin|opt-in|register|registration|signup|sign-up|checkout|get-started|quote|free-quote|consultation|newsletter|subscribe)(?:\/|$)/i;
+const TRACKING_QUERY_RE = /^(?:utm_[a-z]+|fbclid|gclid|msclkid|mc_[ce]id|ref)$/i;
+
+export function getRootDomain(hostname = '') {
+  const clean = String(hostname || '').toLowerCase().trim().replace(/\.$/, '').replace(/^www\./, '');
+  if (!clean) return '';
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean) || clean.includes(':') || !clean.includes('.')) {
+    return clean;
+  }
+  const parts = clean.split('.').filter(Boolean);
+  if (parts.length <= 2) return clean;
+  const lastTwo = parts.slice(-2).join('.');
+  if (MULTI_PART_PUBLIC_SUFFIXES.has(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join('.');
+  }
+  return lastTwo;
+}
+
+function matchSharedPlatformHost(rootDomain = '', bareHost = '') {
+  if (SHARED_PLATFORM_DOMAINS.has(bareHost)) return bareHost;
+  if (SHARED_PLATFORM_DOMAINS.has(rootDomain)) return rootDomain;
+  for (const host of SHARED_PLATFORM_DOMAINS) {
+    if (bareHost.endsWith('.' + host)) return host;
+  }
+  return '';
+}
+
+/**
+ * Resolves a discovered webpage URL (homepage, deep path, landing page, subdomain, or
+ * rented/marketplace listing) back to its tracked main webpage and registrable root domain.
+ * Example: https://www.etsy.com/shop/CoinsForAnythingET -> mainWebpage: https://www.etsy.com
+ * Example: https://lp.acme.co.uk/offer -> mainWebpage: https://acme.co.uk
+ */
+export function resolveMainWebpage(rawUrl = '') {
+  const url = publicWebsite(rawUrl);
+  if (!url) return null;
+
+  const fullHost = url.hostname.toLowerCase().replace(/\.$/, '');
+  const bareHost = fullHost.replace(/^www\./, '');
+  const rootDomain = getRootDomain(bareHost);
+  const isSubdomain = Boolean(rootDomain && bareHost !== rootDomain);
+  const hasMeaningfulPath = url.pathname && url.pathname !== '/' && url.pathname.replace(/\/+$/, '') !== '';
+  const hasTrackingParam = [...url.searchParams.keys()].some(key => TRACKING_QUERY_RE.test(key));
+  const hasNonTrackingParam = [...url.searchParams.keys()].some(key => !TRACKING_QUERY_RE.test(key));
+  const isDeepPage = Boolean(hasMeaningfulPath || hasNonTrackingParam);
+  const isLandingPage = Boolean(
+    LANDING_PAGE_PATH_RE.test(url.pathname)
+    || hasTrackingParam
+    || (isSubdomain && /^(?:lp|go|get|offer|promo|info|try|start|landing|pages|join|book|demo)\./i.test(bareHost))
+  );
+
+  const intermediary = classifyRentedOrIntermediaryUrl(url.href);
+  const sharedHost = matchSharedPlatformHost(rootDomain, bareHost);
+  const isSharedPlatform = Boolean(sharedHost || intermediary.isIntermediary);
+  const mainHost = isSubdomain ? rootDomain : fullHost;
+  const portSegment = url.port ? `:${url.port}` : '';
+  const mainWebpage = `${url.protocol}//${mainHost}${portSegment}`;
+  const pageOrigin = url.origin;
+  const identity = websiteIdentity(url);
+  const tenantHome = isSharedPlatform
+    ? (isSubdomain ? pageOrigin : (identity.includes('/') ? `${pageOrigin}/${identity.split('/').slice(1).join('/')}` : mainWebpage))
+    : mainWebpage;
+
+  let relation = 'homepage';
+  let label = 'Main site';
+  if (isSharedPlatform && isSubdomain) {
+    relation = 'platform_subdomain';
+    label = 'Platform subdomain';
+  } else if (isSharedPlatform && isDeepPage) {
+    relation = 'platform_page';
+    label = intermediary.kind === 'marketplace'
+      ? 'Marketplace page'
+      : intermediary.kind === 'link_in_bio'
+        ? 'Link-in-bio page'
+        : intermediary.kind === 'job_board'
+          ? 'Job board page'
+          : intermediary.kind === 'launch'
+            ? 'Launch page'
+            : intermediary.kind === 'directory'
+              ? 'Directory page'
+              : 'Platform page';
+  } else if (isSubdomain) {
+    relation = 'subdomain';
+    label = isLandingPage ? 'Landing subdomain' : 'Subdomain';
+  } else if (isLandingPage) {
+    relation = 'landing_page';
+    label = 'Landing page';
+  } else if (isDeepPage) {
+    relation = 'deep_page';
+    label = 'Deep page';
+  }
+
+  return {
+    discoveredUrl: url.href,
+    pageOrigin,
+    rootDomain,
+    mainWebpage,
+    tenantHome,
+    relation,
+    isDeepPage,
+    isLandingPage,
+    isSubdomain,
+    isSharedPlatform,
+    isIntermediary: intermediary.isIntermediary,
+    platformKind: intermediary.kind || '',
+    identity,
+    label
+  };
+}
+
+/**
+ * Canonical domain resolution utility for discovery & crawling.
+ * Extracts the root domain from subdomains, landing pages, or deep paths
+ * (e.g. store.myshopify.com -> myshopify.com, www.etsy.com/shop/... -> etsy.com,
+ * lp.acme.co.uk/offer -> acme.co.uk) and builds a structured breadcrumb trail.
+ */
+export function resolveCanonicalDomain(rawUrl = '') {
+  const hierarchy = resolveMainWebpage(rawUrl);
+  if (!hierarchy) return null;
+  const canonicalDomainUrl = hierarchy.mainWebpage;
+  const shortDiscovered = hierarchy.discoveredUrl
+    .replace(/^https?:\/\/(?:www\.)?/i, '')
+    .replace(/\/+$/, '');
+  const shortRoot = hierarchy.rootDomain;
+  const shortTenant = hierarchy.tenantHome
+    .replace(/^https?:\/\/(?:www\.)?/i, '')
+    .replace(/\/+$/, '');
+
+  const norm = value => String(value || '').replace(/\/+$/, '').toLowerCase();
+  const breadcrumb = [
+    { label: shortRoot, href: canonicalDomainUrl, kind: 'root', title: canonicalDomainUrl }
+  ];
+
+  if (
+    hierarchy.isSharedPlatform
+    && hierarchy.isSubdomain
+    && norm(hierarchy.tenantHome) !== norm(canonicalDomainUrl)
+    && norm(hierarchy.tenantHome) !== norm(hierarchy.discoveredUrl)
+  ) {
+    breadcrumb.push({ label: shortTenant, href: hierarchy.tenantHome, kind: 'tenant', title: hierarchy.tenantHome });
+  }
+  if (norm(hierarchy.discoveredUrl) !== norm(canonicalDomainUrl)) {
+    const pageLabel = shortDiscovered.length > 48
+      ? `${shortDiscovered.slice(0, 46)}…`
+      : shortDiscovered;
+    breadcrumb.push({
+      label: pageLabel,
+      href: hierarchy.discoveredUrl,
+      kind: 'page',
+      title: hierarchy.discoveredUrl
+    });
+  }
+
+  return {
+    ...hierarchy,
+    canonicalDomainUrl,
+    shortRoot,
+    shortDiscovered,
+    breadcrumb
+  };
+}
+
+/**
+ * Attaches main-webpage tracking metadata to a discovered business record without
+ * overwriting a tenant/shop URL on shared platforms (e.g. Etsy shops).
+ */
+export function attachWebsiteHierarchy(item = {}) {
+  const sourceUrl = item?.discoveredUrl || item?.source || item?.website || '';
+  const fallbackUrl = item?.website || item?.source || '';
+  const hierarchy = resolveCanonicalDomain(sourceUrl) || resolveCanonicalDomain(fallbackUrl);
+  if (!hierarchy) return item;
+  return {
+    ...item,
+    discoveredUrl: item.discoveredUrl || hierarchy.discoveredUrl,
+    mainWebpage: hierarchy.canonicalDomainUrl,
+    canonicalDomainUrl: hierarchy.canonicalDomainUrl,
+    rootDomain: hierarchy.rootDomain,
+    pageRelation: hierarchy.relation,
+    websiteHierarchy: hierarchy
+  };
+}

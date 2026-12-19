@@ -1,6 +1,6 @@
-import { readBusinessCsv, writeBusinessCsv } from './csv.mjs';
+import { readBusinessCsv, writeBusinessCsv, writeDiscoveredBusinessCsv } from './csv.mjs';
 import { iconEl, iconSvg, planBadgeEl } from './icons.mjs';
-import { classifyRentedOrIntermediaryUrl } from './discovery.mjs';
+import { classifyRentedOrIntermediaryUrl, resolveCanonicalDomain } from './discovery.mjs';
 import {
   extractSignatureDetails,
   computeIntentSignals,
@@ -1630,6 +1630,12 @@ function applyEnrichmentToItem(item, found) {
       item.website = cr.resolvedStandaloneWebsite;
     }
   }
+  if (found.discoveredUrl && !item.discoveredUrl) item.discoveredUrl = found.discoveredUrl;
+  if (found.mainWebpage) item.mainWebpage = found.mainWebpage;
+  if (found.rootDomain) item.rootDomain = found.rootDomain;
+  if (found.pageRelation) item.pageRelation = found.pageRelation;
+  if (found.websiteHierarchy) item.websiteHierarchy = found.websiteHierarchy;
+  if (typeof found.parentHomepageInspected === 'boolean') item.parentHomepageInspected = found.parentHomepageInspected;
   if (found.platform && found.platform !== 'Custom / Website') {
     item.platform = found.platform;
   }
@@ -3633,7 +3639,8 @@ async function renderAgentStudio() {
   const tabDefs = [
     ['studio', 'Studio'],
     ['metrics', 'Metrics'],
-    ['diagnostics', 'Diagnostics']
+    ['diagnostics', 'Diagnostics'],
+    ['simulation', 'Simulation']
   ];
   for (const [id, label] of tabDefs) {
     const tabBtn = document.createElement('button');
@@ -3648,6 +3655,7 @@ async function renderAgentStudio() {
   }
   const refreshTabBtn = btnWithIcon('refresh', 'Refresh', () => {
     if (selectedAgentTab === 'studio') load();
+    else if (selectedAgentTab === 'simulation') loadSimulationScenarios(true);
     else loadMetrics(true);
   }, 'secondary');
   refreshTabBtn.type = 'button';
@@ -3832,7 +3840,16 @@ async function renderAgentStudio() {
   const diagnosticsBody = create('div', '', 'agent-panel-stack');
   diagnosticsPanel.append(diagnosticsStatus, diagnosticsBody);
 
-  shell.append(header, studioPanel, metricsPanel, diagnosticsPanel);
+  const simulationPanel = create('section', '', 'agent-panel-stack');
+  simulationPanel.setAttribute('role', 'tabpanel');
+  simulationPanel.setAttribute('aria-label', 'Automated pipeline test simulation');
+  const simulationStatus = create('p', 'Ready to run sandbox pipeline simulation.', 'small');
+  simulationStatus.setAttribute('role', 'status');
+  const simulationControlsCard = create('section', '', 'surface card-pad stack agent-sim-card');
+  const simulationResultsWrap = create('div', '', 'agent-panel-stack');
+  simulationPanel.append(simulationControlsCard, simulationStatus, simulationResultsWrap);
+
+  shell.append(header, studioPanel, metricsPanel, diagnosticsPanel, simulationPanel);
   page.replaceChildren(shell);
 
   function fmtDate(value) {
@@ -3864,6 +3881,7 @@ async function renderAgentStudio() {
     studioPanel.hidden = selectedAgentTab !== 'studio';
     metricsPanel.hidden = selectedAgentTab !== 'metrics';
     diagnosticsPanel.hidden = selectedAgentTab !== 'diagnostics';
+    simulationPanel.hidden = selectedAgentTab !== 'simulation';
   }
 
   function switchTab(id) {
@@ -3875,6 +3893,8 @@ async function renderAgentStudio() {
         else renderDiagnosticsPanel(latestMetrics);
       }
       loadMetrics(false);
+    } else if (id === 'simulation') {
+      if (!simScenarios.length) loadSimulationScenarios(false);
     }
   }
 
@@ -4240,6 +4260,306 @@ async function renderAgentStudio() {
     }
   }
 
+  let simScenarios = [];
+  let simSuiteResult = null;
+  let selectedSimResultId = '';
+
+  function renderSimulationControls() {
+    simulationControlsCard.replaceChildren();
+    simulationControlsCard.append(
+      create('h2', 'Automated pipeline test simulation'),
+      create('p', 'Verify discovered businesses transition cleanly from Research Queue inspection through all 7 agents, QA gates, and dry-run email dispatch. Runs strictly in memory — zero API credits used, zero emails sent, and no saved data modified.', 'small')
+    );
+    const leadOpts = { '': 'Synthetic sample (Northstar Dental Studio)' };
+    for (const lead of leads.slice(0, 100)) {
+      leadOpts[lead.id] = [lead.name, lead.city].filter(Boolean).join(' · ');
+    }
+    const simLeadSelect = selectField('Test business (read-only snapshot)', 'simLeadId', leadOpts);
+    const scenarioOpts = {};
+    for (const sc of simScenarios) scenarioOpts[sc.id] = sc.label;
+    if (!Object.keys(scenarioOpts).length) scenarioOpts.happy_path = 'Discovered business → full dispatch';
+    const simScenarioSelect = selectField('Single scenario to inspect', 'simScenarioId', scenarioOpts);
+    const grid = create('div', '', 'grid-2');
+    grid.append(simLeadSelect, simScenarioSelect);
+
+    const togglesRow = create('div', '', 'agent-sim-toggles');
+    const simAutoLabel = document.createElement('label');
+    simAutoLabel.className = 'agent-autosend-row';
+    const simAutoCheck = document.createElement('input');
+    simAutoCheck.type = 'checkbox';
+    simAutoCheck.checked = true;
+    simAutoLabel.append(simAutoCheck, create('span', 'Simulate auto-send enabled'));
+
+    const simGmailLabel = document.createElement('label');
+    simGmailLabel.className = 'agent-autosend-row';
+    const simGmailCheck = document.createElement('input');
+    simGmailCheck.type = 'checkbox';
+    simGmailCheck.checked = true;
+    simGmailLabel.append(simGmailCheck, create('span', 'Simulate Gmail connected'));
+    togglesRow.append(simAutoLabel, simGmailLabel);
+
+    const actionsRow = create('div', '', 'actions agent-sim-actions');
+    const runAllBtn = btnWithIcon('sparkles', 'Run full test suite', async () => {
+      runAllBtn.disabled = true;
+      runOneBtn.disabled = true;
+      simulationStatus.textContent = 'Running all sandbox pipeline scenarios…';
+      try {
+        const res = await api('/api/agents/simulate', {
+          mode: 'all',
+          leadId: simLeadSelect.lastChild.value || '',
+          autoSendAfterQa: simAutoCheck.checked,
+          gmailConnected: simGmailCheck.checked
+        });
+        if (!shell.isConnected || currentUser?.id !== ownerId) return;
+        simSuiteResult = res.suite;
+        selectedSimResultId = simSuiteResult.results?.[0]?.id || '';
+        renderSimulationResults();
+        simulationStatus.textContent = simSuiteResult.allPassed
+          ? `All ${simSuiteResult.passedCount}/${simSuiteResult.total} scenarios passed in ${simSuiteResult.durationMs}ms.`
+          : `${simSuiteResult.passedCount}/${simSuiteResult.total} scenarios passed — inspect failures below.`;
+      } catch (error) {
+        simulationStatus.textContent = error.message;
+        report(error.message, true);
+      } finally {
+        runAllBtn.disabled = false;
+        runOneBtn.disabled = false;
+      }
+    });
+    runAllBtn.type = 'button';
+
+    const runOneBtn = btnWithIcon('search', 'Run selected scenario', async () => {
+      runAllBtn.disabled = true;
+      runOneBtn.disabled = true;
+      simulationStatus.textContent = 'Running selected sandbox scenario…';
+      try {
+        const res = await api('/api/agents/simulate', {
+          mode: 'single',
+          scenarioId: simScenarioSelect.lastChild.value || 'happy_path',
+          leadId: simLeadSelect.lastChild.value || '',
+          autoSendAfterQa: simAutoCheck.checked,
+          gmailConnected: simGmailCheck.checked
+        });
+        if (!shell.isConnected || currentUser?.id !== ownerId) return;
+        const single = res.result;
+        simSuiteResult = {
+          sandbox: true,
+          total: 1,
+          passedCount: single.passed ? 1 : 0,
+          failedCount: single.passed ? 0 : 1,
+          allPassed: single.passed,
+          durationMs: single.durationMs,
+          results: [single],
+          ranAt: single.ranAt
+        };
+        selectedSimResultId = single.id;
+        renderSimulationResults();
+        simulationStatus.textContent = single.passed
+          ? `Scenario "${single.scenario.label}" passed in ${single.durationMs}ms.`
+          : `Scenario "${single.scenario.label}" failed — inspect assertions below.`;
+      } catch (error) {
+        simulationStatus.textContent = error.message;
+        report(error.message, true);
+      } finally {
+        runAllBtn.disabled = false;
+        runOneBtn.disabled = false;
+      }
+    }, 'secondary');
+    runOneBtn.type = 'button';
+
+    actionsRow.append(runAllBtn, runOneBtn);
+    simulationControlsCard.append(grid, togglesRow, actionsRow);
+  }
+
+  function renderSimulationDetail(detailCardTarget, item) {
+    detailCardTarget.replaceChildren();
+    if (!item) return;
+
+    const head = create('div', '', 'agent-detail-title');
+    const titleWrap = create('div', '', 'stack');
+    titleWrap.append(
+      create('h2', item.scenario.label),
+      create('p', `${item.business.name} · ${item.business.industry} · ${item.scenario.description}`, 'small')
+    );
+    const badge = create('span', item.passed ? 'PASS' : 'FAIL', `pill ${item.passed ? 'agent-status-complete' : 'agent-status-failed'}`);
+    head.append(titleWrap, badge);
+
+    // Stage transition strip
+    const flowStrip = create('div', '', 'agent-sim-flow');
+    const stages = [
+      ['Discovery intake', 'ok'],
+      [`Queue (${item.researchJob?.stage || '—'})`, item.dispatchStatus === 'dispatched' ? 'ok' : 'warn'],
+      [`Agents (${item.progress?.completed || 0}/${item.progress?.total || 0})`, item.runStatus === 'complete' ? 'ok' : 'bad'],
+      [`QA (${item.qaStatus})`, item.qaStatus === 'passed' ? 'ok' : 'warn'],
+      [`Dispatch (${item.dispatchStatus})`, item.dispatchStatus === 'dispatched' ? 'ok' : 'warn']
+    ];
+    for (const [label, tone] of stages) {
+      flowStrip.append(create('span', label, `agent-sim-stage is-${tone}`));
+    }
+
+    // Assertions card
+    const assertSection = create('div', '', 'agent-result-section stack');
+    assertSection.append(create('h3', 'Assertions'));
+    const assertList = create('div', '', 'agent-sim-list');
+    for (const a of item.assertions || []) {
+      const row = create('div', '', 'agent-sim-check-row');
+      const left = create('div', '', 'stack');
+      left.append(create('strong', a.label), create('small', a.detail, 'small'));
+      row.append(left, create('span', a.passed ? 'PASS' : 'FAIL', a.passed ? 'agent-state-ok nowrap-cell' : 'agent-state-bad nowrap-cell'));
+      assertList.append(row);
+    }
+    assertSection.append(assertList);
+
+    // Safety gates table
+    const gatesSection = create('div', '', 'agent-result-section stack');
+    gatesSection.append(create('h3', 'Pre-dispatch safety gates'));
+    const gWrap = create('div', '', 'agent-table-scroll');
+    const gTable = document.createElement('table');
+    gTable.className = 'agent-data-table';
+    const gHead = document.createElement('thead');
+    const ghRow = document.createElement('tr');
+    for (const col of ['Gate', 'Result', 'Detail']) {
+      const th = document.createElement('th');
+      th.scope = 'col';
+      th.textContent = col;
+      ghRow.append(th);
+    }
+    gHead.append(ghRow);
+    const gBody = document.createElement('tbody');
+    for (const g of item.gateChecks || []) {
+      const tr = document.createElement('tr');
+      tr.append(
+        create('td', g.label),
+        create('td', g.passed ? 'PASS' : 'BLOCKED', g.passed ? 'agent-state-ok nowrap-cell' : 'agent-state-bad nowrap-cell'),
+        create('td', g.detail, 'small')
+      );
+      gBody.append(tr);
+    }
+    gTable.append(gHead, gBody);
+    gWrap.append(gTable);
+    gatesSection.append(gWrap);
+
+    // Timeline trace
+    const traceSection = create('div', '', 'agent-result-section stack');
+    const traceHead = create('div', '', 'agent-log-header');
+    traceHead.append(create('h3', `Execution timeline (${(item.timeline || []).length} events)`));
+    const copyTraceBtn = btnWithIcon('copy', 'Copy JSON', async () => {
+      try {
+        await navigator.clipboard.writeText(JSON.stringify(item, null, 2));
+        report('Copied simulation report JSON to clipboard.');
+      } catch {
+        report('Could not access clipboard.', true);
+      }
+    }, 'secondary');
+    copyTraceBtn.type = 'button';
+    traceHead.append(copyTraceBtn);
+    const traceList = create('div', '', 'agent-activity-list');
+    for (const ev of item.timeline || []) {
+      const line = create('div', '', `agent-activity-item agent-sim-trace-${ev.status || 'ok'}`);
+      line.append(
+        create('span', `[${ev.phase}] ${ev.detail}`),
+        create('small', `#${ev.index}`, 'small mono-cell')
+      );
+      traceList.append(line);
+    }
+    traceSection.append(traceHead, traceList);
+
+    const sections = [head, flowStrip, assertSection, gatesSection];
+    if (item.draftPreview) {
+      const mailSection = create('div', '', 'agent-result-section stack');
+      mailSection.append(
+        create('h3', item.dispatchPayload ? 'Dispatched email preview (dry-run)' : 'Held draft preview'),
+        create('p', `To: ${item.draftPreview.to || '—'} · Subject: ${item.draftPreview.subject} · Cited claims: ${item.draftPreview.claimsCount}`, 'small'),
+        create('pre', item.draftPreview.body, 'agent-sim-mail-body')
+      );
+      if (item.dispatchPayload) {
+        mailSection.append(create('p', `Idempotency requestId: ${item.dispatchPayload.requestId} · Thread ID: ${item.dispatchPayload.threadId}`, 'small mono-cell'));
+      }
+      sections.push(mailSection);
+    }
+    sections.push(traceSection);
+    detailCardTarget.replaceChildren(...sections);
+  }
+
+  function renderSimulationResults() {
+    simulationResultsWrap.replaceChildren();
+    if (!simSuiteResult) return;
+    const results = simSuiteResult.results || [];
+    const dispatchedCount = results.filter(r => r.dispatchStatus === 'dispatched').length;
+    const blockedCount = results.filter(r => r.dispatchStatus === 'blocked').length;
+
+    const kpiStrip = create('section', '', 'surface agent-kpi-strip');
+    kpiStrip.append(
+      makeKpiCell('Scenarios passed', `${simSuiteResult.passedCount}/${simSuiteResult.total}`, simSuiteResult.allPassed ? 'All assertions verified' : `${simSuiteResult.failedCount} failed`),
+      makeKpiCell('Dispatched (dry-run)', String(dispatchedCount), 'Completed 7/7 + QA pass'),
+      makeKpiCell('Safely blocked', String(blockedCount), 'Caught by QA or safety gate'),
+      makeKpiCell('Simulation time', `${simSuiteResult.durationMs}ms`, 'In-memory sandbox')
+    );
+
+    const tableCard = create('section', '', 'surface card-pad stack');
+    tableCard.append(create('h2', 'Scenario matrix'));
+    const tWrap = create('div', '', 'agent-table-scroll');
+    const sTable = document.createElement('table');
+    sTable.className = 'agent-data-table';
+    const sHead = document.createElement('thead');
+    const shRow = document.createElement('tr');
+    for (const col of ['Scenario', 'Queue stage', 'Run', 'QA', 'Dispatch', 'Verdict', 'Time']) {
+      const th = document.createElement('th');
+      th.scope = 'col';
+      th.textContent = col;
+      if (col === 'Time') th.className = 'num';
+      shRow.append(th);
+    }
+    sHead.append(shRow);
+    const sBody = document.createElement('tbody');
+    const detailCardTarget = create('section', '', 'surface card-pad stack');
+
+    for (const item of results) {
+      const tr = document.createElement('tr');
+      tr.className = `agent-sim-row${item.id === selectedSimResultId ? ' is-selected' : ''}`;
+      tr.onclick = () => {
+        selectedSimResultId = item.id;
+        for (const r of sBody.querySelectorAll('tr')) r.classList.remove('is-selected');
+        tr.classList.add('is-selected');
+        renderSimulationDetail(detailCardTarget, item);
+      };
+      tr.append(
+        create('td', item.scenario.label),
+        create('td', item.researchJob?.stage || '—', 'mono-cell'),
+        create('td', `${item.runStatus} (${item.progress?.completed || 0}/${item.progress?.total || 0})`, statusTextClass(item.runStatus)),
+        create('td', item.qaStatus, statusTextClass(item.qaStatus)),
+        create('td', item.dispatchStatus, item.dispatchStatus === 'dispatched' ? 'agent-state-ok nowrap-cell' : 'agent-state-active nowrap-cell'),
+        create('td', item.passed ? 'PASS' : 'FAIL', item.passed ? 'agent-state-ok nowrap-cell' : 'agent-state-bad nowrap-cell'),
+        create('td', `${item.durationMs}ms`, 'num')
+      );
+      sBody.append(tr);
+    }
+    sTable.append(sHead, sBody);
+    tWrap.append(sTable);
+    tableCard.append(tWrap);
+
+    const activeItem = results.find(r => r.id === selectedSimResultId) || results[0];
+    renderSimulationDetail(detailCardTarget, activeItem);
+
+    simulationResultsWrap.append(kpiStrip, tableCard, detailCardTarget);
+  }
+
+  async function loadSimulationScenarios(showBusy = false) {
+    if (showBusy) simulationStatus.textContent = 'Refreshing simulation scenarios…';
+    try {
+      const data = await api('/api/agents/simulate');
+      if (!shell.isConnected || currentUser?.id !== ownerId) return;
+      simScenarios = Array.isArray(data.scenarios) ? data.scenarios : [];
+      renderSimulationControls();
+      if (!simSuiteResult) {
+        simulationStatus.textContent = `${simScenarios.length} sandbox scenarios ready. Click "Run full test suite" to verify end-to-end transitions.`;
+      }
+    } catch (error) {
+      renderSimulationControls();
+      simulationStatus.textContent = error.message;
+    }
+  }
+
+  renderSimulationControls();
   syncTabVisibility();
 
   async function advanceVisibleRun(run, tasks) {
@@ -4285,32 +4605,61 @@ async function renderAgentStudio() {
       const progressFill = create('div', '', 'agent-progress-fill');
       progressFill.style.width = `${tasks.length ? Math.round(tasks.filter(task => task.status === 'complete').length / tasks.length * 100) : 0}%`;
       progress.append(progressFill);
+      const formatTaskError = msg => {
+        const clean = String(msg || '').trim();
+        if (!clean) return '';
+        if (/httpMeta/i.test(clean)) {
+          return 'Gemini API returned HTTP 400. Check GEMINI_API_KEY in Settings > Secrets, then click "Retry now".';
+        }
+        return clean;
+      };
       const taskList = create('ol', '', 'agent-task-list');
+      const hasRetryingTask = tasks.some(task => task.status === 'retrying');
       for (const task of tasks) {
         const row = create('li', '', `agent-task agent-task-${task.status}`);
         const label = info.agents?.[task.agent_key]?.label || task.agent_key.replaceAll('_', ' ');
         row.append(create('span', label), create('span', task.status));
-        if (task.last_error) row.append(create('small', task.last_error, 'small'));
+        if (task.last_error) row.append(create('small', formatTaskError(task.last_error), 'small'));
+        if (task.status === 'retrying' && task.available_at) {
+          const waitMs = Date.parse(task.available_at) - Date.now();
+          const waitText = waitMs > 0
+            ? `Scheduled retry in ${fmtDuration(waitMs)} — click "Retry now" to run immediately.`
+            : 'Ready to retry now.';
+          row.append(create('small', waitText, 'small agent-retry-hint'));
+        }
         taskList.append(row);
       }
       const acts = create('div', '', 'actions agent-run-actions');
       acts.append(
-        button('Advance one step now', async ev => {
-          ev.currentTarget.disabled = true;
-          try { await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'advance' }); await load(); }
+        button(hasRetryingTask ? 'Retry now' : 'Advance one step now', async ev => {
+          const btn = ev.currentTarget;
+          if (btn) btn.disabled = true;
+          try {
+            const res = await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: hasRetryingTask ? 'retry_now' : 'advance', forceRetry: true });
+            status.textContent = res.outcome === 'completed'
+              ? `${res.task?.task_key || 'Step'} completed.`
+              : res.outcome === 'complete'
+                ? 'Investigation marked complete.'
+                : res.outcome === 'retrying'
+                  ? `${res.task?.task_key || 'Step'} failed and is scheduled to retry.`
+                  : `Step outcome: ${res.outcome}.`;
+            await load();
+          }
           catch (error) { status.textContent = error.message; }
-          finally { ev.currentTarget.disabled = false; }
+          finally { if (btn) btn.disabled = false; }
         }, 'btn-soft'),
         ...(run.status === 'failed' ? [button('Retry failed steps', async ev => {
-          ev.currentTarget.disabled = true;
+          const btn = ev.currentTarget;
+          if (btn) btn.disabled = true;
           try { await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'retry_failed' }); await load(); }
           catch (error) { status.textContent = error.message; }
-          finally { ev.currentTarget.disabled = false; }
+          finally { if (btn) btn.disabled = false; }
         }, 'btn-soft')] : []),
         ...(run.status === 'queued' || run.status === 'running' ? [button('Cancel run', async ev => {
-          ev.currentTarget.disabled = true;
+          const btn = ev.currentTarget;
+          if (btn) btn.disabled = true;
           try { await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'cancel' }); await load(); }
-          catch (error) { status.textContent = error.message; }
+          catch (error) { status.textContent = error.message; if (btn) btn.disabled = false; }
         }, true)] : [])
       );
 
@@ -4343,9 +4692,28 @@ async function renderAgentStudio() {
       }
       if (draft) {
         const draftRow = draft.outreach_drafts || draft;
+        const researchOut = tasks.find(t => t.task_key === 'business_research')?.output || {};
+        const auditOut = tasks.find(t => t.task_key === 'website_audit')?.output || {};
+        const matchedLead = leads.find(item => item.id === run.business?.id);
+        const autoRecipient = String(
+          draftRow.recipient ||
+          info.resolvedRecipient ||
+          dossier?.outreach?.to ||
+          dossier?.research?.contact?.email ||
+          researchOut.contact?.email ||
+          researchOut.candidateContacts?.find(c => isValidOutreachEmail(c?.email))?.email ||
+          auditOut.lead?.email ||
+          (Array.isArray(auditOut.lead?.emails) ? auditOut.lead.emails.find(isValidOutreachEmail) : '') ||
+          dossier?.audit?.email ||
+          (Array.isArray(dossier?.audit?.emails) ? dossier.audit.emails.find(isValidOutreachEmail) : '') ||
+          run.business?.email ||
+          matchedLead?.email ||
+          ''
+        ).trim().toLowerCase();
         const outreachBox = create('section', '', 'agent-result-section stack');
         outreachBox.append(create('h3', 'Personalized email · approval required'));
-        const toField = field('Recipient', 'to', draftRow.recipient || '', { type: 'email', required: true });
+        const toField = field('Recipient', 'to', autoRecipient, { type: 'email', required: true });
+        if (!draftRow.recipient && autoRecipient) draftRow.recipient = autoRecipient;
         const subjectInput = field('Subject', 'subject', draftRow.subject || '', { required: true, maxLength: 150 });
         const bodyInput = field('Message', 'body', draftRow.body || '', { type: 'textarea', required: true });
         bodyInput.lastChild.rows = 7;
@@ -4353,7 +4721,8 @@ async function renderAgentStudio() {
         const sendActs = create('div', '', 'actions');
         sendActs.append(
           button('Save draft edits', async ev => {
-            ev.currentTarget.disabled = true;
+            const btn = ev.currentTarget;
+            if (btn) btn.disabled = true;
             try {
               await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, {
                 action: 'save_draft', to: toField.lastChild.value, subject: subjectInput.lastChild.value, body: bodyInput.lastChild.value
@@ -4361,10 +4730,11 @@ async function renderAgentStudio() {
               sendStatus.textContent = 'Draft saved and available in Research Queue → Drafts to review.';
               await load();
             } catch (error) { sendStatus.textContent = error.message; }
-            finally { ev.currentTarget.disabled = false; }
+            finally { if (btn) btn.disabled = false; }
           }, 'btn-soft'),
           ...(draftRow.status !== 'sent' && account.mailbox ? [button('Send via Gmail', async ev => {
-            ev.currentTarget.disabled = true;
+            const btn = ev.currentTarget;
+            if (btn) btn.disabled = true;
             sendStatus.textContent = 'Sending the email you approved…';
             try {
               await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, {
@@ -4387,7 +4757,7 @@ async function renderAgentStudio() {
               sendStatus.textContent = `Sent to ${toField.lastChild.value.trim()}.`;
               await load();
             } catch (error) { sendStatus.textContent = error.message; }
-            finally { ev.currentTarget.disabled = false; }
+            finally { if (btn) btn.disabled = false; }
           })] : [])
         );
         outreachBox.append(toField, subjectInput, bodyInput, sendActs, sendStatus);
@@ -4487,11 +4857,12 @@ async function renderAgentStudio() {
   agentPollTimer = setInterval(() => {
     if (currentUser?.id === ownerId && location.hash === '#agents' && !document.hidden && !dialog.open) {
       if (selectedAgentTab === 'studio') load();
-      else loadMetrics(false);
+      else if (selectedAgentTab === 'metrics' || selectedAgentTab === 'diagnostics') loadMetrics(false);
     }
   }, 15000);
   await load();
-  if (selectedAgentTab !== 'studio') await loadMetrics(false);
+  if (selectedAgentTab === 'metrics' || selectedAgentTab === 'diagnostics') await loadMetrics(false);
+  else if (selectedAgentTab === 'simulation') await loadSimulationScenarios(false);
 }
 
 async function openRecurringDiscovery() {
@@ -4721,6 +5092,7 @@ function renderEmptyDiscoverState() {
     $('#results').replaceChildren(empty('search', 'Start a search', 'Choose or enter an industry and enter the city you want to explore.'));
   }
   if ($('#save-all')) $('#save-all').hidden = true;
+  if ($('#export-results-csv')) $('#export-results-csv').hidden = true;
   if ($('#clear-results')) $('#clear-results').hidden = true;
   if ($('#results-pagination')) $('#results-pagination').hidden = true;
   if ($('#results-count')) $('#results-count').textContent = '';
@@ -4812,6 +5184,83 @@ function clearSearchResults() {
   report('Search results cleared. Your saved leads remain safe in Saved Leads.');
 }
 
+function getDomainBadgeToneClass(info) {
+  if (!info) return 'is-deep';
+  if (info.isSharedPlatform || info.relation === 'platform_page' || info.relation === 'platform_subdomain') return 'is-platform';
+  if (info.relation === 'subdomain') return 'is-subdomain';
+  if (info.relation === 'landing_page') return 'is-landing';
+  return 'is-deep';
+}
+
+function buildDomainResolutionTrail(item, { mode = 'compact' } = {}) {
+  const sourceUrl = item?.discoveredUrl || item?.source || item?.website || '';
+  const fallbackUrl = item?.website || item?.source || '';
+  const info = item?.websiteHierarchy?.breadcrumb?.length
+    ? item.websiteHierarchy
+    : (resolveCanonicalDomain(sourceUrl) || resolveCanonicalDomain(fallbackUrl));
+  if (!info) return null;
+
+  const norm = value => String(value || '').replace(/\/+$/, '').toLowerCase();
+  const rootUrl = item?.canonicalDomainUrl || item?.mainWebpage || info.canonicalDomainUrl || info.mainWebpage || '';
+  const discoveredUrl = item?.discoveredUrl || info.discoveredUrl || fallbackUrl;
+  const standaloneUrl = item?.channelMeta?.resolvedStandaloneWebsite || '';
+  const hasDiff = Boolean(
+    rootUrl
+    && discoveredUrl
+    && (norm(rootUrl) !== norm(discoveredUrl) || info.relation !== 'homepage')
+  );
+  if (mode === 'compact' && !hasDiff && !standaloneUrl) return null;
+
+  const badge = create('span', info.label || 'Main site', `domain-rel-badge ${getDomainBadgeToneClass(info)}`);
+  const trail = create('nav', '', 'domain-breadcrumb');
+  trail.setAttribute('aria-label', 'Resolved domain breadcrumb');
+  const crumbs = Array.isArray(info.breadcrumb) && info.breadcrumb.length
+    ? info.breadcrumb
+    : [{ label: info.rootDomain || rootUrl.replace(/^https?:\/\/(?:www\.)?/i, ''), href: rootUrl, kind: 'root', title: rootUrl }];
+
+  crumbs.forEach((crumb, idx) => {
+    if (idx > 0) trail.append(create('span', '›', 'domain-crumb-sep'));
+    const link = website(crumb.href, crumb.label);
+    if (link) {
+      link.className = crumb.kind === 'page' ? 'domain-crumb-current' : 'domain-crumb-link';
+      link.title = crumb.title || crumb.href || '';
+      link.onclick = e => e.stopPropagation();
+      trail.append(link);
+    } else {
+      trail.append(create('span', crumb.label, crumb.kind === 'page' ? 'domain-crumb-current' : 'domain-crumb-link'));
+    }
+  });
+
+  if (mode === 'dossier') {
+    const bar = create('section', '', 'dossier-domain-trail');
+    const left = create('div', '', 'dossier-domain-trail-left');
+    left.append(create('span', 'Domain Trail', 'dossier-domain-trail-label'), badge, trail);
+    bar.append(left);
+    if (standaloneUrl && norm(standaloneUrl) !== norm(rootUrl)) {
+      const target = website(standaloneUrl, `Own site traced: ${standaloneUrl.replace(/^https?:\/\/(?:www\.)?/i, '')} ↗`);
+      if (target) {
+        target.className = 'dossier-domain-trail-target';
+        bar.append(target);
+      }
+    }
+    return bar;
+  }
+
+  const wrap = create('div', '', 'domain-crumb-wrap');
+  const meta = create('div', '', 'domain-crumb-meta');
+  meta.append(badge);
+  if (standaloneUrl && norm(standaloneUrl) !== norm(rootUrl)) {
+    const ownLink = website(standaloneUrl, `→ ${standaloneUrl.replace(/^https?:\/\/(?:www\.)?/i, '').slice(0, 26)}`);
+    if (ownLink) {
+      ownLink.className = 'domain-crumb-link';
+      ownLink.onclick = e => e.stopPropagation();
+      meta.append(ownLink);
+    }
+  }
+  wrap.append(meta, trail);
+  return wrap;
+}
+
 function renderResults() {
   const visibleResults = getVisibleSearchResults();
   const unsavedCount = visibleResults.filter(item => !duplicate(item)).length;
@@ -4820,6 +5269,11 @@ function renderResults() {
     saveAllBtn.hidden = visibleResults.length === 0;
     saveAllBtn.disabled = unsavedCount === 0;
     saveAllBtn.textContent = unsavedCount ? `Save all (${unsavedCount})` : 'All saved';
+  }
+  const exportCsvBtn = $('#export-results-csv');
+  if (exportCsvBtn) {
+    exportCsvBtn.hidden = visibleResults.length === 0;
+    exportCsvBtn.textContent = visibleResults.length ? `Export CSV (${visibleResults.length})` : 'Export CSV';
   }
   const clearBtn = $('#clear-results');
   if (clearBtn) {
@@ -4905,6 +5359,8 @@ function renderResults() {
     if (item.website) tdWeb.append(website(item.website, item.website.replace(/^https?:\/\/(www\.)?/, '').slice(0, 34)));
     else if (item.redditMeta?.permalink) tdWeb.append(website(item.redditMeta.permalink, `reddit.com/r/${item.redditMeta.subreddit}`));
     else tdWeb.append(create('span', 'No website', 'small'));
+    const domainTrail = buildDomainResolutionTrail(item, { mode: 'compact' });
+    if (domainTrail) tdWeb.append(domainTrail);
     const extraPages = [...(item.detectedLandingPages || []), ...(item.detectedNewsletterPages || [])].slice(0, 2);
     if (extraPages.length) {
       const lpRow = create('div', '', 'actions');
@@ -5708,6 +6164,7 @@ function renderBusinessPage() {
   addContactLine('globe', website(lead.website, lead.website) || 'No website listed');
   contactCard.append(cList);
   headerGrid.append(heroCard, contactCard);
+  const dossierDomainTrail = buildDomainResolutionTrail(lead, { mode: 'dossier' });
 
   // Quick Persona Bar inside Business Dossier
   const { persona: activePersona, addedTools: activeAddedTools, activeModuleKeys } = getCurrentPersonaState();
@@ -6822,7 +7279,7 @@ function renderBusinessPage() {
     }, '', 14)
   );
 
-  const nodes = [mobDossierBar, navBar, headerGrid, personaBar];
+  const nodes = [mobDossierBar, navBar, headerGrid, dossierDomainTrail, personaBar].filter(Boolean);
   const originBanner = renderChannelOriginBanner(lead);
   if (originBanner) nodes.push(originBanner);
   if (quickContactStrip.childNodes.length) nodes.push(quickContactStrip);
@@ -8696,7 +9153,57 @@ function renderSettings() {
     twGrid.append(twSid, twTok, twFrom, twAgent);
     twilioCard.append(twGrid);
 
-    panel.append(gmailCard, sbCard, pixelCard, twilioCard);
+    // 5. Gemini API Status & Live Validation (server-side secret only; never collects raw keys in UI)
+    const geminiCard = create('article', '', 'surface card-pad');
+    const geminiPill = create('span', '', 'pill neutral');
+    geminiPill.append(create('i', '', 'status-dot'), document.createTextNode('Checking…'));
+    const geminiRowDesc = 'Verify your configured CUSTOM_GEMINI_API_KEY or GEMINI_API_KEY live against gemini-helium and the gemini-2.5-flash fallback.';
+    const applyGeminiBadge = (pillEl, data) => {
+      let cls = 'pill neutral';
+      let label = 'Checking…';
+      if (!data) {
+        cls = 'pill neutral';
+        label = 'Status unavailable';
+      } else if (!data.configured) {
+        cls = 'pill warn';
+        label = 'Not Configured';
+      } else if (data.lastValidation?.overallOk === true || data.overallOk === true) {
+        cls = 'pill';
+        label = 'Active & Validated';
+      } else if (data.lastValidation?.overallOk === false || data.overallOk === false) {
+        cls = 'pill warn';
+        label = 'Validation Failed';
+      } else {
+        cls = 'pill wait';
+        label = 'Configured · Unverified';
+      }
+      pillEl.className = cls;
+      pillEl.replaceChildren(create('i', '', 'status-dot'), document.createTextNode(label));
+    };
+    const geminiMetaLine = create('p', 'Active source: checking server secret…', 'small');
+    geminiCard.append(
+      cardHead('sparkles', 'amber', 'Gemini API (Agent Studio)', 'Managed securely via server-side CUSTOM_GEMINI_API_KEY or GEMINI_API_KEY in AI Studio Settings → Secrets.', geminiPill),
+      actionRow(
+        'Live Endpoint Validation',
+        geminiRowDesc,
+        btnWithIcon('check', 'Validate & View Status', () => openGeminiStatusModal(data => {
+          applyGeminiBadge(geminiPill, data);
+          geminiMetaLine.textContent = data?.source ? `Active source: ${data.source}${data.lastValidation?.checkedAt ? ` · Last validated ${new Date(data.lastValidation.checkedAt).toLocaleString()}` : ''}` : 'Active source: unknown';
+        }), 'btn-soft')
+      ),
+      geminiMetaLine
+    );
+    api('/api/settings/gemini-validate').then(data => {
+      if (!geminiPill.isConnected) return;
+      applyGeminiBadge(geminiPill, data);
+      geminiMetaLine.textContent = `Active source: ${data.source || 'GEMINI_API_KEY'}${data.lastValidation?.checkedAt ? ` · Last validated ${new Date(data.lastValidation.checkedAt).toLocaleString()}` : ' · Click "Validate & View Status" to verify live.'}`;
+    }).catch(() => {
+      if (!geminiPill.isConnected) return;
+      applyGeminiBadge(geminiPill, null);
+      geminiMetaLine.textContent = 'Could not reach server to check Gemini API status.';
+    });
+
+    panel.append(gmailCard, geminiCard, sbCard, pixelCard, twilioCard);
   } else if (settingsTab === 'outreach') {
     // 1. Sender Identity Card
     const idCard = create('article', '', 'surface card-pad');
@@ -9150,6 +9657,114 @@ function renderSettings() {
   container.replaceChildren(topHeader, shell);
 }
 
+async function openGeminiStatusModal(onStatusChange = null) {
+  const content = create('div', '', 'stack');
+  const note = create('p', 'To use your own Gemini API key without linking a project, add a secret named CUSTOM_GEMINI_API_KEY in AI Studio → Settings → Secrets (it automatically overrides GEMINI_API_KEY). Keys stay strictly on the server and are never stored in the browser.', 'small');
+  const modalBadgeRow = create('div', '', 'actions');
+  const modalBadge = create('span', '', 'pill neutral');
+  modalBadge.append(create('i', '', 'status-dot'), document.createTextNode('Checking…'));
+  modalBadgeRow.append(modalBadge);
+  const configSummary = create('div', '', 'surface card-pad stack');
+  configSummary.append(create('p', 'Checking server configuration…', 'small'));
+  const resultsWrap = create('div', '', 'stack');
+  const statusLine = create('p', '', 'small');
+  statusLine.setAttribute('role', 'status');
+
+  const syncModalBadge = data => {
+    let cls = 'pill neutral';
+    let label = 'Status unavailable';
+    if (data) {
+      if (!data.configured) { cls = 'pill warn'; label = 'Not Configured'; }
+      else if (data.overallOk === true || data.lastValidation?.overallOk === true) { cls = 'pill'; label = 'Active & Validated'; }
+      else if (data.overallOk === false || data.lastValidation?.overallOk === false) { cls = 'pill warn'; label = 'Validation Failed'; }
+      else { cls = 'pill wait'; label = 'Configured · Unverified'; }
+    }
+    modalBadge.className = cls;
+    modalBadge.replaceChildren(create('i', '', 'status-dot'), document.createTextNode(label));
+    if (typeof onStatusChange === 'function' && data) onStatusChange(data);
+  };
+
+  const renderChecks = data => {
+    syncModalBadge(data);
+    const checksList = Array.isArray(data.checks) ? data.checks : data.lastValidation?.checks;
+    configSummary.replaceChildren(
+      kvItem('Secret Name', data.source || 'GEMINI_API_KEY (Settings → Secrets)'),
+      kvItem('Server Status', data.configured ? 'Configured' : 'Missing'),
+      ...(data.lastValidation?.checkedAt
+        ? [kvItem('Last Verified', new Date(data.lastValidation.checkedAt).toLocaleString())]
+        : []),
+      ...(data.hadSurroundingQuotes
+        ? [kvItem('Formatting Warning', 'Surrounding quotes detected around your key — remove quotes in Settings → Secrets.')]
+        : [])
+    );
+    if (Array.isArray(checksList)) {
+      if (!checksList.length) {
+        resultsWrap.replaceChildren(create('p', 'Add CUSTOM_GEMINI_API_KEY or GEMINI_API_KEY in AI Studio → Settings → Secrets, then click "Validate Live Connection".', 'small'));
+        return;
+      }
+      const wrap = create('div', '', 'agent-table-scroll');
+      const table = document.createElement('table');
+      table.className = 'agent-data-table';
+      const thead = document.createElement('thead');
+      const hRow = document.createElement('tr');
+      for (const col of ['Model', 'Status', 'Latency', 'Result']) {
+        const th = document.createElement('th');
+        th.scope = 'col';
+        th.textContent = col;
+        if (col === 'Latency') th.className = 'num';
+        hRow.append(th);
+      }
+      thead.append(hRow);
+      const tbody = document.createElement('tbody');
+      for (const check of checksList) {
+        const tr = document.createElement('tr');
+        tr.append(
+          create('td', check.model, 'mono-cell'),
+          create('td', `${check.ok ? 'PASS' : 'FAIL'} (${check.status})`, check.ok ? 'agent-state-ok nowrap-cell' : 'agent-state-bad nowrap-cell'),
+          create('td', `${check.latencyMs}ms`, 'num'),
+          create('td', check.message, 'small')
+        );
+        tbody.append(tr);
+      }
+      table.append(thead, tbody);
+      wrap.append(table);
+      resultsWrap.replaceChildren(wrap);
+    }
+  };
+
+  const validateBtn = btnWithIcon('sparkles', 'Validate Live Connection', async () => {
+    validateBtn.disabled = true;
+    statusLine.textContent = 'Testing live Gemini endpoints…';
+    try {
+      const data = await api('/api/settings/gemini-validate', {});
+      renderChecks(data);
+      statusLine.textContent = data.overallOk
+        ? 'Live Gemini connection verified. Agent Studio is ready.'
+        : data.configured
+          ? 'Validation failed — review the error details above and update CUSTOM_GEMINI_API_KEY or GEMINI_API_KEY in AI Studio → Settings → Secrets.'
+          : 'No Gemini API key is configured yet in AI Studio → Settings → Secrets.';
+    } catch (error) {
+      statusLine.textContent = error.message;
+    } finally {
+      validateBtn.disabled = false;
+    }
+  });
+  validateBtn.type = 'button';
+
+  const acts = create('div', '', 'actions');
+  acts.append(validateBtn);
+  content.append(note, modalBadgeRow, configSummary, acts, statusLine, resultsWrap);
+  show('Gemini API Status & Live Validation', content);
+
+  try {
+    const initial = await api('/api/settings/gemini-validate');
+    renderChecks(initial);
+  } catch (error) {
+    syncModalBadge(null);
+    configSummary.replaceChildren(create('p', error.message, 'small'));
+  }
+}
+
 /* ---------------- SHARED HELPERS & MODALS ---------------- */
 function field(label, name, value = '', { type = 'text', required = false, maxLength = 160, placeholder = '' } = {}) {
   const wrapper = create('label', label);
@@ -9256,6 +9871,110 @@ function exportLeads() {
   link.href = url; link.download = `jobhunta-leads-${new Date().toLocaleDateString('en-CA')}.csv`;
   document.body.append(link); link.click(); link.remove(); URL.revokeObjectURL(url);
   report(`Exported ${leads.length} lead(s) to CSV.`);
+}
+
+function openBatchDiscoveryCsvExport() {
+  if (!requireTier(3, 'CSV Import & Export', 'Export discovered businesses with canonical root domains and verified email addresses on Gold (Pro) and above.')) return;
+  const visible = getVisibleSearchResults();
+  if (!visible.length && !results.length && !leads.length) {
+    report('Run a discovery search or save leads before exporting CSV.', true);
+    return;
+  }
+
+  const form = create('form', '', 'stack');
+  form.append(create('p', 'Download a spreadsheet-ready CSV containing canonical root domains, resolved URLs, page relations, and verified email status.', 'small'));
+
+  const scopeLabel = create('label', 'Export scope');
+  const scopeSelect = create('select');
+  if (visible.length) scopeSelect.add(new Option(`Current filtered results (${visible.length})`, 'visible'));
+  if (results.length) scopeSelect.add(new Option(`All discovered results in this session (${results.length})`, 'all_results'));
+  if (leads.length) scopeSelect.add(new Option(`Saved workspace leads (${leads.length})`, 'leads'));
+  scopeLabel.append(scopeSelect);
+
+  const optionsWrap = create('div', '', 'csv-export-options');
+
+  const onlyVerifiedLabel = create('label', '', 'csv-export-check');
+  const onlyVerifiedInput = create('input');
+  onlyVerifiedInput.type = 'checkbox';
+  onlyVerifiedInput.checked = false;
+  const onlyVerifiedCopy = create('span');
+  onlyVerifiedCopy.append(
+    create('strong', 'Verified email addresses only'),
+    create('small', 'Include only businesses with an MX-verified or domain/source-verified valid email.')
+  );
+  onlyVerifiedLabel.append(onlyVerifiedInput, onlyVerifiedCopy);
+
+  const dedupeLabel = create('label', '', 'csv-export-check');
+  const dedupeInput = create('input');
+  dedupeInput.type = 'checkbox';
+  dedupeInput.checked = true;
+  const dedupeCopy = create('span');
+  dedupeCopy.append(
+    create('strong', 'Deduplicate by canonical root domain'),
+    create('small', 'Merge multiple landing/sub-pages under one root domain while keeping separate Etsy/Shopify shops distinct.')
+  );
+  dedupeLabel.append(dedupeInput, dedupeCopy);
+
+  optionsWrap.append(onlyVerifiedLabel, dedupeLabel);
+
+  const summary = create('div', '', 'csv-export-summary');
+  const statRows = create('div', '', 'csv-export-stat');
+  const statDomains = create('div', '', 'csv-export-stat');
+  const statVerified = create('div', '', 'csv-export-stat');
+  summary.append(statRows, statDomains, statVerified);
+
+  const actions = create('div', '', 'actions');
+  const downloadBtn = button('Download CSV', null, 'btn-primary');
+  downloadBtn.type = 'submit';
+  const cancelBtn = button('Cancel', () => dialog.close(), 'secondary');
+  actions.append(downloadBtn, cancelBtn);
+
+  const getDataset = () => {
+    if (scopeSelect.value === 'all_results') return results;
+    if (scopeSelect.value === 'leads') return leads;
+    return visible;
+  };
+
+  const refreshPreview = () => {
+    const out = writeDiscoveredBusinessCsv(getDataset(), {
+      onlyVerifiedEmails: onlyVerifiedInput.checked,
+      dedupeByCanonicalDomain: dedupeInput.checked
+    });
+    statRows.replaceChildren(create('strong', String(out.count)), create('span', 'Businesses to export'));
+    statDomains.replaceChildren(create('strong', String(out.uniqueRootDomains)), create('span', 'Canonical root domains'));
+    statVerified.replaceChildren(create('strong', String(out.verifiedEmailCount)), create('span', 'Verified emails'));
+    downloadBtn.disabled = out.count === 0;
+    downloadBtn.textContent = out.count ? `Download CSV (${out.count})` : 'No matching rows';
+    return out;
+  };
+
+  scopeSelect.onchange = refreshPreview;
+  onlyVerifiedInput.onchange = refreshPreview;
+  dedupeInput.onchange = refreshPreview;
+  refreshPreview();
+
+  form.onsubmit = event => {
+    event.preventDefault();
+    const out = refreshPreview();
+    if (!out.count) {
+      report('No businesses matched your export filters.', true);
+      return;
+    }
+    const url = URL.createObjectURL(new Blob(['\uFEFF' + out.csv], { type: 'text/csv;charset=utf-8' }));
+    const link = create('a');
+    const suffix = onlyVerifiedInput.checked ? '-verified-emails' : '';
+    link.href = url;
+    link.download = `jobhunta-discovered${suffix}-${new Date().toLocaleDateString('en-CA')}.csv`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    dialog.close();
+    report(`Exported ${out.count} business(es) (${out.uniqueRootDomains} root domains, ${out.verifiedEmailCount} verified emails) to CSV.`);
+  };
+
+  form.append(scopeLabel, optionsWrap, summary, actions);
+  show('Batch Export Discovered Businesses (CSV)', form);
 }
 
 async function enrichMissingEmails() {
@@ -9967,6 +10686,9 @@ if ($('#autocomb-toggle')) {
 if ($('#clear-results')) {
   $('#clear-results').onclick = clearSearchResults;
 }
+if ($('#export-results-csv')) {
+  $('#export-results-csv').onclick = openBatchDiscoveryCsvExport;
+}
 
 window.addEventListener('beforeunload', () => {
   if (currentUser?.id && results.length) {
@@ -10298,6 +11020,7 @@ $('#search').onsubmit = async event => {
     : 'Connecting to Non-Stop Multi-Stage Local & Web relay…';
   submit.disabled = true; report(); updateScrapeBanner();
   $('#save-all').hidden = true;
+  if ($('#export-results-csv')) $('#export-results-csv').hidden = true;
   if ($('#clear-results')) $('#clear-results').hidden = true;
   $('#results-pagination').hidden = true;
   $('#results-count').textContent = '';

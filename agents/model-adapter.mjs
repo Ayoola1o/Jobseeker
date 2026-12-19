@@ -12,9 +12,36 @@ function parseJsonResponse(value) {
   }
 }
 
+function cleanApiKey(value) {
+  return String(value || '').trim().replace(/^["']+|["']+$/g, '').trim();
+}
+
+export function resolveGeminiApiKey() {
+  const customRaw = String(process.env.CUSTOM_GEMINI_API_KEY ?? '');
+  const customClean = cleanApiKey(customRaw);
+  if (customClean) {
+    const trimmed = customRaw.trim();
+    return {
+      source: 'CUSTOM_GEMINI_API_KEY',
+      value: customClean,
+      configured: true,
+      hadSurroundingQuotes: trimmed !== customClean
+    };
+  }
+  const defaultRaw = String(process.env.GEMINI_API_KEY ?? '');
+  const defaultTrimmed = defaultRaw.trim();
+  const defaultClean = cleanApiKey(defaultRaw);
+  return {
+    source: defaultClean ? 'GEMINI_API_KEY' : 'CUSTOM_GEMINI_API_KEY / GEMINI_API_KEY',
+    value: defaultClean,
+    configured: Boolean(defaultClean),
+    hadSurroundingQuotes: Boolean(defaultTrimmed && defaultTrimmed !== defaultClean)
+  };
+}
+
 function createGeminiClient(apiKey) {
   return new GoogleGenAI({
-    apiKey: apiKey.trim(),
+    apiKey: cleanApiKey(apiKey),
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
   });
 }
@@ -90,32 +117,48 @@ export function extractGroundedSources(interaction) {
   return { sources: sources.slice(0, 20), searchQueries: searchQueries.slice(0, 12) };
 }
 
-function extractGeminiErrorMessage(error) {
+function extractErrorFromBody(rawBody) {
+  const text = typeof rawBody === 'string' ? rawBody.trim() : '';
+  if (!text) return '';
+  try {
+    const parsed = JSON.parse(text);
+    const entry = Array.isArray(parsed) ? parsed[0] : parsed;
+    if (entry?.error?.message) return String(entry.error.message);
+    if (entry?.message) return String(entry.message);
+    const reason = entry?.error?.details?.[0]?.reason;
+    if (reason) return `${entry?.error?.status || 'API_ERROR'}: ${reason}`;
+  } catch {
+    return text.slice(0, 240);
+  }
+  return '';
+}
+
+export function extractGeminiErrorMessage(error) {
   if (error?.error?.message) return String(error.error.message);
   if (error?.data$?.error?.message) return String(error.data$.error.message);
-  const rawBody = typeof error?.body === 'string' ? error.body.trim() : '';
-  if (rawBody) {
-    try {
-      const parsed = JSON.parse(rawBody);
-      if (parsed?.error?.message) return String(parsed.error.message);
-      if (parsed?.message) return String(parsed.message);
-    } catch {
-      return rawBody.slice(0, 240);
-    }
-  }
+  const fromBody = extractErrorFromBody(error?.body) || extractErrorFromBody(error?.cause?.body);
+  if (fromBody) return fromBody;
   const msg = String(error?.message || 'AI request failed.');
-  if (/httpMeta/i.test(msg)) return 'Gemini API rejected the request. Check input size and retry.';
+  if (/httpMeta/i.test(msg)) {
+    const status = Number(error?.status || error?.statusCode || error?.rawResponse?.status) || 400;
+    return `Gemini API returned HTTP ${status}. Check GEMINI_API_KEY in Settings > Secrets and retry.`;
+  }
   return msg;
 }
 
-function mapGeminiError(error) {
+export function mapGeminiError(error) {
   const status = Number(error?.status || error?.statusCode || error?.rawResponse?.status) || 502;
+  const rawBody = String(error?.body || error?.cause?.body || '');
   const rawMsg = extractGeminiErrorMessage(error);
-  if (status === 403 || /PERMISSION_DENIED|API_KEY_INVALID/i.test(rawMsg)) {
+  const combined = `${rawMsg}\n${rawBody}`;
+  if (status === 403 || status === 401 || /PERMISSION_DENIED|API_KEY_INVALID|API key not valid|API key expired|UNAUTHENTICATED/i.test(combined)) {
     return Object.assign(new Error('Gemini API key is missing or invalid. Check GEMINI_API_KEY in Settings > Secrets.'), { status: 403 });
   }
-  if (status === 429 || /RESOURCE_EXHAUSTED|quota|too_many_requests/i.test(rawMsg)) {
+  if (status === 429 || /RESOURCE_EXHAUSTED|quota|too_many_requests/i.test(combined)) {
     return Object.assign(new Error('Gemini API quota reached. Try again later or check your key in Settings > Secrets.'), { status: 429 });
+  }
+  if (status === 503 || /service_unavailable|high demand|UNAVAILABLE/i.test(combined)) {
+    return Object.assign(new Error('Gemini model is temporarily overloaded. Please retry in a moment.'), { status: 503 });
   }
   if (error?.name === 'RequestTimeoutError' || error?.name === 'TimeoutError' || /timed out/i.test(rawMsg)) {
     return Object.assign(new Error('AI request timed out. Please retry this step.'), { status: 504 });
@@ -123,18 +166,19 @@ function mapGeminiError(error) {
   return Object.assign(new Error(rawMsg.slice(0, 240)), { status: status >= 400 && status < 600 ? status : 502 });
 }
 
-export function createGeminiAdapter({ apiKey = process.env.GEMINI_API_KEY, model = 'gemini-helium', fetchFn } = {}) {
+export function createGeminiAdapter({ apiKey = resolveGeminiApiKey().value, model = 'gemini-helium', fetchFn } = {}) {
   return {
     provider: 'gemini',
     model,
     async generateJson({ system, prompt, signal, timeoutMs = 25000, useSearch = false }) {
-      if (!apiKey?.trim()) throw new Error('Set GEMINI_API_KEY to run business intelligence agents.');
+      const normalizedKey = cleanApiKey(apiKey);
+      if (!normalizedKey) throw new Error('Set GEMINI_API_KEY to run business intelligence agents.');
       // Preserve injected fetchFn compatibility for existing unit tests.
       if (typeof fetchFn === 'function') {
         const legacyModel = model === 'gemini-helium' ? 'gemini-2.5-flash' : model;
         const response = await fetchFn(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(legacyModel)}:generateContent`, {
           method: 'POST',
-          headers: { 'x-goog-api-key': apiKey.trim(), 'Content-Type': 'application/json' },
+          headers: { 'x-goog-api-key': normalizedKey, 'Content-Type': 'application/json' },
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: system }] },
             contents: [{ role: 'user', parts: [{ text: prompt }] }],
@@ -149,7 +193,7 @@ export function createGeminiAdapter({ apiKey = process.env.GEMINI_API_KEY, model
         return parseJsonResponse(candidate.content?.parts?.map(part => part.text || '').join('\n'));
       }
       try {
-        const ai = createGeminiClient(apiKey);
+        const ai = createGeminiClient(normalizedKey);
         const reqOpts = { timeout_ms: timeoutMs, ...(signal ? { signal } : {}) };
         let interaction;
         try {
@@ -164,6 +208,9 @@ export function createGeminiAdapter({ apiKey = process.env.GEMINI_API_KEY, model
           }, reqOpts);
         } catch (firstErr) {
           const firstStatus = Number(firstErr?.status || firstErr?.statusCode || firstErr?.rawResponse?.status);
+          const firstBody = String(firstErr?.body || firstErr?.cause?.body || '');
+          const isAuthError = firstStatus === 401 || firstStatus === 403 || /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(firstBody);
+          if (isAuthError) throw firstErr;
           if (firstStatus === 400) {
             interaction = await ai.interactions.create({
               model,
@@ -172,6 +219,20 @@ export function createGeminiAdapter({ apiKey = process.env.GEMINI_API_KEY, model
               ...(useSearch ? { tools: [{ type: 'google_search' }] } : {}),
               store: false
             }, reqOpts);
+          } else if (firstStatus === 503 && !useSearch) {
+            // Fall back to gemini-2.5-flash when gemini-helium experiences a temporary 503 demand spike.
+            const fallback = await ai.models.generateContent({
+              model: 'gemini-2.5-flash',
+              contents: prompt,
+              config: {
+                systemInstruction: `${system}\n\nReturn strictly valid JSON only.`,
+                responseMimeType: 'application/json',
+                temperature: 0.2
+              }
+            });
+            const fallbackText = String(fallback?.text || '').trim();
+            if (!fallbackText) throw firstErr;
+            return parseJsonResponse(fallbackText);
           } else {
             throw firstErr;
           }
@@ -187,13 +248,14 @@ export function createGeminiAdapter({ apiKey = process.env.GEMINI_API_KEY, model
 }
 
 export async function runGroundedSearchBrief({
-  apiKey = process.env.GEMINI_API_KEY,
+  apiKey = resolveGeminiApiKey().value,
   model = 'gemini-helium',
   business = {},
   query = '',
   timeoutMs = 30000
 } = {}) {
-  if (!apiKey?.trim()) {
+  const normalizedKey = cleanApiKey(apiKey);
+  if (!normalizedKey) {
     throw Object.assign(new Error('Set GEMINI_API_KEY in Settings > Secrets to run live Google Search research.'), { status: 503 });
   }
   const cleanName = String(business?.name || '').trim().slice(0, 180);
@@ -241,6 +303,106 @@ export async function runGroundedSearchBrief({
   } catch (error) {
     throw mapGeminiError(error);
   }
+}
+
+export async function validateGeminiConnection({
+  apiKey = undefined,
+  timeoutMs = 15000
+} = {}) {
+  const resolved = apiKey === undefined ? resolveGeminiApiKey() : null;
+  const raw = apiKey === undefined ? resolved.value : String(apiKey ?? '');
+  const trimmed = raw.trim();
+  const normalizedKey = cleanApiKey(raw);
+  const hadSurroundingQuotes = apiKey === undefined
+    ? resolved.hadSurroundingQuotes
+    : Boolean(trimmed && trimmed !== normalizedKey);
+  const source = apiKey === undefined ? resolved.source : 'Custom key';
+  const checkedAt = new Date().toISOString();
+
+  if (!normalizedKey) {
+    return {
+      configured: false,
+      source,
+      hadSurroundingQuotes,
+      overallOk: false,
+      checkedAt,
+      checks: []
+    };
+  }
+
+  const ai = createGeminiClient(normalizedKey);
+  const checks = [];
+
+  // 1. Primary Agent Studio model: gemini-helium (Interactions API)
+  const t0 = Date.now();
+  try {
+    await ai.interactions.create({
+      model: 'gemini-helium',
+      input: 'Reply with {"ok":true}',
+      system_instruction: 'Return valid JSON only.',
+      generation_config: { thinking_level: 'minimal' },
+      store: false
+    }, { timeout_ms: timeoutMs });
+    checks.push({
+      id: 'interactions_helium',
+      label: 'Primary Agent Studio model',
+      model: 'gemini-helium (Interactions API)',
+      ok: true,
+      status: 200,
+      latencyMs: Math.max(1, Date.now() - t0),
+      message: 'Connected and responded successfully.'
+    });
+  } catch (error) {
+    const mapped = mapGeminiError(error);
+    checks.push({
+      id: 'interactions_helium',
+      label: 'Primary Agent Studio model',
+      model: 'gemini-helium (Interactions API)',
+      ok: false,
+      status: mapped.status || 502,
+      latencyMs: Math.max(1, Date.now() - t0),
+      message: mapped.message
+    });
+  }
+
+  // 2. Fallback model: gemini-2.5-flash (generateContent API)
+  const t1 = Date.now();
+  try {
+    await ai.models.generateContent({
+      model: 'gemini-2.5-flash',
+      contents: 'Reply with {"ok":true}',
+      config: { responseMimeType: 'application/json', temperature: 0 }
+    });
+    checks.push({
+      id: 'generate_content_flash',
+      label: 'Automatic 503 fallback model',
+      model: 'gemini-2.5-flash (generateContent)',
+      ok: true,
+      status: 200,
+      latencyMs: Math.max(1, Date.now() - t1),
+      message: 'Connected and responded successfully.'
+    });
+  } catch (error) {
+    const mapped = mapGeminiError(error);
+    checks.push({
+      id: 'generate_content_flash',
+      label: 'Automatic 503 fallback model',
+      model: 'gemini-2.5-flash (generateContent)',
+      ok: false,
+      status: mapped.status || 502,
+      latencyMs: Math.max(1, Date.now() - t1),
+      message: mapped.message
+    });
+  }
+
+  return {
+    configured: true,
+    source,
+    hadSurroundingQuotes,
+    overallOk: checks.some(item => item.ok),
+    checkedAt,
+    checks
+  };
 }
 
 export function createModelAdapter({ provider = 'gemini', ...options } = {}) {

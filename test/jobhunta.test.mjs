@@ -9,10 +9,14 @@ import {
   SOCIAL_DIRECTORY_PACKS,
   LAUNCH_DOMAIN_MODES,
   REDDIT_SUBREDDIT_PACKS,
-  classifyRentedOrIntermediaryUrl
+  classifyRentedOrIntermediaryUrl,
+  getRootDomain,
+  resolveMainWebpage,
+  resolveCanonicalDomain,
+  attachWebsiteHierarchy
 } from '../public/discovery.mjs';
 import assert from 'node:assert/strict';
-import { readBusinessCsv, writeBusinessCsv } from '../public/csv.mjs';
+import { readBusinessCsv, writeBusinessCsv, writeDiscoveredBusinessCsv, getVerifiedEmailsForExport } from '../public/csv.mjs';
 import {
   detectPlatform,
   analyzePageAudit,
@@ -1744,4 +1748,187 @@ test('Security: rejects private IPv4, IPv6, IPv4-mapped IPv6, unsupported protoc
       body: { cancel: async () => {} }
     })
   }), /exceeded maximum allowed size/i);
+});
+
+test('Main webpage tracking resolves Etsy shops, landing pages, subdomains, multi-part TLDs, and backfills from parent homepage', async () => {
+  // Root domain extraction handles multi-part public suffixes
+  assert.equal(getRootDomain('www.etsy.com'), 'etsy.com');
+  assert.equal(getRootDomain('shop.acme.co.uk'), 'acme.co.uk');
+  assert.equal(getRootDomain('lp.acmeplumbing.com'), 'acmeplumbing.com');
+  assert.equal(getRootDomain('dreknows.systeme.io'), 'systeme.io');
+
+  // Shared marketplace page (exact user example)
+  const etsy = resolveMainWebpage('https://www.etsy.com/shop/CoinsForAnythingET');
+  assert.equal(etsy.mainWebpage, 'https://www.etsy.com');
+  assert.equal(etsy.rootDomain, 'etsy.com');
+  assert.equal(etsy.relation, 'platform_page');
+  assert.equal(etsy.isSharedPlatform, true);
+  assert.equal(etsy.isDeepPage, true);
+  assert.equal(etsy.identity, 'etsy.com/shop/CoinsForAnythingET');
+
+  // Two Etsy shops keep distinct identities while tracking the same main webpage
+  const etsyAttached = attachWebsiteHierarchy({
+    name: 'CoinsForAnythingET',
+    website: 'https://www.etsy.com/shop/CoinsForAnythingET',
+    source: 'https://www.etsy.com/shop/CoinsForAnythingET'
+  });
+  assert.equal(etsyAttached.website, 'https://www.etsy.com/shop/CoinsForAnythingET');
+  assert.equal(etsyAttached.mainWebpage, 'https://www.etsy.com');
+  assert.equal(etsyAttached.rootDomain, 'etsy.com');
+
+  // Independent landing page on subdomain
+  const sub = resolveMainWebpage('https://lp.acmeplumbing.com/free-quote?utm_source=meta');
+  assert.equal(sub.mainWebpage, 'https://acmeplumbing.com');
+  assert.equal(sub.pageOrigin, 'https://lp.acmeplumbing.com');
+  assert.equal(sub.relation, 'subdomain');
+  assert.equal(sub.isLandingPage, true);
+  assert.equal(sub.isSubdomain, true);
+  assert.equal(sub.isSharedPlatform, false);
+
+  // Multi-part TLD subdomain
+  const ukSub = resolveMainWebpage('https://shop.acme.co.uk/products/widget');
+  assert.equal(ukSub.mainWebpage, 'https://acme.co.uk');
+  assert.equal(ukSub.rootDomain, 'acme.co.uk');
+  assert.equal(ukSub.relation, 'subdomain');
+
+  // Deep landing page on root domain
+  const lp = resolveMainWebpage('https://www.acmeplumbing.com/lp/summer-special');
+  assert.equal(lp.mainWebpage, 'https://www.acmeplumbing.com');
+  assert.equal(lp.relation, 'landing_page');
+
+  // Shared platform tenant subdomain preserves tenantHome while tracking platform root
+  const shopifySub = resolveMainWebpage('https://lindas-fit-club.myshopify.com/collections/all');
+  assert.equal(shopifySub.mainWebpage, 'https://myshopify.com');
+  assert.equal(shopifySub.tenantHome, 'https://lindas-fit-club.myshopify.com');
+  assert.equal(shopifySub.relation, 'platform_subdomain');
+  assert.equal(shopifySub.isSharedPlatform, true);
+
+  // Standard homepage
+  const home = resolveMainWebpage('https://acmeplumbing.com/');
+  assert.equal(home.mainWebpage, 'https://acmeplumbing.com');
+  assert.equal(home.relation, 'homepage');
+
+  // inspectBusinessWebsite backfills missing contact info from the main root webpage for independent subdomains
+  const fetchedUrls = [];
+  const inspected = await inspectBusinessWebsite('https://lp.acmeplumbing.com/free-quote', {
+    forceRefresh: true,
+    checkCname: false,
+    fetchPageFn: async url => {
+      fetchedUrls.push(url);
+      if (url.includes('lp.acmeplumbing.com')) {
+        return {
+          url,
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+          html: '<html><head><title>Free Quote Offer</title></head><body><h1>Get a Quote</h1></body></html>'
+        };
+      }
+      return {
+        url,
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+        html: '<html><head><title>Acme Plumbing</title></head><body><a href="mailto:hello@acmeplumbing.com">Email</a><a href="tel:+15125550199">Call</a></body></html>'
+      };
+    }
+  });
+  assert.deepEqual(fetchedUrls, ['https://lp.acmeplumbing.com/free-quote', 'https://acmeplumbing.com']);
+  assert.equal(inspected.mainWebpage, 'https://acmeplumbing.com');
+  assert.equal(inspected.parentHomepageInspected, true);
+  assert.equal(inspected.email, 'hello@acmeplumbing.com');
+  assert.equal(inspected.phone, '+15125550199');
+
+  // resolveCanonicalDomain builds structured breadcrumbs for Shopify subdomains and Etsy shops
+  const shopifyCanon = resolveCanonicalDomain('https://store.myshopify.com/collections/all');
+  assert.equal(shopifyCanon.rootDomain, 'myshopify.com');
+  assert.equal(shopifyCanon.canonicalDomainUrl, 'https://myshopify.com');
+  assert.deepEqual(
+    shopifyCanon.breadcrumb.map(b => [b.kind, b.label]),
+    [
+      ['root', 'myshopify.com'],
+      ['tenant', 'store.myshopify.com'],
+      ['page', 'store.myshopify.com/collections/all']
+    ]
+  );
+
+  const etsyCanon = resolveCanonicalDomain('https://www.etsy.com/shop/CoinsForAnythingET');
+  assert.equal(etsyCanon.rootDomain, 'etsy.com');
+  assert.equal(etsyCanon.canonicalDomainUrl, 'https://www.etsy.com');
+  assert.deepEqual(
+    etsyCanon.breadcrumb.map(b => [b.kind, b.label]),
+    [
+      ['root', 'etsy.com'],
+      ['page', 'etsy.com/shop/CoinsForAnythingET']
+    ]
+  );
+});
+
+test('Batch CSV export outputs canonical root domains, verified email status, and keeps shared-platform tenants distinct', () => {
+  const sample = [
+    {
+      name: 'Acme Plumbing',
+      website: 'https://lp.acme.co.uk/free-quote',
+      source: 'https://lp.acme.co.uk/free-quote',
+      email: 'info@acme.co.uk',
+      emails: ['info@acme.co.uk', 'not-an-email'],
+      candidateContacts: [{ email: 'owner@acme.co.uk', mxValid: true, domainMatch: true }],
+      city: 'London',
+      country: 'UK',
+      platform: 'WordPress'
+    },
+    {
+      name: 'Acme Plumbing Blog',
+      website: 'https://blog.acme.co.uk/tips',
+      source: 'https://blog.acme.co.uk/tips',
+      email: 'hello@acme.co.uk',
+      emailSources: { 'hello@acme.co.uk': 'https://acme.co.uk/contact' }
+    },
+    {
+      name: 'CoinsForAnythingET',
+      website: 'https://www.etsy.com/shop/CoinsForAnythingET',
+      source: 'https://www.etsy.com/shop/CoinsForAnythingET',
+      email: 'shop@coinsforanything.com',
+      emailSources: { 'shop@coinsforanything.com': 'https://www.etsy.com/shop/CoinsForAnythingET' }
+    },
+    {
+      name: 'MapCuts',
+      website: 'https://www.etsy.com/shop/MapCuts',
+      source: 'https://www.etsy.com/shop/MapCuts',
+      email: 'hello@mapcuts.com',
+      emailVerified: true
+    },
+    {
+      name: '=HYPERLINK("bad")',
+      website: 'https://store.myshopify.com/collections/all',
+      source: 'https://store.myshopify.com/collections/all',
+      email: ''
+    }
+  ];
+
+  // Email helper picks MX-verified first and ignores malformed addresses
+  const acmeMail = getVerifiedEmailsForExport(sample[0]);
+  assert.equal(acmeMail.primaryEmail, 'owner@acme.co.uk');
+  assert.equal(acmeMail.emailVerificationStatus, 'mx_verified');
+  assert.equal(acmeMail.isVerified, true);
+  assert.deepEqual(acmeMail.allEmails, ['owner@acme.co.uk', 'info@acme.co.uk']);
+
+  // Deduplicated export collapses both acme.co.uk pages into 1 while keeping both Etsy shops & Shopify store
+  const full = writeDiscoveredBusinessCsv(sample, { dedupeByCanonicalDomain: true });
+  assert.equal(full.count, 4);
+  assert.equal(full.dedupedCount, 1);
+  assert.equal(full.uniqueRootDomains, 3); // acme.co.uk, etsy.com, myshopify.com
+  assert.match(full.csv, /^canonical_root_domain,canonical_domain_url,discovered_url,/);
+  assert.match(full.csv, /acme\.co\.uk,https:\/\/acme\.co\.uk,https:\/\/lp\.acme\.co\.uk\/free-quote/);
+  assert.match(full.csv, /etsy\.com,https:\/\/www\.etsy\.com,https:\/\/www\.etsy\.com\/shop\/CoinsForAnythingET/);
+  assert.match(full.csv, /etsy\.com,https:\/\/www\.etsy\.com,https:\/\/www\.etsy\.com\/shop\/MapCuts/);
+  assert.match(full.csv, /myshopify\.com,https:\/\/myshopify\.com,https:\/\/store\.myshopify\.com\/collections\/all/);
+  // Formula injection neutralized
+  assert.match(full.csv, /'=HYPERLINK/);
+
+  // Verified-only filter excludes unverified external discovery & missing email rows
+  const verifiedOnly = writeDiscoveredBusinessCsv(sample, {
+    dedupeByCanonicalDomain: true,
+    onlyVerifiedEmails: true
+  });
+  assert.equal(verifiedOnly.count, 2); // Acme (mx_verified) and MapCuts (emailVerified: true)
+  assert.equal(verifiedOnly.verifiedEmailCount, 2);
 });

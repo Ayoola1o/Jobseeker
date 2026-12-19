@@ -2,7 +2,7 @@ import { createSharedContext } from './shared-context.mjs';
 
 const isoNow = clock => new Date(clock()).toISOString();
 
-export async function advanceAgentRun({ runId, repository, registry, clock = Date.now, signal }) {
+export async function advanceAgentRun({ runId, repository, registry, clock = Date.now, signal, forceDue = false }) {
   let run = await repository.getRun(runId);
   if (!run) throw new Error('Agent run not found.');
   let tasks = await repository.listTasks(runId);
@@ -22,7 +22,7 @@ export async function advanceAgentRun({ runId, repository, registry, clock = Dat
   const failed = tasks.some(task => task.status === 'failed');
   const runnable = tasks
     .filter(task => ['pending', 'retrying'].includes(task.status) || (task.status === 'running' && task.lease_until && Date.parse(task.lease_until) <= clock()))
-    .filter(task => !task.available_at || Date.parse(task.available_at) <= clock())
+    .filter(task => (forceDue && task.status === 'retrying') || !task.available_at || Date.parse(task.available_at) <= clock())
     .filter(task => (task.dependencies || []).every(key => completed.has(key)))
     .sort((a, b) => (a.sequence || 0) - (b.sequence || 0));
 

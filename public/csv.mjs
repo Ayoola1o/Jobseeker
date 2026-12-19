@@ -1,3 +1,5 @@
+import { resolveCanonicalDomain } from './discovery.mjs';
+
 const columns = {
   business_name: 'name', email: 'email', phone_number: 'phone', website: 'website',
   about_business: 'about', industry: 'industry', address: 'address', city: 'city',
@@ -159,4 +161,234 @@ export function writeBusinessCsv(leads) {
     ].map(escapeCsvField).join(','));
   }
   return lines.join('\r\n');
+}
+
+function escapeSafeExportField(value = '') {
+  let text = String(value ?? '');
+  if (/^[=\t\r]/.test(text) || (/^[+\-@]/.test(text) && !/^[+]\d[\d\s().-]{5,}$/.test(text) && !emailRegex.test(text))) {
+    text = "'" + text;
+  }
+  return escapeCsvField(text);
+}
+
+function normalizeCandidateEmail(raw = '') {
+  const cleaned = cleanScraperValue(String(raw || '')).toLowerCase();
+  if (!cleaned) return '';
+  if (emailRegex.test(cleaned)) return cleaned;
+  const match = cleaned.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i);
+  return match && emailRegex.test(match[0]) ? match[0].toLowerCase() : '';
+}
+
+export function getVerifiedEmailsForExport(item = {}) {
+  const seen = new Set();
+  const ordered = [];
+  const verifiedSet = new Set();
+  const mxVerifiedSet = new Set();
+  const sourceMap = item?.emailSources && typeof item.emailSources === 'object' ? item.emailSources : {};
+  const itemRoot = resolveCanonicalDomain(item?.website || item?.source || '')?.rootDomain || '';
+
+  const record = (rawEmail, { verified = false, mxVerified = false } = {}) => {
+    const email = normalizeCandidateEmail(rawEmail);
+    if (!email) return;
+    if (verified) verifiedSet.add(email);
+    if (mxVerified) mxVerifiedSet.add(email);
+    if (!seen.has(email)) {
+      seen.add(email);
+      ordered.push(email);
+    }
+  };
+
+  if (Array.isArray(item?.candidateContacts)) {
+    for (const c of item.candidateContacts) {
+      const hasMx = Boolean(c?.mxValid || c?.mxVerified || c?.status === 'verified' || c?.verificationStatus === 'verified');
+      const domainMatch = Boolean(c?.domainMatch);
+      record(c?.email, { verified: hasMx || domainMatch, mxVerified: hasMx });
+    }
+  }
+
+  const itemVerified = Boolean(
+    item?.emailVerified
+    || item?.emailVerificationStatus === 'verified'
+    || item?.emailVerificationStatus === 'mx_verified'
+    || item?.verificationStatus === 'verified'
+    || item?.verificationStatus === 'confirmed'
+  );
+
+  for (const [k] of Object.entries(sourceMap)) {
+    const em = normalizeCandidateEmail(k);
+    if (!em) continue;
+    const emailHost = em.split('@')[1] || '';
+    const sameDomain = Boolean(itemRoot && (emailHost === itemRoot || emailHost.endsWith('.' + itemRoot)));
+    record(em, { verified: itemVerified || sameDomain, mxVerified: Boolean(item?.emailMxVerified) });
+  }
+
+  if (Array.isArray(item?.emails)) {
+    for (const raw of item.emails) {
+      const em = normalizeCandidateEmail(raw);
+      if (!em) continue;
+      const emailHost = em.split('@')[1] || '';
+      const sameDomain = Boolean(itemRoot && (emailHost === itemRoot || emailHost.endsWith('.' + itemRoot)));
+      record(em, { verified: itemVerified || sameDomain, mxVerified: Boolean(item?.emailMxVerified) });
+    }
+  }
+
+  if (item?.email) {
+    const em = normalizeCandidateEmail(item.email);
+    if (em) {
+      const emailHost = em.split('@')[1] || '';
+      const sameDomain = Boolean(itemRoot && (emailHost === itemRoot || emailHost.endsWith('.' + itemRoot)));
+      record(em, { verified: itemVerified || sameDomain, mxVerified: Boolean(item?.emailMxVerified) });
+    }
+  }
+
+  // Prefer MX-verified first, then domain/source-verified, then discovered.
+  ordered.sort((a, b) => {
+    const rank = e => (mxVerifiedSet.has(e) ? 3 : verifiedSet.has(e) ? 2 : 1);
+    return rank(b) - rank(a);
+  });
+
+  const primaryEmail = ordered[0] || '';
+  const emailVerificationStatus = !primaryEmail
+    ? 'missing'
+    : mxVerifiedSet.has(primaryEmail)
+      ? 'mx_verified'
+      : verifiedSet.has(primaryEmail)
+        ? 'verified'
+        : 'discovered';
+
+  return {
+    primaryEmail,
+    allEmails: ordered,
+    verifiedEmails: ordered.filter(e => verifiedSet.has(e) || mxVerifiedSet.has(e)),
+    emailVerificationStatus,
+    isVerified: emailVerificationStatus === 'verified' || emailVerificationStatus === 'mx_verified'
+  };
+}
+
+export function writeDiscoveredBusinessCsv(items = [], opts = {}) {
+  const {
+    onlyVerifiedEmails = false,
+    onlyWithEmail = false,
+    dedupeByCanonicalDomain = false
+  } = opts;
+
+  const headers = [
+    'canonical_root_domain',
+    'canonical_domain_url',
+    'discovered_url',
+    'page_relation',
+    'standalone_website',
+    'business_name',
+    'verified_email',
+    'email_verification_status',
+    'all_emails',
+    'phone_number',
+    'website',
+    'platform',
+    'verification_status',
+    'industry',
+    'location',
+    'city',
+    'country',
+    'source',
+    'discovery_provider',
+    'search_rank',
+    'facebook',
+    'instagram',
+    'linkedin',
+    'twitter'
+  ];
+
+  const rows = [];
+  const seenKeys = new Set();
+  const rootDomainSet = new Set();
+  let skippedCount = 0;
+  let dedupedCount = 0;
+  let verifiedEmailCount = 0;
+
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || typeof item !== 'object') {
+      skippedCount++;
+      continue;
+    }
+    const emailInfo = getVerifiedEmailsForExport(item);
+    if (onlyVerifiedEmails && !emailInfo.isVerified) {
+      skippedCount++;
+      continue;
+    }
+    if (onlyWithEmail && !emailInfo.primaryEmail) {
+      skippedCount++;
+      continue;
+    }
+
+    const sourceUrl = item.discoveredUrl || item.source || item.website || '';
+    const fallbackUrl = item.website || item.source || '';
+    const hierarchy = item.websiteHierarchy?.canonicalDomainUrl
+      ? item.websiteHierarchy
+      : (resolveCanonicalDomain(sourceUrl) || resolveCanonicalDomain(fallbackUrl));
+
+    const canonicalRootDomain = item.rootDomain || hierarchy?.rootDomain || '';
+    const canonicalDomainUrl = item.canonicalDomainUrl || item.mainWebpage || hierarchy?.canonicalDomainUrl || hierarchy?.mainWebpage || '';
+    const discoveredUrl = item.discoveredUrl || hierarchy?.discoveredUrl || sourceUrl;
+    const pageRelation = hierarchy?.label || item.pageRelation || '';
+    const standaloneWebsite = item.channelMeta?.resolvedStandaloneWebsite || '';
+
+    if (dedupeByCanonicalDomain) {
+      // Preserve distinct tenants/shops on shared platforms (e.g. two Etsy shops or Shopify stores)
+      const dedupeKey = hierarchy?.isSharedPlatform
+        ? `shared:${hierarchy.identity || discoveredUrl.toLowerCase()}`
+        : canonicalRootDomain
+          ? `root:${canonicalRootDomain.toLowerCase()}`
+          : `name:${String(item.name || '').trim().toLowerCase()}`;
+      if (dedupeKey && seenKeys.has(dedupeKey)) {
+        dedupedCount++;
+        continue;
+      }
+      if (dedupeKey) seenKeys.add(dedupeKey);
+    }
+
+    if (canonicalRootDomain) rootDomainSet.add(canonicalRootDomain.toLowerCase());
+    if (emailInfo.isVerified) verifiedEmailCount++;
+
+    const locationText = [item.registeredLocation || item.city || item.state, item.country, item.address]
+      .filter(Boolean)
+      .join(' · ');
+
+    rows.push([
+      canonicalRootDomain,
+      canonicalDomainUrl,
+      discoveredUrl,
+      pageRelation,
+      standaloneWebsite,
+      item.name || '',
+      emailInfo.primaryEmail,
+      emailInfo.emailVerificationStatus,
+      emailInfo.allEmails.join('; '),
+      item.phone || '',
+      item.website || '',
+      item.platform || '',
+      item.verificationStatus || '',
+      item.industry || '',
+      locationText,
+      item.city || '',
+      item.country || '',
+      item.source || '',
+      item.discoveryProvider || '',
+      item.searchRank ?? '',
+      item.facebook || '',
+      item.instagram || '',
+      item.linkedin || '',
+      item.twitter || ''
+    ]);
+  }
+
+  const lines = [headers.join(','), ...rows.map(row => row.map(escapeSafeExportField).join(','))];
+  return {
+    csv: lines.join('\r\n'),
+    count: rows.length,
+    verifiedEmailCount,
+    uniqueRootDomains: rootDomainSet.size,
+    skippedCount,
+    dedupedCount
+  };
 }

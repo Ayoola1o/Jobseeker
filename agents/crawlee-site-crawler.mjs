@@ -1,4 +1,7 @@
 import { CheerioCrawler, MemoryStorageBackend } from 'crawlee';
+import { resolveCanonicalDomain } from '../public/discovery.mjs';
+
+export { resolveCanonicalDomain };
 
 const SKIP_PATH = /\.(?:7z|avi|bmp|css|csv|docx?|eot|gif|gz|ico|jpe?g|js|json|m4a|mp[34]|pdf|png|pptx?|rar|rss|svg|tar|tiff?|webm|woff2?|xlsx?|xml|zip)$/i;
 const TRACKING_PARAMS = /^(?:fbclid|gclid|mc_[ce]id|ref|utm_.+)$/i;
@@ -51,6 +54,8 @@ export async function crawlBusinessWebsite({
       if (initialPage.url) start.href = initialPage.url;
     } catch {}
   }
+  const originalDiscoveredUrl = checkpoint?.discoveredUrl || website || start.href;
+  const canonicalDomainInfo = resolveCanonicalDomain(originalDiscoveredUrl) || resolveCanonicalDomain(start.href);
   const origin = start.origin;
   const pageLimit = Math.max(5, Math.min(100, Math.round(Number(maxPages) || 25)));
   const priorVisited = [...new Set((checkpoint?.visitedUrls || []).map(url => crawlableUrl(url, origin)).filter(Boolean))].slice(0, pageLimit);
@@ -91,8 +96,18 @@ export async function crawlBusinessWebsite({
     seedUrls.push(...sitemapUrls.slice(0, pageLimit - 1));
   }
 
+  const ALLOWED_CRAWLER_MIME = /\b(?:text\/html|text\/xml|application\/xhtml\+xml|application\/xml|application\/json)\b/i;
+
   const makeCrawlerResponse = (body, url, init = {}) => {
-    const response = new Response(body, init);
+    const headers = new Headers(init.headers);
+    const contentType = headers.get('content-type') || '';
+    if (!contentType || !ALLOWED_CRAWLER_MIME.test(contentType)) {
+      headers.set('content-type', 'text/html; charset=utf-8');
+      if (!headers.has('x-jobhunta-skip') && contentType) {
+        headers.set('x-jobhunta-skip', 'non_html_content_type');
+      }
+    }
+    const response = new Response(body, { ...init, headers });
     const resolvedUrl = String(url || origin || '').trim();
     if (resolvedUrl) {
       Object.defineProperty(response, 'url', { value: resolvedUrl, configurable: true });
@@ -107,7 +122,12 @@ export async function crawlBusinessWebsite({
         const reqUrl = String(request?.url || '');
         try {
           const safeUrl = crawlableUrl(reqUrl, origin);
-          if (!safeUrl) return makeCrawlerResponse('', reqUrl || origin, { status: 404 });
+          if (!safeUrl) {
+            return makeCrawlerResponse('', reqUrl || origin, {
+              status: 404,
+              headers: { 'content-type': 'text/html; charset=utf-8', 'x-jobhunta-skip': 'unsafe_url' }
+            });
+          }
           const page = await safeFetchPublicPage(safeUrl, {
             timeoutMs: Math.min(4500, Math.max(1500, options.timeoutMillis || 4000)),
             maxBytes: 300000,
@@ -117,25 +137,53 @@ export async function crawlBusinessWebsite({
           const headers = new Headers();
           const contentType = page.headers?.['content-type'];
           if (contentType) headers.set('content-type', contentType);
+          const status = Math.max(200, Math.min(599, page.status || 404));
+          if (page.skippedReason === 'non_html_content_type' || (contentType && !ALLOWED_CRAWLER_MIME.test(contentType))) {
+            headers.set('content-type', 'text/html; charset=utf-8');
+            headers.set('x-jobhunta-skip', 'non_html_content_type');
+            return makeCrawlerResponse('', page.url || safeUrl, {
+              status: status >= 400 && status < 500 ? status : 415,
+              headers
+            });
+          }
+          if (status >= 400) {
+            headers.set('content-type', 'text/html; charset=utf-8');
+            headers.set('x-jobhunta-skip', 'http_error');
+            return makeCrawlerResponse('', page.url || safeUrl, { status: status < 500 ? status : 502, headers });
+          }
           return makeCrawlerResponse(page.html || '', page.url || safeUrl, {
-            status: Math.max(200, Math.min(599, page.status || 404)),
+            status,
             headers
           });
         } catch (error) {
           if (options.signal?.aborted) throw error;
-          return makeCrawlerResponse('', reqUrl || origin, { status: error?.status === 403 ? 403 : 404 });
+          return makeCrawlerResponse('', reqUrl || origin, {
+            status: error?.status === 403 ? 403 : 404,
+            headers: { 'content-type': 'text/html; charset=utf-8', 'x-jobhunta-skip': 'fetch_error' }
+          });
         }
       }
     },
     maxConcurrency: 2,
     maxRequestsPerCrawl: batchLimit,
     maxRequestRetries: 0,
+    blockedStatusCodes: [],
     maxCrawlDepth: 5,
     navigationTimeoutSecs: 5,
     requestHandlerTimeoutSecs: 5,
     respectRobotsTxtFile: { userAgent: 'JobhuntaDiscovery' },
     sameDomainDelaySecs: 0.2,
-    async requestHandler({ $, request, enqueueLinks }) {
+    async requestHandler({ $, request, response, enqueueLinks }) {
+      const status = Number(response?.statusCode || response?.status || 200);
+      const skipHeader = typeof response?.headers?.get === 'function'
+        ? response.headers.get('x-jobhunta-skip')
+        : response?.headers?.['x-jobhunta-skip'];
+      if (status >= 400 || skipHeader) {
+        if (failedUrls.length < 100) failedUrls.push(request.url);
+        const failed = crawlableUrl(request.url, origin);
+        if (failed) failedSet.add(failed);
+        return;
+      }
       const html = $.html().slice(0, 300000);
       const text = $('body').text().replace(/\s+/g, ' ').trim().slice(0, 4000);
       const title = $('title').first().text().replace(/\s+/g, ' ').trim().slice(0, 240);
@@ -205,6 +253,10 @@ export async function crawlBusinessWebsite({
     visitedUrls,
     hasMore,
     origin,
+    discoveredUrl: canonicalDomainInfo?.discoveredUrl || originalDiscoveredUrl,
+    rootDomain: canonicalDomainInfo?.rootDomain || '',
+    mainWebpage: canonicalDomainInfo?.canonicalDomainUrl || origin,
+    canonicalDomain: canonicalDomainInfo,
     sitemapPageCount: Number(checkpoint?.sitemapPageCount) || sitemapUrls.length,
     failedUrls: [...new Set([...(checkpoint?.failedUrls || []), ...failedUrls])].slice(0, 100),
     maxPages: pageLimit,

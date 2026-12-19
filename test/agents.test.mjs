@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import { planBusinessInvestigation } from '../agents/task-planner.mjs';
 import { createSharedContext } from '../agents/shared-context.mjs';
 import { advanceAgentRun, cancelAgentRun } from '../agents/orchestrator.mjs';
-import { createGeminiAdapter } from '../agents/model-adapter.mjs';
+import { createGeminiAdapter, mapGeminiError, validateGeminiConnection, resolveGeminiApiKey } from '../agents/model-adapter.mjs';
 import { createEvidenceQaAgent, createSpecialistRegistry } from '../agents/specialist-agents.mjs';
 import { createAgentRepository } from '../agents/repository.mjs';
 import { computeAgentStudioMetrics } from '../agents/metrics.mjs';
+import { SIMULATION_SCENARIOS, runAllPipelineSimulations, runPipelineSimulation } from '../agents/simulation.mjs';
 import { crawlBusinessWebsite } from '../agents/crawlee-site-crawler.mjs';
 
 function memoryRepository(run, initialTasks) {
@@ -249,4 +250,149 @@ test('crawlBusinessWebsite supplies valid response URLs for Crawlee v4 enqueueLi
   });
   assert.deepEqual(result.pages.map(p => p.title), ['Home', 'Pricing']);
   assert.deepEqual(result.failedUrls, []);
+  assert.equal(result.rootDomain, 'crawl.example');
+  assert.equal(result.mainWebpage, 'https://crawl.example');
+  assert.equal(result.canonicalDomain.rootDomain, 'crawl.example');
+
+  const blocked = await crawlBusinessWebsite({
+    website: 'https://blocked.example/',
+    maxPages: 5,
+    batchSize: 5,
+    safeFetchPublicPage: async url => ({ url, status: 403, headers: { 'content-type': 'text/html; charset=utf-8' }, html: '<html><body>Forbidden</body></html>' }),
+    isRobotsAllowed: async () => true
+  });
+  assert.deepEqual(blocked.pages, []);
+  assert.deepEqual(blocked.failedUrls, ['https://blocked.example/']);
+
+  const plainText = await crawlBusinessWebsite({
+    website: 'https://plain.example/',
+    maxPages: 5,
+    batchSize: 5,
+    safeFetchPublicPage: async url => ({
+      url,
+      status: 200,
+      headers: { 'content-type': 'text/plain' },
+      html: '',
+      skippedReason: 'non_html_content_type'
+    }),
+    isRobotsAllowed: async () => true
+  });
+  assert.deepEqual(plainText.pages, []);
+  assert.deepEqual(plainText.failedUrls, ['https://plain.example/']);
+
+  const errored = await crawlBusinessWebsite({
+    website: 'https://errored.example/',
+    maxPages: 5,
+    batchSize: 5,
+    safeFetchPublicPage: async () => { throw new Error('Connection reset'); },
+    isRobotsAllowed: async () => true
+  });
+  assert.deepEqual(errored.pages, []);
+  assert.deepEqual(errored.failedUrls, ['https://errored.example/']);
 });
+
+test('Agent Studio pipeline simulation verifies research queue to email dispatch and safety gates', async () => {
+  const suite = await runAllPipelineSimulations({ userId: 'test-user' });
+  assert.equal(suite.total, SIMULATION_SCENARIOS.length);
+  assert.equal(suite.allPassed, true);
+  assert.equal(suite.failedCount, 0);
+
+  const byId = new Map(suite.results.map(item => [item.scenario.id, item]));
+  assert.equal(byId.get('happy_path').dispatchStatus, 'dispatched');
+  assert.equal(byId.get('happy_path').researchJob.stage, 'sent');
+  assert.equal(byId.get('checkpoint_resume').checkpointResumes, 1);
+  assert.equal(byId.get('transient_retry').retryEvents, 1);
+  assert.equal(byId.get('missing_email').dispatchStatus, 'blocked');
+  assert.equal(byId.get('missing_email').qaStatus, 'needs_review');
+  assert.equal(byId.get('suppressed_lead').dispatchStatus, 'blocked');
+  assert.equal(byId.get('invalid_citation').dispatchStatus, 'blocked');
+
+  const heldNoGmail = await runPipelineSimulation({
+    userId: 'test-user',
+    scenarioId: 'happy_path',
+    autoSendAfterQa: true,
+    gmailConnected: false
+  });
+  assert.equal(heldNoGmail.passed, true);
+  assert.equal(heldNoGmail.dispatchStatus, 'blocked');
+  assert.equal(heldNoGmail.researchJob.stage, 'ready');
+});
+
+test('orchestrator forceDue allows immediate manual retry of backed-off retrying task', async () => {
+  const now = 500_000;
+  const repo = memoryRepository(minimalRun(), [task('t1', 'competitor_intelligence', 0)]);
+  const failFirst = { competitor_intelligence: async () => { throw new Error('HTTP 400'); } };
+  const retried = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, registry: failFirst });
+  assert.equal(retried.outcome, 'retrying');
+  assert.ok(Date.parse(repo.tasks[0].available_at) > now);
+
+  // Without forceDue, orchestrator respects backoff window.
+  const waiting = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, registry: { competitor_intelligence: async () => ({ summary: 'ok' }) } });
+  assert.equal(waiting.task, null);
+  assert.equal(waiting.outcome, 'running');
+
+  // With forceDue, manual Retry now executes immediately and completes the run.
+  const forced = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, forceDue: true, registry: { competitor_intelligence: async () => ({ summary: 'ok' }) } });
+  assert.equal(forced.outcome, 'completed');
+  assert.equal(repo.run.status, 'complete');
+});
+
+test('mapGeminiError unwraps array-wrapped @google/genai API_KEY_INVALID errors instead of showing httpMeta', () => {
+  const sdkError = Object.assign(
+    new Error('400 API error occurred: {"httpMeta":{"response":{},"request":{}}}'),
+    {
+      status: 400,
+      statusCode: 400,
+      body: JSON.stringify([{
+        error: {
+          code: 400,
+          message: 'API key not valid. Please pass a valid API key.',
+          status: 'INVALID_ARGUMENT',
+          details: [{ reason: 'API_KEY_INVALID' }]
+        }
+      }])
+    }
+  );
+  const mapped = mapGeminiError(sdkError);
+  assert.equal(mapped.status, 403);
+  assert.match(mapped.message, /GEMINI_API_KEY/i);
+  assert.doesNotMatch(mapped.message, /httpMeta|input size/i);
+});
+
+test('validateGeminiConnection reports missing key safely without exposing secrets', async () => {
+  const result = await validateGeminiConnection({ apiKey: '   ' });
+  assert.equal(result.configured, false);
+  assert.equal(result.overallOk, false);
+  assert.equal(result.hadSurroundingQuotes, false);
+  assert.deepEqual(result.checks, []);
+  assert.equal('apiKey' in result, false);
+});
+
+test('resolveGeminiApiKey prefers CUSTOM_GEMINI_API_KEY over GEMINI_API_KEY and strips quotes', () => {
+  const prevCustom = process.env.CUSTOM_GEMINI_API_KEY;
+  const prevDefault = process.env.GEMINI_API_KEY;
+  try {
+    process.env.GEMINI_API_KEY = 'default-key';
+    process.env.CUSTOM_GEMINI_API_KEY = '"custom-override-key"';
+    const resolved = resolveGeminiApiKey();
+    assert.equal(resolved.source, 'CUSTOM_GEMINI_API_KEY');
+    assert.equal(resolved.value, 'custom-override-key');
+    assert.equal(resolved.hadSurroundingQuotes, true);
+
+    delete process.env.CUSTOM_GEMINI_API_KEY;
+    const fallback = resolveGeminiApiKey();
+    assert.equal(fallback.source, 'GEMINI_API_KEY');
+    assert.equal(fallback.value, 'default-key');
+    assert.equal(fallback.hadSurroundingQuotes, false);
+  } finally {
+    if (prevCustom === undefined) delete process.env.CUSTOM_GEMINI_API_KEY;
+    else process.env.CUSTOM_GEMINI_API_KEY = prevCustom;
+    if (prevDefault === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevDefault;
+  }
+});
+
+
+
+
+
