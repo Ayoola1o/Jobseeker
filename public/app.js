@@ -2000,19 +2000,22 @@ function renderDashboard() {
   mobSheet.append(mobKpis, ctaBanner, mobQuickHead, mobQuick);
   mobWrap.append(mobHero, mobSheet);
 
-  // --- Desktop Dashboard Layout (matches desktop-dashboard.png) ---
+  // --- Desktop Dashboard ---
   const deskWrap = create('div', '', 'desktop-dash-only');
-  const headerBar = create('div', '', 'heading section-title');
-  const titleWrap = create('div');
+  const headerBar = create('header', '', 'heading section-title dashboard-welcome surface');
+  const titleWrap = create('div', '', 'dashboard-welcome-copy');
+  const eyebrow = create('span', 'YOUR WORKSPACE', 'dashboard-eyebrow');
   titleWrap.append(
+    eyebrow,
     create('h1', `Welcome back, ${firstName}!`),
-    create('p', "Here's what's happening with your Job Hunta outreach workspace today.")
+    create('p', "Your prospecting workspace is ready. Pick up where you left off or find your next opportunity.")
   );
-  const rightActions = create('div', '', 'actions');
+  const rightActions = create('div', '', 'actions dashboard-welcome-actions');
   const tierPill = create('span', '', 'pill');
   tierPill.append(planBadgeEl(getActiveTier().key, 22), document.createTextNode(`${tierLabel} Plan`));
   rightActions.append(
     tierPill,
+    btnWithIcon('bookmark', 'View Saved Leads', () => { location.hash = '#leads'; }, 'btn-soft'),
     btnWithIcon('search', 'Find Businesses', () => { location.hash = '#discover'; })
   );
   headerBar.append(titleWrap, rightActions);
