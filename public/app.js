@@ -100,7 +100,7 @@ const defaultResearchConfig = {
   websiteCrawlMaxPages: 25
 };
 const defaultAgentConfig = {
-  defaultMode: 'deep', includeCompetitors: true, dailyRunLimit: 10, bulkInvestigationLimit: 100, bulkMailLimit: 100, maxRetries: 3, pauseNewRuns: false, autoSendAfterQa: false, autoSendDelayMinutes: 2
+  defaultMode: 'deep', includeCompetitors: true, dailyRunLimit: 10, bulkInvestigationLimit: 100, bulkMailLimit: 1000, bulkMailLimitVersion: 2, maxRetries: 3, pauseNewRuns: false, autoSendAfterQa: false, autoSendDelayMinutes: 2
 };
 
 let currentUser = null;
@@ -212,16 +212,16 @@ const TIER_CATALOG = [
     tagline: 'Taste the product & land your first lead',
     searches: '10',
     leads: '50',
-    emails: '20',
+    emails: '150',
     dailySearchLimit: 10,
     dailyResultLimit: 50,
-    dailyEmailLimit: 20,
+    dailyEmailLimit: 150,
     maxSearchPages: 8,
-    maxBroadcastRecipients: 0,
+    maxBroadcastRecipients: 150,
     features: [
       '10 searches & 50 leads discovered / day',
       'Search Depth: Pages 1–8 (Up to Rank #80)',
-      '20 outreach emails / day (1-to-1 Gmail)',
+      '150 outreach emails / day (1-to-1 Gmail)',
       'Single-lead website combing & Audit Score preview',
       'Baseline AI pitch template preview'
     ]
@@ -235,16 +235,16 @@ const TIER_CATALOG = [
     tagline: 'Solo freelancer essentials',
     searches: '40',
     leads: '300',
-    emails: '100',
+    emails: '300',
     dailySearchLimit: 40,
     dailyResultLimit: 300,
-    dailyEmailLimit: 100,
+    dailyEmailLimit: 300,
     maxSearchPages: 11,
-    maxBroadcastRecipients: 0,
+    maxBroadcastRecipients: 300,
     features: [
       '40 searches & 300 leads discovered / day',
       'Search Depth: Pages 1–11 (Low-Rank up to #110)',
-      '100 outreach emails / day + File/Image Attachments',
+      '300 outreach emails / day + File/Image Attachments',
       'Bad Ranking & Bad Performance Filters + All Folders',
       'Website Audit Bugs & SEO tabs + Editable 360° AI Pitch',
       'Phase 1 Quick-Wins Solution Pack checklist'
@@ -259,17 +259,17 @@ const TIER_CATALOG = [
     tagline: 'Full diagnostic & campaign power',
     searches: '150',
     leads: '1,000',
-    emails: '400',
+    emails: '500',
     dailySearchLimit: 150,
     dailyResultLimit: 1000,
-    dailyEmailLimit: 400,
+    dailyEmailLimit: 500,
     dailyAdvancedSearchLimit: 1,
     maxSearchPages: 15,
-    maxBroadcastRecipients: 50,
+    maxBroadcastRecipients: 500,
     features: [
       '150 searches & 1,000 leads discovered / day',
       'Search Depth: Pages 1–15 + Weak-SEO Dorks',
-      '400 outreach emails / day + Broadcast (50/run)',
+      '500 outreach emails / day + Broadcast (up to 500/run)',
       '1/day Multi-Engine Store, Email-Platform & Reddit Lead Search',
       'Full 4-Layer Audit + Custom AI Prompt Refinement',
       'Full 4-Phase Solution Pack, ROI Matrix & CSV Import/Export'
@@ -284,17 +284,17 @@ const TIER_CATALOG = [
     tagline: 'Regional scale & client closing',
     searches: '500',
     leads: '4,000',
-    emails: '2,000',
+    emails: '700',
     dailySearchLimit: 500,
     dailyResultLimit: 4000,
-    dailyEmailLimit: 2000,
+    dailyEmailLimit: 700,
     dailyAdvancedSearchLimit: null,
     maxSearchPages: 19,
-    maxBroadcastRecipients: 250,
+    maxBroadcastRecipients: 700,
     features: [
       '500 searches & 4,000 leads discovered / day',
       'Search Depth: Pages 1–19 Ultra-Low Rank Discovery',
-      '2,000 outreach emails / day + Broadcast (250/run)',
+      '700 outreach emails / day + Broadcast (up to 700/run)',
       'Unlimited Multi-Engine Store, Email-Stack & Reddit Discovery',
       'State-Wide Multi-City Scraping + Auto-Comb Enrichment',
       'Downloadable .html Solution Pack & 1-Click Inbox Insert'
@@ -309,17 +309,17 @@ const TIER_CATALOG = [
     tagline: 'Unrestricted enterprise scale',
     searches: 'Unlimited',
     leads: 'Unlimited',
-    emails: 'Unlimited',
+    emails: '1,000',
     dailySearchLimit: null,
     dailyResultLimit: null,
-    dailyEmailLimit: null,
+    dailyEmailLimit: 1000,
     dailyAdvancedSearchLimit: null,
     maxSearchPages: 25,
-    maxBroadcastRecipients: null,
+    maxBroadcastRecipients: 1000,
     features: [
       'Unlimited searches & leads discovered / day',
       'Deepest Full Page Sweep: Pages 1–25+ & Suburb/300-Node OSM',
-      'Unlimited outreach emails & Broadcast batch size',
+      '1,000 outreach emails / day & Broadcast (up to 1,000/run)',
       'Unlimited Multi-Engine, Email-Platform & Reddit Lead Mining',
       'Full 4-Layer Audit, Custom AI Prompts & Bulk Combing',
       'White-Label Downloadable Client Solution Packs'
@@ -341,6 +341,7 @@ function getDynamicTierList() {
       dailySearchLimit: srv.dailySearchLimit !== undefined ? srv.dailySearchLimit : base.dailySearchLimit,
       dailyResultLimit: srv.dailyResultLimit !== undefined ? srv.dailyResultLimit : base.dailyResultLimit,
       dailyEmailLimit: srv.dailyEmailLimit !== undefined ? srv.dailyEmailLimit : base.dailyEmailLimit,
+      maxBroadcastRecipients: srv.features?.maxBroadcastRecipients !== undefined ? srv.features.maxBroadcastRecipients : base.maxBroadcastRecipients,
       maxSearchPages: srv.maxSearchPages || base.maxSearchPages,
       searches: srv.dailySearchLimit === null ? 'Unlimited' : String(srv.dailySearchLimit ?? base.searches),
       leads: srv.dailyResultLimit === null ? 'Unlimited' : Number(srv.dailyResultLimit ?? 50).toLocaleString(),
@@ -619,7 +620,7 @@ function buildResearchEvidenceHtml(lead = {}) {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Research &amp; Audit Evidence — ${esc(lead.name || 'Business')}</title>
 <style>
-  body{font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f4f8f6;color:#0f172a;margin:0;padding:28px 16px;line-height:1.55}
+  body{font-family:"DM Sans",system-ui,-apple-system,"Segoe UI",sans-serif;background:#f4f8f6;color:#0f172a;margin:0;padding:28px 16px;line-height:1.55}
   .wrap{max-width:920px;margin:0 auto;display:grid;gap:20px}
   .hero{background:linear-gradient(135deg,#042e2a,#065f46);color:#fff;padding:28px;border-radius:18px}
   .hero h1{margin:0 0 6px;font-size:26px}
@@ -1912,6 +1913,7 @@ function buildActivitySvg() {
   polyEmails.setAttribute('stroke-linecap', 'round');
   polyEmails.setAttribute('stroke-linejoin', 'round');
   polyEmails.setAttribute('points', ptsEmails);
+  svg.dataset.hasActivity = String(days.some(day => day.leads || day.emails));
 
   svg.append(polyEmails, polyLeads);
 
@@ -1981,7 +1983,8 @@ function renderDashboard() {
     create('h1', `Hello, ${firstName}`),
     create('p', "Let's find new business opportunities today.")
   );
-  const planGlass = create('div', '', 'mob-plan-glass');
+  const planGlass = create('button', '', 'mob-plan-glass');
+  planGlass.type = 'button';
   const planLeft = create('div', '', 'mob-plan-left');
   const planIco = create('div', '', 'mob-plan-ico');
   planIco.style.background = 'transparent';
@@ -1998,7 +2001,8 @@ function renderDashboard() {
   const mobSheet = create('div', '', 'mob-sheet');
   const mobKpis = create('div', '', 'mob-kpi-grid');
   const addMobKpi = (icoName, val, lbl, hash) => {
-    const tile = create('div', '', 'mob-kpi');
+    const tile = create('button', '', 'mob-kpi');
+    tile.type = 'button';
     const ic = create('div', '', 'kpi-ico');
     ic.style.marginBottom = '4px';
     ic.append(iconEl(icoName, 20));
@@ -2007,13 +2011,14 @@ function renderDashboard() {
     mobKpis.append(tile);
   };
   addMobKpi('users', leads.length, 'Total Leads', '#leads');
-  addMobKpi('building', results.length || withEmailCount, results.length ? 'Found Businesses' : 'With Email', '#discover');
+  addMobKpi('mail', withEmailCount, 'Leads with Email', '#leads');
   addMobKpi('mail', emailsSent, 'Emails Sent', '#inbox');
   addMobKpi('checkCircle', `${responseRate}%`, 'Response Rate', '#inbox');
 
-  const ctaBanner = create('div', '', 'mob-cta-banner');
+  const ctaBanner = create('button', '', 'mob-cta-banner');
+  ctaBanner.type = 'button';
   const ctaCopy = create('div');
-  ctaCopy.append(create('strong', 'Find Businesses'), create('small', 'Search Bing Maps & Shopify stores'));
+  ctaCopy.append(create('strong', 'Find new leads'), create('small', 'Search local businesses and online stores'));
   const ctaBtn = create('div', '', 'mob-cta-btn');
   ctaBtn.append(iconEl('search', 20));
   ctaBanner.append(ctaCopy, ctaBtn);
@@ -2022,7 +2027,8 @@ function renderDashboard() {
   const mobQuickHead = create('h2', 'Quick Actions');
   const mobQuick = create('div', '', 'mob-quick-grid');
   const addQuick = (icoName, label, hash) => {
-    const t = create('div', '', 'mob-quick-tile');
+    const t = create('button', '', 'mob-quick-tile');
+    t.type = 'button';
     const sp = create('span'); sp.append(iconEl(icoName, 17));
     t.append(sp, document.createTextNode(label));
     t.onclick = () => { location.hash = hash; };
@@ -2039,20 +2045,24 @@ function renderDashboard() {
   // --- Desktop Dashboard Layout (matches desktop-dashboard.png) ---
   const deskWrap = create('div', '', 'desktop-dash-only');
   const headerBar = create('div', '', 'heading section-title');
-  const titleWrap = create('div');
+  const titleWrap = create('div', '', 'dash-title-copy');
   titleWrap.append(
-    create('h1', `Welcome back, ${firstName}!`),
-    create('p', "Here's what's happening with your Job Hunta outreach workspace today.")
+    create('h1', `Welcome back, ${firstName}`),
+    create('p', 'Your leads, outreach activity, and next steps in one place.')
   );
   const rightActions = create('div', '', 'actions');
   rightActions.append(
+    btnWithIcon('sparkles', 'Open Agent Studio', () => { location.hash = '#agents'; }, 'btn-soft'),
     btnWithIcon('search', 'Find Businesses', () => { location.hash = '#discover'; })
   );
+  headerBar.classList.add('dash-welcome');
   headerBar.append(titleWrap, rightActions);
 
   const kpiGrid = create('div', '', 'kpi-grid');
   const makeKpi = (icoName, value, label, trend, targetStatus) => {
-    const card = create('article', '', 'surface kpi-card');
+    const card = create('button', '', 'surface kpi-card');
+    card.type = 'button';
+    card.setAttribute('aria-label', `${label}: ${value}. ${trend}. Open related leads.`);
     const ico = create('div', '', 'kpi-ico');
     ico.append(iconEl(icoName, 24));
     const foot = create('div', '', 'kpi-foot-row');
@@ -2062,10 +2072,10 @@ function renderDashboard() {
     return card;
   };
   kpiGrid.append(
-    makeKpi('users', leads.length, 'Total Leads', `${withEmailCount} verified`, ''),
-    makeKpi('building', results.length || withEmailCount, results.length ? 'Businesses Found' : 'Leads With Email', 'Inspect →', 'New'),
-    makeKpi('mail', emailsSent, 'Emails Sent', `${contactedCount} threads`, 'Contacted'),
-    makeKpi('checkCircle', `${responseRate}%`, 'Response Rate', `${repliedCount} replied`, 'Replied')
+    makeKpi('users', leads.length, 'Saved Leads', 'View pipeline', ''),
+    makeKpi('mail', withEmailCount, 'Leads with Email', 'Ready to contact', ''),
+    makeKpi('mail', emailsSent, 'Emails Sent', `${contactedCount} contacted`, 'Contacted'),
+    makeKpi('messageCircle', `${responseRate}%`, 'Response Rate', `${repliedCount} replies`, 'Replied')
   );
 
   const midRow = create('div', '', 'dash-mid');
@@ -2077,7 +2087,21 @@ function renderDashboard() {
   const legEmails = create('span'); legEmails.innerHTML = '<i style="background:#6ee7b7"></i>Emails';
   legend.append(legLeads, legEmails);
   actHead.append(create('h2', 'Lead Activity'), legend);
-  activityCard.append(actHead, buildActivitySvg());
+  const activityChart = buildActivitySvg();
+  if (activityChart.dataset.hasActivity === 'true') {
+    activityCard.append(actHead, activityChart);
+  } else {
+    const chartEmpty = create('div', '', 'chart-empty-state');
+    const chartIcon = create('span', '', 'chart-empty-icon');
+    chartIcon.append(iconEl('barChart', 20));
+    chartEmpty.append(
+      chartIcon,
+      create('strong', 'Your activity will show here'),
+      create('p', 'Save leads or send an email to start building your weekly activity view.'),
+      button('Find Businesses', () => { location.hash = '#discover'; })
+    );
+    activityCard.append(actHead, chartEmpty);
+  }
 
   const priorityCard = create('article', '', 'surface card-pad');
   priorityCard.append(create('h2', 'Priority Actions'));
@@ -2086,7 +2110,9 @@ function renderDashboard() {
   const missingEmailLeads = leads.filter(l => !l.email && l.website);
 
   const addActionRow = (title, meta, rightLabel, handler) => {
-    const item = create('div', '', 'priority-row');
+    const item = create('button', '', 'priority-row');
+    item.type = 'button';
+    item.setAttribute('aria-label', `${title}. ${meta}. ${rightLabel}.`);
     const left = create('div', '', 'priority-left');
     const textWrap = create('div');
     textWrap.append(create('h4', title), create('p', meta));
@@ -2126,8 +2152,17 @@ function renderDashboard() {
     r.append(lbl, create('strong', `${Math.round((s.count / totalForPct) * 100)}%`));
     donutList.append(r);
   });
-  donutWrap.append(buildDonutSvg(segs), donutList);
-  sourceCard.append(donutWrap);
+  if (leads.length) {
+    donutWrap.append(buildDonutSvg(segs), donutList);
+    sourceCard.append(donutWrap);
+  } else {
+    const sourceEmpty = create('div', '', 'source-empty-state');
+    sourceEmpty.append(
+      create('p', 'Lead sources appear here after you save businesses.'),
+      button('Find Businesses', () => { location.hash = '#discover'; }, 'btn-soft')
+    );
+    sourceCard.append(sourceEmpty);
+  }
 
   const recentCard = create('article', '', 'surface card-pad');
   const recHead = create('div', '', 'heading');
@@ -2136,7 +2171,9 @@ function renderDashboard() {
   recentCard.append(recHead);
   if (leads.length) {
     for (const l of leads.slice(0, 4)) {
-      const item = create('div', '', 'biz-mini');
+      const item = create('button', '', 'biz-mini');
+      item.type = 'button';
+      item.setAttribute('aria-label', `Open ${l.name}, ${leadStatus(l)}`);
       const left = create('div', '', 'biz-mini-left');
       const info = create('div');
       info.append(create('h4', l.name), create('p', [l.industry, l.city].filter(Boolean).join(' · ') || 'Saved business'));
@@ -3705,7 +3742,7 @@ async function renderAgentStudio() {
   const title = create('h1', 'Agent Studio');
   title.id = 'agents-title';
   const headingCopy = create('div', '', 'stack');
-  headingCopy.append(title, create('p', 'Run investigations, monitor agent success rates and replies, and verify state transitions and execution logs.', 'small'));
+  headingCopy.append(title, create('p', 'Run business investigations, follow their progress, and review findings and email drafts.', 'small'));
   const headerControls = create('div', '', 'agent-header-controls');
   const tabBar = create('div', '', 'agent-tab-bar');
   tabBar.setAttribute('role', 'tablist');
@@ -9212,7 +9249,7 @@ function renderBroadcast() {
   const titleWrap = create('div');
   titleWrap.append(
     create('h1', 'Multichannel Campaigns, Sequences & Cold Calls'),
-    create('p', 'Combine personalized cold emails, cold calls with battlecards, and social touchpoints to book up to 24% more meetings.')
+    create('p', 'Plan personalized email sequences, cold calls, and social follow-ups from one campaign workspace.')
   );
   const topActs = create('div', '', 'actions');
   topActs.append(
@@ -9496,12 +9533,12 @@ function renderBroadcast() {
   const progressText = create('p', '', 'small');
   const activeBroadcastTier = getActiveTier();
   const agentConfig = { ...defaultAgentConfig, ...(settings.agentConfig || {}) };
-  const configuredMailCap = Math.max(1, Math.min(100, Number(agentConfig.bulkMailLimit) || 100));
+  const configuredMailCap = Math.max(1, Math.min(1000, Number(agentConfig.bulkMailLimit) || 1000));
   const planMailCap = activeBroadcastTier.maxBroadcastRecipients === null
-    ? 100
+    ? 1000
     : Math.max(0, Number(activeBroadcastTier.maxBroadcastRecipients) || 0);
   const emailLimit = currentUser?.usage?.dailyEmailLimit;
-  const emailsRemaining = emailLimit == null ? 100 : Math.max(0, Number(emailLimit) - (Number(currentUser?.usage?.emailsToday) || 0));
+  const emailsRemaining = emailLimit == null ? 1000 : Math.max(0, Number(emailLimit) - (Number(currentUser?.usage?.emailsToday) || 0));
   const effectiveMailCap = Math.min(configuredMailCap, planMailCap, emailsRemaining);
   const cappedLeads = targetLeads.slice(0, effectiveMailCap);
   const cappedForPlan = targetLeads.length > cappedLeads.length;
@@ -11307,10 +11344,10 @@ function renderSettings() {
     bulkInvestigationLimit.lastChild.min = '1';
     bulkInvestigationLimit.lastChild.max = '100';
     bulkInvestigationLimit.lastChild.onchange = () => saveAgentCfg({ bulkInvestigationLimit: Math.max(1, Math.min(100, Math.round(Number(bulkInvestigationLimit.lastChild.value) || 100))) }, true);
-    const bulkMailLimit = field('Maximum recipients per bulk campaign (1–100)', 'bulkMailLimit', String(agentCfg.bulkMailLimit), { type: 'number' });
+    const bulkMailLimit = field('Maximum recipients per bulk campaign (1–1,000; plan cap applies)', 'bulkMailLimit', String(agentCfg.bulkMailLimit), { type: 'number' });
     bulkMailLimit.lastChild.min = '1';
-    bulkMailLimit.lastChild.max = '100';
-    bulkMailLimit.lastChild.onchange = () => saveAgentCfg({ bulkMailLimit: Math.max(1, Math.min(100, Math.round(Number(bulkMailLimit.lastChild.value) || 100))) }, true);
+    bulkMailLimit.lastChild.max = '1000';
+    bulkMailLimit.lastChild.onchange = () => saveAgentCfg({ bulkMailLimit: Math.max(1, Math.min(1000, Math.round(Number(bulkMailLimit.lastChild.value) || 1000))) }, true);
     const agentRetries = selectField('Maximum attempts per agent step', 'maxRetries', {
       '1': '1 attempt', '2': '2 attempts', '3': '3 attempts', '5': '5 attempts', '8': '8 attempts'
     }, String(agentCfg.maxRetries));
@@ -12785,11 +12822,11 @@ function initDiscoverControls() {
     };
   }
   renderPlaybookStrip();
-  renderDiscoverMetaBar();
+  syncDiscoverTierControls();
   syncDiscoverModeUi();
 }
 
-function renderDiscoverMetaBar() {
+function syncDiscoverTierControls() {
   const activeTier = getActiveTier();
   const tierLevel = getUserTierLevel();
   const maxPages = activeTier.maxSearchPages || 8;
@@ -12815,41 +12852,6 @@ function renderDiscoverMetaBar() {
     }
   }
 
-  const bar = $('#discover-meta-bar');
-  if (!bar) return;
-  const usage = currentUser?.usage || {};
-  const advUsed = Number(usage.advancedSearchesToday) || 0;
-  const advLimit = tierLevel >= 4 ? null : (typeof usage.dailyAdvancedSearchLimit === 'number' ? usage.dailyAdvancedSearchLimit : (tierLevel === 3 ? 1 : 0));
-
-  const leftPill = create('span', '', 'discover-meta-pill');
-  leftPill.append(
-    iconEl('sparkles', 13),
-    document.createTextNode(`Page Depth: 1–${tierLevel >= 5 ? '25+ Full' : maxPages} · Auto-Comb: ${settings.autoEnrichDiscovery ? 'ON' : 'OFF'} · `)
-  );
-  const cfgBtn = create('button', 'Toggle in Settings →', 'discover-meta-link');
-  cfgBtn.type = 'button';
-  cfgBtn.onclick = () => {
-    settingsTab = 'data';
-    location.hash = '#settings';
-  };
-  leftPill.append(cfgBtn);
-
-  const rightPill = create('span', '', 'discover-meta-pill');
-  if (tierLevel === 1) {
-    rightPill.textContent = 'Active on Basic: Local Maps & Multi-Engine Web (Pages 1–8)';
-  } else if (tierLevel === 2) {
-    rightPill.textContent = 'Active on Silver: Local Maps & Low-Rank Web (Pages 1–11)';
-  } else if (tierLevel === 3) {
-    const left = Math.max(0, (advLimit ?? 1) - advUsed);
-    rightPill.textContent = left > 0
-      ? `Active on Gold: Pages 1–15 + All Omnichannel Engines (${left}/${advLimit ?? 1} Omnichannel run ready today)`
-      : 'Active on Gold: Pages 1–15 + Weak-SEO (1/1 Omnichannel bonus used today — resets 00:00 UTC)';
-  } else if (tierLevel === 4) {
-    rightPill.textContent = 'Premium (Agency): All Channels Active (Pages 1–19 + State Sweep + Unlimited Stores, Directories, crt.sh, Hiring & Reddit)';
-  } else {
-    rightPill.textContent = 'Diamond: Maximum All-in-One Sweep Active (Pages 1–25+ + Suburbs/OSM + Unlimited Stores, Directories, crt.sh, Hiring & Reddit)';
-  }
-  bar.replaceChildren(leftPill, rightPill);
 }
 
 function normalizeClientDomainKey(urlStr = '') {
@@ -13876,10 +13878,10 @@ async function renderAdminPanel(forceFetch = false) {
 
     // Live Tier Pricing & Daily Allowance Editor
     const priceEditorCard = create('article', '', 'surface card-pad stack');
-    priceEditorCard.append(create('h2', 'Live Tier Pricing & Daily Quota Configurator'), create('p', 'Adjust monthly USD prices and daily allowances across plans without redeploying code.', 'small'));
+    priceEditorCard.append(create('h2', 'Live Tier Pricing & Plan Limits'), create('p', 'Adjust monthly pricing, daily email quotas, and per-campaign recipient caps for each plan.', 'small'));
     const tierEditWrap = create('div', '', 'data-table-wrap');
     const tTable = create('table', '', 'data-table');
-    tTable.innerHTML = '<thead><tr><th>Plan</th><th>Monthly USD ($)</th><th>Searches / day</th><th>Leads / day</th><th>Emails / day</th><th>Max Pages</th></tr></thead>';
+    tTable.innerHTML = '<thead><tr><th>Plan</th><th>Monthly USD ($)</th><th>Searches / day</th><th>Leads / day</th><th>Emails / day</th><th>Campaign recipients / run</th><th>Max Pages</th></tr></thead>';
     const tBody = create('tbody');
     const ovInputs = {};
     for (const t of data.tierCatalog || []) {
@@ -13897,15 +13899,20 @@ async function renderAdminPanel(forceFetch = false) {
         dailySearchLimit: mkIn(t.dailySearchLimit),
         dailyResultLimit: mkIn(t.dailyResultLimit),
         dailyEmailLimit: mkIn(t.dailyEmailLimit),
+        maxBroadcastRecipients: mkIn(t.features?.maxBroadcastRecipients ?? 0, 'Up to 1,000'),
         maxSearchPages: mkIn(t.maxSearchPages, '8')
       };
+      ovInputs[t.key].maxBroadcastRecipients.min = '0';
+      ovInputs[t.key].maxBroadcastRecipients.max = '1000';
+      ovInputs[t.key].maxBroadcastRecipients.setAttribute('aria-label', `${t.displayLabel} campaign recipients per run`);
       const td0 = create('td'); td0.append(create('strong', t.displayLabel));
       const td1 = create('td'); td1.append(ovInputs[t.key].monthlyUsd);
       const td2 = create('td'); td2.append(ovInputs[t.key].dailySearchLimit);
       const td3 = create('td'); td3.append(ovInputs[t.key].dailyResultLimit);
       const td4 = create('td'); td4.append(ovInputs[t.key].dailyEmailLimit);
-      const td5 = create('td'); td5.append(ovInputs[t.key].maxSearchPages);
-      tr.append(td0, td1, td2, td3, td4, td5);
+      const td5 = create('td'); td5.append(ovInputs[t.key].maxBroadcastRecipients);
+      const td6 = create('td'); td6.append(ovInputs[t.key].maxSearchPages);
+      tr.append(td0, td1, td2, td3, td4, td5, td6);
       tBody.append(tr);
     }
     tTable.append(tBody);
@@ -13920,13 +13927,14 @@ async function renderAdminPanel(forceFetch = false) {
           dailySearchLimit: fieldsObj.dailySearchLimit.value === '' ? null : Number(fieldsObj.dailySearchLimit.value),
           dailyResultLimit: fieldsObj.dailyResultLimit.value === '' ? null : Number(fieldsObj.dailyResultLimit.value),
           dailyEmailLimit: fieldsObj.dailyEmailLimit.value === '' ? null : Number(fieldsObj.dailyEmailLimit.value),
+          maxBroadcastRecipients: Math.max(0, Math.min(1000, Number(fieldsObj.maxBroadcastRecipients.value) || 0)),
           maxSearchPages: Number(fieldsObj.maxSearchPages.value) || 8
         };
       }
       try {
         const res = await api('/api/admin/billing/config', { tierOverrides });
         if (res.tierCatalog) account.tiers = res.tierCatalog;
-        report('Updated live tier pricing and daily quotas across Job Hunta!');
+        report('Updated live pricing, daily email quotas, and campaign caps across Job Hunta!');
         renderAdminPanel(true);
       } catch (err) { report(err.message, true); }
     });

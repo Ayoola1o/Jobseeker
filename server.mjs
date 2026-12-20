@@ -267,11 +267,15 @@ export function normalizeResearchConfig(raw = {}) {
 }
 
 export function createDefaultAgentConfig() {
-  return { defaultMode: 'deep', includeCompetitors: true, dailyRunLimit: 10, bulkInvestigationLimit: 100, bulkMailLimit: 100, maxRetries: 3, pauseNewRuns: false, autoSendAfterQa: false, autoSendDelayMinutes: 2 };
+  return { defaultMode: 'deep', includeCompetitors: true, dailyRunLimit: 10, bulkInvestigationLimit: 100, bulkMailLimit: 1000, bulkMailLimitVersion: 2, maxRetries: 3, pauseNewRuns: false, autoSendAfterQa: false, autoSendDelayMinutes: 2 };
 }
 
 export function normalizeAgentConfig(raw = {}) {
   const base = createDefaultAgentConfig();
+  const storedMailLimit = Number(raw?.bulkMailLimit);
+  const bulkMailLimit = Number(raw?.bulkMailLimitVersion) < 2 && storedMailLimit === 100
+    ? base.bulkMailLimit
+    : Math.max(1, Math.min(1000, Math.round(storedMailLimit || base.bulkMailLimit)));
   const rawDelay = raw?.autoSendDelayMinutes;
   const parsedDelay = rawDelay === undefined || rawDelay === null || rawDelay === '' ? base.autoSendDelayMinutes : Number(rawDelay);
   const autoSendDelayMinutes = Number.isFinite(parsedDelay) ? Math.max(0, Math.min(10, Math.round(parsedDelay))) : base.autoSendDelayMinutes;
@@ -280,7 +284,8 @@ export function normalizeAgentConfig(raw = {}) {
     includeCompetitors: raw?.includeCompetitors !== undefined ? Boolean(raw.includeCompetitors) : base.includeCompetitors,
     dailyRunLimit: Math.max(1, Math.min(100, Math.round(Number(raw?.dailyRunLimit) || base.dailyRunLimit))),
     bulkInvestigationLimit: Math.max(1, Math.min(100, Math.round(Number(raw?.bulkInvestigationLimit) || base.bulkInvestigationLimit))),
-    bulkMailLimit: Math.max(1, Math.min(100, Math.round(Number(raw?.bulkMailLimit) || base.bulkMailLimit))),
+    bulkMailLimit,
+    bulkMailLimitVersion: 2,
     maxRetries: Math.max(1, Math.min(8, Math.round(Number(raw?.maxRetries) || base.maxRetries))),
     pauseNewRuns: Boolean(raw?.pauseNewRuns),
     autoSendAfterQa: Boolean(raw?.autoSendAfterQa),
@@ -526,7 +531,7 @@ export const USER_TIERS = {
     level: 1,
     dailySearchLimit: 10,
     dailyResultLimit: 50,
-    dailyEmailLimit: 20,
+    dailyEmailLimit: 150,
     dailyAdvancedSearchLimit: 0,
     maxSearchPages: 8,
     features: {
@@ -543,7 +548,7 @@ export const USER_TIERS = {
       inboxSolutionInsert: false,
       attachments: false,
       broadcast: false,
-      maxBroadcastRecipients: 0
+      maxBroadcastRecipients: 150
     }
   },
   silver: {
@@ -554,7 +559,7 @@ export const USER_TIERS = {
     level: 2,
     dailySearchLimit: 40,
     dailyResultLimit: 300,
-    dailyEmailLimit: 100,
+    dailyEmailLimit: 300,
     dailyAdvancedSearchLimit: 0,
     maxSearchPages: 11,
     features: {
@@ -571,7 +576,7 @@ export const USER_TIERS = {
       inboxSolutionInsert: false,
       attachments: true,
       broadcast: false,
-      maxBroadcastRecipients: 0
+      maxBroadcastRecipients: 300
     }
   },
   gold: {
@@ -582,7 +587,7 @@ export const USER_TIERS = {
     level: 3,
     dailySearchLimit: 150,
     dailyResultLimit: 1000,
-    dailyEmailLimit: 400,
+    dailyEmailLimit: 500,
     dailyAdvancedSearchLimit: 1,
     maxSearchPages: 15,
     features: {
@@ -599,7 +604,7 @@ export const USER_TIERS = {
       inboxSolutionInsert: false,
       attachments: true,
       broadcast: true,
-      maxBroadcastRecipients: 50
+      maxBroadcastRecipients: 500
     }
   },
   premium: {
@@ -610,7 +615,7 @@ export const USER_TIERS = {
     level: 4,
     dailySearchLimit: 500,
     dailyResultLimit: 4000,
-    dailyEmailLimit: 2000,
+    dailyEmailLimit: 700,
     dailyAdvancedSearchLimit: null,
     maxSearchPages: 19,
     features: {
@@ -627,7 +632,7 @@ export const USER_TIERS = {
       inboxSolutionInsert: true,
       attachments: true,
       broadcast: true,
-      maxBroadcastRecipients: 250
+      maxBroadcastRecipients: 700
     }
   },
   diamond: {
@@ -638,7 +643,7 @@ export const USER_TIERS = {
     level: 5,
     dailySearchLimit: null,
     dailyResultLimit: null,
-    dailyEmailLimit: null,
+    dailyEmailLimit: 1000,
     dailyAdvancedSearchLimit: null,
     maxSearchPages: 25,
     features: {
@@ -655,7 +660,7 @@ export const USER_TIERS = {
       inboxSolutionInsert: true,
       attachments: true,
       broadcast: true,
-      maxBroadcastRecipients: null
+      maxBroadcastRecipients: 1000
     }
   }
 };
@@ -744,10 +749,19 @@ export function getEffectiveTierCatalog() {
     const mergedSearch = ov.dailySearchLimit !== undefined ? ov.dailySearchLimit : base.dailySearchLimit;
     const mergedResult = ov.dailyResultLimit !== undefined ? ov.dailyResultLimit : base.dailyResultLimit;
     const mergedEmail = ov.dailyEmailLimit !== undefined ? ov.dailyEmailLimit : base.dailyEmailLimit;
+    const mergedBroadcast = ov.maxBroadcastRecipients !== undefined
+      ? ov.maxBroadcastRecipients
+      : base.features.maxBroadcastRecipients;
     const mergedPages = ov.maxSearchPages !== undefined ? Number(ov.maxSearchPages) || base.maxSearchPages : base.maxSearchPages;
     const monthlyUsd = ov.monthlyUsd !== undefined ? Math.max(0, Number(ov.monthlyUsd) || 0) : DEFAULT_TIER_MONTHLY_USD[key];
     result[key] = {
       ...base,
+      features: {
+        ...base.features,
+        maxBroadcastRecipients: mergedBroadcast === null || mergedBroadcast === ''
+          ? null
+          : Math.max(0, Math.min(1000, Number(mergedBroadcast) || 0))
+      },
       price: ov.price ? String(ov.price) : (key === 'basic' ? 'Free' : `$${monthlyUsd}/mo`),
       monthlyUsd,
       dailySearchLimit: mergedSearch === null || mergedSearch === '' ? null : Math.max(0, Number(mergedSearch)),
@@ -11128,6 +11142,7 @@ export async function handleRequest(req, res) {
             ...(ov.dailySearchLimit !== undefined ? { dailySearchLimit: ov.dailySearchLimit === null || ov.dailySearchLimit === '' ? null : Math.max(0, Number(ov.dailySearchLimit)) } : {}),
             ...(ov.dailyResultLimit !== undefined ? { dailyResultLimit: ov.dailyResultLimit === null || ov.dailyResultLimit === '' ? null : Math.max(0, Number(ov.dailyResultLimit)) } : {}),
             ...(ov.dailyEmailLimit !== undefined ? { dailyEmailLimit: ov.dailyEmailLimit === null || ov.dailyEmailLimit === '' ? null : Math.max(0, Number(ov.dailyEmailLimit)) } : {}),
+            ...(ov.maxBroadcastRecipients !== undefined ? { maxBroadcastRecipients: ov.maxBroadcastRecipients === null || ov.maxBroadcastRecipients === '' ? null : Math.max(0, Math.min(1000, Number(ov.maxBroadcastRecipients) || 0)) } : {}),
             ...(ov.maxSearchPages !== undefined ? { maxSearchPages: Math.max(1, Math.min(30, Number(ov.maxSearchPages) || 8)) } : {})
           };
         }

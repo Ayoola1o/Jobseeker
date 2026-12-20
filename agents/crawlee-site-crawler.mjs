@@ -48,7 +48,11 @@ export async function crawlBusinessWebsite({
   if (typeof safeFetchPublicPage !== 'function' || typeof isRobotsAllowed !== 'function') {
     throw new TypeError('Safe website fetch and robots checks are required.');
   }
-  const start = new URL(checkpoint?.origin ? `${checkpoint.origin}/` : website);
+  // Always verify the site's root first, even when discovery returned a deep
+  // product, campaign, or contact URL. The root page is the best source for
+  // confirming the business identity and its footer contact details.
+  const suppliedUrl = new URL(checkpoint?.origin ? `${checkpoint.origin}/` : website);
+  const start = new URL('/', suppliedUrl.origin);
   const resume = Boolean(checkpoint?.visitedUrls?.length || checkpoint?.pendingUrls?.length);
   if (!resume) {
     try {
@@ -56,7 +60,7 @@ export async function crawlBusinessWebsite({
       if (initialPage.url) start.href = initialPage.url;
     } catch {}
   }
-  const originalDiscoveredUrl = checkpoint?.discoveredUrl || website || start.href;
+  const originalDiscoveredUrl = checkpoint?.discoveredUrl || website || suppliedUrl.href;
   const canonicalDomainInfo = resolveCanonicalDomain(originalDiscoveredUrl) || resolveCanonicalDomain(start.href);
   const origin = start.origin;
   const pageLimit = Math.max(5, Math.min(100, Math.round(Number(maxPages) || 25)));
@@ -74,6 +78,27 @@ export async function crawlBusinessWebsite({
 
   if (!resume) {
     seedUrls = [crawlableUrl(start.href, origin)].filter(Boolean);
+    // Put footer contact links at the front of the initial queue. Contact and
+    // about pages commonly contain public email addresses absent from headers.
+    try {
+      const rootPage = await safeFetchPublicPage(start.href, { timeoutMs: 2500, maxBytes: 300000, signal });
+      const html = String(rootPage.html || '');
+      const footerHtml = html.match(/<footer\b[^>]*>[\s\S]*?<\/footer\s*>/gi)?.join(' ') || '';
+      const contactPattern = /(?:contact|about|team|our-story|who-we-are|impressum|get-in-touch|reach-us|customer-service|support)/i;
+      const rankedLinks = [];
+      const addLinks = (source, priority) => {
+        for (const match of source.matchAll(/<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>/gi)) {
+          const href = match[1];
+          if (!contactPattern.test(href)) continue;
+          const safe = crawlableUrl(href, origin);
+          if (safe && !rankedLinks.some(item => item.url === safe)) rankedLinks.push({ url: safe, priority });
+        }
+      };
+      addLinks(footerHtml, 0);
+      addLinks(html, 1);
+      rankedLinks.sort((a, b) => a.priority - b.priority);
+      seedUrls.push(...rankedLinks.map(item => item.url).slice(0, Math.max(0, pageLimit - 1)));
+    } catch {}
     // Sitemaps reveal valid pages that may not be linked from the homepage.
     for (const sitemapUrl of [new URL('/sitemap.xml', origin).href, new URL('/sitemap_index.xml', origin).href]) {
       if (Date.now() - startedAt > 2500) break;
@@ -95,7 +120,10 @@ export async function crawlBusinessWebsite({
       } catch {}
       if (sitemapUrls.length >= pageLimit * 3) break;
     }
-    seedUrls.push(...sitemapUrls.slice(0, pageLimit - 1));
+    for (const sitemapUrl of sitemapUrls) {
+      if (seedUrls.length >= pageLimit) break;
+      if (!seedUrls.includes(sitemapUrl)) seedUrls.push(sitemapUrl);
+    }
   }
 
   const ALLOWED_CRAWLER_MIME = /\b(?:text\/html|text\/xml|application\/xhtml\+xml|application\/xml|application\/json)\b/i;
