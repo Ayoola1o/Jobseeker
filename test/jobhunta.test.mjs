@@ -18,6 +18,16 @@ import {
 import assert from 'node:assert/strict';
 import { readBusinessCsv, writeBusinessCsv, writeDiscoveredBusinessCsv, getVerifiedEmailsForExport } from '../public/csv.mjs';
 import {
+  DEFAULT_STARTER_TAGS,
+  getTagPalette,
+  normalizeCustomTags,
+  normalizeLeadTagIds,
+  getLeadTags,
+  countLeadsByTag,
+  matchesTagFilter,
+  buildTagSearchText
+} from '../public/tags.mjs';
+import {
   detectPlatform,
   analyzePageAudit,
   generateClientOutreach,
@@ -1931,4 +1941,48 @@ test('Batch CSV export outputs canonical root domains, verified email status, an
   });
   assert.equal(verifiedOnly.count, 2); // Acme (mx_verified) and MapCuts (emailVerified: true)
   assert.equal(verifiedOnly.verifiedEmailCount, 2);
+});
+
+test('Custom tag management normalizes presets/hex colors, deduplicates names, counts leads, and filters cleanly', () => {
+  assert.ok(DEFAULT_STARTER_TAGS.length >= 4);
+  const normalized = normalizeCustomTags([
+    { id: 't1', name: 'Hot Priority', color: 'rose', category: 'priority' },
+    { id: 't2', name: 'hot priority', color: 'blue', category: 'campaign' }, // duplicate name dropped
+    { id: 't3', name: 'Q2 Campaign', color: '#12ab34', category: 'campaign' },
+    { id: 't4', name: '   ', color: 'amber' }, // blank dropped
+    { id: 't5', name: 'Fallback Color', color: 'invalid-color', category: 'unknown' }
+  ]);
+  assert.equal(normalized.length, 3);
+  assert.equal(normalized[0].color, 'rose');
+  assert.equal(normalized[1].color, '#12ab34');
+  assert.equal(normalized[2].color, 'emerald');
+  assert.equal(normalized[2].category, 'custom');
+
+  // Palette supports both presets and hex
+  assert.equal(getTagPalette('rose').dot, '#e11d48');
+  assert.equal(getTagPalette('#12ab34').bg, '#12ab3418');
+  assert.equal(getTagPalette('nope').key, 'emerald');
+
+  const sampleLeads = [
+    { id: 'l1', name: 'Alpha', tags: ['t1', 't3', 'deleted-id'] },
+    { id: 'l2', name: 'Beta', tags: ['t1', 't1'] },
+    { id: 'l3', name: 'Gamma', tags: [] },
+    { id: 'l4', name: 'Delta', tags: ['deleted-id'] }
+  ];
+  const validIds = new Set(normalized.map(t => t.id));
+  assert.deepEqual(normalizeLeadTagIds(sampleLeads[0].tags, validIds), ['t1', 't3']);
+  assert.deepEqual(getLeadTags(sampleLeads[0], normalized).map(t => t.name), ['Hot Priority', 'Q2 Campaign']);
+  assert.equal(buildTagSearchText(sampleLeads[0], normalized), 'Hot Priority Q2 Campaign');
+
+  const { counts, untagged } = countLeadsByTag(sampleLeads, normalized);
+  assert.equal(counts.get('t1'), 2);
+  assert.equal(counts.get('t3'), 1);
+  assert.equal(counts.get('t5'), 0);
+  assert.equal(untagged, 2); // l3 has none, l4 only has deleted tag
+
+  assert.equal(matchesTagFilter(sampleLeads[0], 't3', normalized), true);
+  assert.equal(matchesTagFilter(sampleLeads[1], 't3', normalized), false);
+  assert.equal(matchesTagFilter(sampleLeads[3], '__untagged__', normalized), true);
+  assert.equal(matchesTagFilter(sampleLeads[0], '__untagged__', normalized), false);
+  assert.equal(matchesTagFilter(sampleLeads[2], '', normalized), true);
 });

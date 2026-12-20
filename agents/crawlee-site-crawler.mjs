@@ -1,5 +1,7 @@
-import { CheerioCrawler, MemoryStorageBackend } from 'crawlee';
+import { CheerioCrawler, LogLevel, MemoryStorageBackend, log } from 'crawlee';
 import { resolveCanonicalDomain } from '../public/discovery.mjs';
+
+log.setLevel(LogLevel.ERROR);
 
 export { resolveCanonicalDomain };
 

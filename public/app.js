@@ -1,4 +1,16 @@
-import { readBusinessCsv, writeBusinessCsv, writeDiscoveredBusinessCsv } from './csv.mjs';
+import { readBusinessCsv, writeBusinessCsv, writeDiscoveredBusinessCsv, writeAgentRunCsv } from './csv.mjs';
+import { resolveSenderIdentity, applySenderIdentityToText } from './sender-identity.mjs';
+import {
+  TAG_COLOR_PRESETS,
+  DEFAULT_STARTER_TAGS,
+  getTagPalette,
+  normalizeCustomTags,
+  normalizeLeadTagIds,
+  getLeadTags,
+  countLeadsByTag,
+  matchesTagFilter,
+  buildTagSearchText
+} from './tags.mjs';
 import { iconEl, iconSvg, planBadgeEl } from './icons.mjs';
 import { classifyRentedOrIntermediaryUrl, resolveCanonicalDomain } from './discovery.mjs';
 import {
@@ -88,13 +100,14 @@ const defaultResearchConfig = {
   websiteCrawlMaxPages: 25
 };
 const defaultAgentConfig = {
-  defaultMode: 'deep', includeCompetitors: true, dailyRunLimit: 10, maxRetries: 3, pauseNewRuns: false
+  defaultMode: 'deep', includeCompetitors: true, dailyRunLimit: 10, maxRetries: 3, pauseNewRuns: false, autoSendAfterQa: false, autoSendDelayMinutes: 2
 };
 
 let currentUser = null;
 let leads = [];
 let settings = {
   senderName: '',
+  senderCompany: '',
   senderService: '',
   avatarUrl: '',
   persona: 'web_dev',
@@ -104,6 +117,7 @@ let settings = {
   researchConfig: { ...defaultResearchConfig },
   agentConfig: { ...defaultAgentConfig },
   researchBatches: [],
+  customTags: DEFAULT_STARTER_TAGS.map(t => ({ ...t })),
   templates: defaultTemplates
 };
 
@@ -136,6 +150,10 @@ let resultsPage = 1;
 let leadsPage = 1;
 let selectedLeadFolder = '';
 let activeSearchFolder = '';
+let folderPopoverOpen = false;
+let folderSearchQuery = '';
+let folderSortMode = 'recent';
+let folderPopoverDocBound = false;
 let autoPersistTimer = null;
 let discoveryPersistTimer = null;
 let activeBusinessId = null;
@@ -1036,6 +1054,7 @@ function getPersonaSettingsPayload() {
     persona: settings.persona || 'web_dev',
     addedTools: Array.isArray(settings.addedTools) ? settings.addedTools : [],
     senderName: settings.senderName || '',
+    senderCompany: settings.senderCompany || '',
     senderService: settings.senderService || ''
   };
 }
@@ -2000,22 +2019,16 @@ function renderDashboard() {
   mobSheet.append(mobKpis, ctaBanner, mobQuickHead, mobQuick);
   mobWrap.append(mobHero, mobSheet);
 
-  // --- Desktop Dashboard ---
+  // --- Desktop Dashboard Layout (matches desktop-dashboard.png) ---
   const deskWrap = create('div', '', 'desktop-dash-only');
-  const headerBar = create('header', '', 'heading section-title dashboard-welcome surface');
-  const titleWrap = create('div', '', 'dashboard-welcome-copy');
-  const eyebrow = create('span', 'YOUR WORKSPACE', 'dashboard-eyebrow');
+  const headerBar = create('div', '', 'heading section-title');
+  const titleWrap = create('div');
   titleWrap.append(
-    eyebrow,
     create('h1', `Welcome back, ${firstName}!`),
-    create('p', "Your prospecting workspace is ready. Pick up where you left off or find your next opportunity.")
+    create('p', "Here's what's happening with your Job Hunta outreach workspace today.")
   );
-  const rightActions = create('div', '', 'actions dashboard-welcome-actions');
-  const tierPill = create('span', '', 'pill');
-  tierPill.append(planBadgeEl(getActiveTier().key, 22), document.createTextNode(`${tierLabel} Plan`));
+  const rightActions = create('div', '', 'actions');
   rightActions.append(
-    tierPill,
-    btnWithIcon('bookmark', 'View Saved Leads', () => { location.hash = '#leads'; }, 'btn-soft'),
     btnWithIcon('search', 'Find Businesses', () => { location.hash = '#discover'; })
   );
   headerBar.append(titleWrap, rightActions);
@@ -2216,6 +2229,48 @@ let agentAdvanceTimer;
 let selectedAgentTab = 'studio';
 let selectedDiagnosticRunId = '';
 const autoSentAttemptedRunIds = new Set();
+const autoSendCancelledIds = new Set();
+const autoSendDueByRunId = new Map();
+const autoSendTimerByRunId = new Map();
+
+function getAutoSendDelayMinutes() {
+  const raw = settings?.agentConfig?.autoSendDelayMinutes;
+  const n = raw === undefined || raw === null || raw === '' ? 2 : Number(raw);
+  return Number.isFinite(n) ? Math.max(0, Math.min(10, Math.round(n))) : 2;
+}
+
+function formatDelayLabel(minutes) {
+  return minutes === 0 ? '0 min (immediate)' : `${minutes} min grace period`;
+}
+
+function buildAutoSendDelayControl(onSave) {
+  const cur = getAutoSendDelayMinutes();
+  const wrap = create('div', '', 'agent-delay-control');
+  const head = create('div', '', 'agent-delay-head');
+  head.append(create('small', 'Delay before sending', 'small'));
+  const badge = create('span', formatDelayLabel(cur), 'agent-delay-pill');
+  head.append(badge);
+  const slider = document.createElement('input');
+  slider.type = 'range';
+  slider.min = '0';
+  slider.max = '10';
+  slider.step = '1';
+  slider.value = String(cur);
+  slider.className = 'agent-delay-slider';
+  slider.setAttribute('aria-label', 'Auto-send grace period delay in minutes');
+  slider.oninput = () => {
+    badge.textContent = formatDelayLabel(Number(slider.value) || 0);
+  };
+  slider.onchange = () => {
+    const val = Math.max(0, Math.min(10, Math.round(Number(slider.value) || 0)));
+    badge.textContent = formatDelayLabel(val);
+    onSave(val);
+  };
+  const ticks = create('div', '', 'agent-delay-ticks');
+  for (const t of ['0m', '2m', '5m', '8m', '10m']) ticks.append(create('span', t));
+  wrap.append(head, slider, ticks);
+  return wrap;
+}
 
 function isValidOutreachEmail(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '').trim());
@@ -3669,11 +3724,32 @@ async function renderAgentStudio() {
   let advancingAgentRun = false;
   let lastAgentAdvanceAt = 0;
   let latestMetrics = null;
+  let funnelScope = 'pipeline';
+  let activeFunnelStageKey = '';
   let logCategoryFilter = 'all';
   let logQueryText = '';
 
+  let launchMode = 'single';
   const launchCard = create('section', '', 'surface card-pad stack agent-launch-card');
-  launchCard.append(create('h2', 'Start an investigation'), create('p', 'Choose a saved lead or enter a public business website. Each run is saved and can resume through the background worker.', 'small'));
+  const launchHead = create('div', '', 'agent-launch-head');
+  const launchTitleCopy = create('div', '', 'stack-xs');
+  launchTitleCopy.append(
+    create('h2', 'Start an investigation'),
+    create('p', 'Investigate a single business or queue a full saved leads folder in bulk.', 'small')
+  );
+  const launchModeBar = create('div', '', 'agent-launch-mode');
+  launchModeBar.setAttribute('role', 'tablist');
+  launchModeBar.setAttribute('aria-label', 'Investigation launch mode');
+  const singleModeBtn = create('button', 'Single business', 'is-active');
+  singleModeBtn.type = 'button';
+  singleModeBtn.setAttribute('role', 'tab');
+  const bulkModeBtn = create('button', 'Saved folder (bulk)');
+  bulkModeBtn.type = 'button';
+  bulkModeBtn.setAttribute('role', 'tab');
+  launchModeBar.append(singleModeBtn, bulkModeBtn);
+  launchHead.append(launchTitleCopy, launchModeBar);
+
+  const singleWrap = create('div', '', 'stack');
   const leadOptions = { '': 'Enter a business below' };
   for (const lead of leads) leadOptions[lead.id] = [lead.name, lead.city].filter(Boolean).join(' · ');
   const leadSelect = selectField('Saved lead (optional)', 'leadId', leadOptions);
@@ -3685,7 +3761,7 @@ async function renderAgentStudio() {
   locGrid.append(cityField, industryField);
   const customGrid = create('div', '', 'grid-2');
   customGrid.append(nameField, urlField);
-  const launchButton = btnWithIcon('sparkles', 'Start full investigation', async ev => {
+  const launchButton = btnWithIcon('sparkles', 'Start full investigation', async () => {
     launchButton.disabled = true;
     status.textContent = 'Creating your saved run…';
     try {
@@ -3697,6 +3773,8 @@ async function renderAgentStudio() {
           } };
       const result = await api('/api/agents/runs', payload);
       selectedAgentRunId = result.run.id;
+      studioViewMode = 'detail';
+      studioDetailTab = 'process';
       await load();
       status.textContent = result.reused
         ? 'An active investigation already exists for this business—opened it below.'
@@ -3718,27 +3796,172 @@ async function renderAgentStudio() {
       industryField.lastChild.value = selected.industry || '';
     }
   };
+  singleWrap.append(leadSelect, customGrid, locGrid, launchButton);
+
+  // Bulk Saved Folder Investigation controls
+  const bulkWrap = create('div', '', 'stack');
+  bulkWrap.hidden = true;
+  const folderCounts = new Map();
+  for (const l of leads) {
+    const fn = (l.folder || '').trim() || 'General / Manual';
+    const entry = folderCounts.get(fn) || { name: fn, total: 0, withWebsite: 0, latest: 0 };
+    entry.total++;
+    if (String(l.website || '').trim()) entry.withWebsite++;
+    entry.latest = Math.max(entry.latest, Number(l.savedAt) || 0);
+    folderCounts.set(fn, entry);
+  }
+  const bulkFolders = [...folderCounts.values()].sort((a, b) => b.latest - a.latest);
+  const bulkFolderOpts = {};
+  for (const f of bulkFolders) bulkFolderOpts[f.name] = `${f.name} (${f.total} leads · ${f.withWebsite} with website)`;
+  if (!bulkFolders.length) bulkFolderOpts[''] = 'No saved folders yet — discover leads first';
+  const bulkFolderSelect = selectField('Choose saved folder', 'bulkFolder', bulkFolderOpts);
+  const bulkLimitSelect = selectField('Batch size', 'bulkLimit', {
+    '5': '5 leads',
+    '10': '10 leads (recommended)',
+    '20': '20 leads',
+    '50': 'Up to 50 leads'
+  }, '10');
+  const bulkGrid = create('div', '', 'grid-2');
+  bulkGrid.append(bulkFolderSelect, bulkLimitSelect);
+  const bulkIncludeLabel = document.createElement('label');
+  bulkIncludeLabel.className = 'agent-autosend-row';
+  const bulkIncludeDone = document.createElement('input');
+  bulkIncludeDone.type = 'checkbox';
+  const bulkIncludeCopy = create('span', '', 'agent-autosend-copy');
+  bulkIncludeCopy.append(
+    create('strong', 'Re-investigate already completed leads'),
+    create('small', 'Leave unchecked to automatically skip businesses that already finished an investigation.')
+  );
+  bulkIncludeLabel.append(bulkIncludeDone, bulkIncludeCopy);
+  const bulkStatsBar = create('div', '', 'agent-bulk-stats');
+  const bulkStartBtn = btnWithIcon('sparkles', 'Start bulk investigation', async () => {
+    const folder = bulkFolderSelect.lastChild.value;
+    if (!folder) {
+      report('Save leads into a folder first before running a bulk investigation.', true);
+      return;
+    }
+    bulkStartBtn.disabled = true;
+    status.textContent = `Queueing bulk investigation for folder "${folder}"…`;
+    try {
+      const res = await api('/api/agents/runs', {
+        action: 'start_bulk',
+        folder,
+        limit: Number(bulkLimitSelect.lastChild.value) || 10,
+        includeCompleted: bulkIncludeDone.checked
+      });
+      const parts = [`Started ${res.started} investigation${res.started === 1 ? '' : 's'} from "${res.folder}"`];
+      if (res.skippedDuplicate) parts.push(`${res.skippedDuplicate} already queued/done`);
+      if (res.skippedNoWebsite) parts.push(`${res.skippedNoWebsite} missing website`);
+      if (res.skippedLimit) parts.push(`${res.skippedLimit} left for next batch`);
+      const summary = parts.join(' · ') + '.';
+      status.textContent = summary;
+      report(summary, res.started === 0);
+      studioViewMode = 'list';
+      selectedAgentRunId = '';
+      await load(false);
+    } catch (error) {
+      status.textContent = error.message;
+      report(error.message, true);
+    } finally {
+      bulkStartBtn.disabled = false;
+      refreshBulkStats();
+    }
+  });
+  bulkStartBtn.type = 'button';
+
+  function refreshBulkStats() {
+    const folder = bulkFolderSelect.lastChild.value;
+    if (!folder) {
+      bulkStatsBar.replaceChildren(create('span', 'No saved folders available yet.'));
+      bulkStartBtn.disabled = true;
+      return;
+    }
+    const matching = leads.filter(l => ((l.folder || '').trim() || 'General / Manual') === folder);
+    const blockedStatuses = bulkIncludeDone.checked ? new Set(['queued', 'running']) : new Set(['queued', 'running', 'complete']);
+    const seenIds = new Set();
+    for (const r of cachedRuns) {
+      if (blockedStatuses.has(r.status) && r.business?.id) seenIds.add(String(r.business.id));
+    }
+    let noWeb = 0;
+    let dup = 0;
+    let eligible = 0;
+    for (const l of matching) {
+      if (!String(l.website || '').trim()) { noWeb++; continue; }
+      if (seenIds.has(String(l.id))) { dup++; continue; }
+      eligible++;
+    }
+    const batchMax = Number(bulkLimitSelect.lastChild.value) || 10;
+    const willQueue = Math.min(eligible, batchMax);
+    bulkStatsBar.replaceChildren(
+      create('span', `${eligible} eligible`, 'stat-chip'),
+      create('span', `${dup} already done/active`, 'stat-chip'),
+      create('span', `${noWeb} no website`, 'stat-chip'),
+      create('span', `Will queue up to ${willQueue} (daily cap applies)`)
+    );
+    bulkStartBtn.disabled = eligible === 0;
+  }
+  const bulkFilterRow = create('div', '', 'agent-bulk-filter-row');
+  const bulkFilterSummary = create('small', 'Filter queued, running, and completed jobs below:');
+  const bulkFilterRight = create('div', '', 'agent-bulk-filter-right');
+  const bulkFilterLabel = create('label', 'Job status:');
+  bulkFilterLabel.htmlFor = 'agent-bulk-status-filter';
+  const bulkStatusFilterSelect = document.createElement('select');
+  bulkStatusFilterSelect.id = 'agent-bulk-status-filter';
+  bulkStatusFilterSelect.className = 'agent-status-filter';
+  bulkStatusFilterSelect.setAttribute('aria-label', 'Filter bulk agent jobs by status');
+  bulkStatusFilterSelect.onchange = () => {
+    historyStatusFilter = bulkStatusFilterSelect.value;
+    studioViewMode = 'list';
+    syncStudioViewMode();
+    renderHistoryList(cachedRuns);
+  };
+  bulkFilterRight.append(bulkFilterLabel, bulkStatusFilterSelect);
+  bulkFilterRow.append(bulkFilterSummary, bulkFilterRight);
+
+  bulkFolderSelect.lastChild.onchange = refreshBulkStats;
+  bulkLimitSelect.lastChild.onchange = refreshBulkStats;
+  bulkIncludeDone.onchange = refreshBulkStats;
+  bulkWrap.append(bulkGrid, bulkIncludeLabel, bulkStatsBar, bulkStartBtn, bulkFilterRow);
+
+  const syncLaunchMode = () => {
+    const isBulk = launchMode === 'bulk';
+    singleModeBtn.classList.toggle('is-active', !isBulk);
+    singleModeBtn.setAttribute('aria-selected', String(!isBulk));
+    bulkModeBtn.classList.toggle('is-active', isBulk);
+    bulkModeBtn.setAttribute('aria-selected', String(isBulk));
+    singleWrap.hidden = isBulk;
+    bulkWrap.hidden = !isBulk;
+    if (isBulk) refreshBulkStats();
+  };
+  singleModeBtn.onclick = () => { launchMode = 'single'; syncLaunchMode(); };
+  bulkModeBtn.onclick = () => { launchMode = 'bulk'; syncLaunchMode(); };
+
   const autoSendLabel = document.createElement('label');
   autoSendLabel.className = 'agent-autosend-row';
   const autoSendToggle = document.createElement('input');
   autoSendToggle.type = 'checkbox';
   autoSendToggle.checked = Boolean(settings.agentConfig?.autoSendAfterQa);
+  const autoSendSubText = create('small', '');
+  const updateAutoSendSubText = () => {
+    const mins = getAutoSendDelayMinutes();
+    const delayDesc = mins === 0 ? 'immediately' : `after a ${mins}-minute grace period`;
+    autoSendSubText.textContent = `Sends ${delayDesc} once QA passes, Gmail is connected, recipient is valid, and lead has no prior outreach. Adjust delay in Settings.`;
+  };
+  updateAutoSendSubText();
   autoSendToggle.onchange = () => {
-    settings.agentConfig = { ...(settings.agentConfig || {}), autoSendAfterQa: autoSendToggle.checked };
-    persist();
+    settings.agentConfig = { ...defaultAgentConfig, ...(settings.agentConfig || {}), autoSendAfterQa: autoSendToggle.checked };
+    autoSaveSettings();
+    updateAutoSendSubText();
     report(autoSendToggle.checked
-      ? 'Auto-send enabled: verified drafts will send via Gmail while this tab stays open.'
+      ? `Auto-send enabled (${formatDelayLabel(getAutoSendDelayMinutes())}).`
       : 'Auto-send disabled: all drafts will wait for your manual approval.');
   };
   const autoSendCopy = create('span', '', 'agent-autosend-copy');
-  autoSendCopy.append(
-    create('strong', 'Auto-send when QA passes'),
-    create('small', 'Only sends while Gmail is connected in this tab, QA status is passed, recipient is valid, and the lead has no prior outreach.')
-  );
+  autoSendCopy.append(create('strong', 'Auto-send when QA passes'), autoSendSubText);
   autoSendLabel.append(autoSendToggle, autoSendCopy);
-  const launchActions = create('div', '', 'agent-launch-actions');
-  launchActions.append(launchButton, autoSendLabel);
-  launchCard.append(leadSelect, customGrid, locGrid, launchActions);
+
+  launchCard.append(launchHead, singleWrap, bulkWrap, autoSendLabel);
+  syncLaunchMode();
 
   const searchCard = create('section', '', 'surface card-pad stack agent-search-card');
   searchCard.append(
@@ -3817,15 +4040,69 @@ async function renderAgentStudio() {
   searchBtn.type = 'button';
   searchCard.append(searchQueryField, searchBtn, searchStatus, searchOutput);
 
-  const body = create('div', '', 'agent-studio-grid');
+  let studioViewMode = 'list';
+  let studioDetailTab = 'process';
+  let historySearchQuery = '';
+  let historyStatusFilter = 'all';
+  let cachedRuns = [];
+  const AGENT_STATUS_FILTERS = [
+    ['all', 'All statuses'],
+    ['active', 'Active (Queued + Running)'],
+    ['running', 'Running'],
+    ['queued', 'Queued'],
+    ['complete', 'Completed'],
+    ['failed', 'Failed'],
+    ['cancelled', 'Cancelled']
+  ];
+  function getStatusFilterCounts(runs = []) {
+    const counts = { all: runs.length, active: 0, running: 0, queued: 0, complete: 0, failed: 0, cancelled: 0 };
+    for (const r of runs) {
+      const s = String(r?.status || '');
+      if (s === 'running' || s === 'queued') counts.active++;
+      if (Object.hasOwn(counts, s)) counts[s]++;
+    }
+    return counts;
+  }
+  function populateStatusSelect(sel, runs = []) {
+    if (!sel) return;
+    const counts = getStatusFilterCounts(runs);
+    sel.replaceChildren();
+    for (const [val, label] of AGENT_STATUS_FILTERS) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = `${label} (${counts[val] ?? 0})`;
+      sel.append(opt);
+    }
+    sel.value = historyStatusFilter;
+  }
+  function syncStatusFilterSummary(runs = []) {
+    const counts = getStatusFilterCounts(runs);
+    populateStatusSelect(bulkStatusFilterSelect, runs);
+    bulkFilterSummary.textContent = runs.length
+      ? `${counts.running} running · ${counts.queued} queued · ${counts.complete} completed`
+      : 'No bulk or single investigations yet.';
+  }
+  const body = create('div', '', 'agent-studio-view');
   const historyCard = create('section', '', 'surface card-pad stack agent-history');
   historyCard.append(create('h2', 'Investigation history'));
   const detailCard = create('section', '', 'surface card-pad stack agent-run-detail');
-  detailCard.append(create('p', 'Select an investigation or start a new one.', 'small'));
+  detailCard.hidden = true;
   body.append(historyCard, detailCard);
 
+  function syncStudioViewMode() {
+    const showDetail = studioViewMode === 'detail' && Boolean(selectedAgentRunId);
+    studioTopKpis.hidden = selectedAgentTab === 'studio' && showDetail;
+    launchCard.hidden = showDetail;
+    searchCard.hidden = showDetail;
+    studioFunnelStrip.hidden = showDetail;
+    historyCard.hidden = showDetail;
+    detailCard.hidden = !showDetail;
+  }
+
+  const studioTopKpis = create('div', '', 'agent-top-kpis-slot');
+  const studioFunnelStrip = create('div', '', 'agent-funnel-strip-slot');
   const studioPanel = create('div', '', 'agent-panel-stack');
-  studioPanel.append(launchCard, searchCard, status, body);
+  studioPanel.append(launchCard, searchCard, studioFunnelStrip, status, body);
 
   const metricsPanel = create('section', '', 'agent-panel-stack');
   metricsPanel.setAttribute('role', 'tabpanel');
@@ -3852,7 +4129,7 @@ async function renderAgentStudio() {
   const simulationResultsWrap = create('div', '', 'agent-panel-stack');
   simulationPanel.append(simulationControlsCard, simulationStatus, simulationResultsWrap);
 
-  shell.append(header, studioPanel, metricsPanel, diagnosticsPanel, simulationPanel);
+  shell.append(header, studioTopKpis, studioPanel, metricsPanel, diagnosticsPanel, simulationPanel);
   page.replaceChildren(shell);
 
   function fmtDate(value) {
@@ -3885,6 +4162,7 @@ async function renderAgentStudio() {
     metricsPanel.hidden = selectedAgentTab !== 'metrics';
     diagnosticsPanel.hidden = selectedAgentTab !== 'diagnostics';
     simulationPanel.hidden = selectedAgentTab !== 'simulation';
+    studioTopKpis.hidden = selectedAgentTab === 'studio' && studioViewMode === 'detail' && Boolean(selectedAgentRunId);
   }
 
   function switchTab(id) {
@@ -3918,6 +4196,384 @@ async function renderAgentStudio() {
     return 'agent-state-muted';
   }
 
+  const FUNNEL_COLORS = ['#072926', '#0c4d43', '#047857', '#059669', '#10b981', '#34d399'];
+
+  function resolveFunnelScopeData(data) {
+    const scopes = data?.funnel?.scopes || {};
+    if (scopes[funnelScope]) return scopes[funnelScope];
+    const fallbackKey = data?.funnel?.defaultScope || 'pipeline';
+    funnelScope = scopes[fallbackKey] ? fallbackKey : 'pipeline';
+    return scopes[funnelScope] || {
+      label: 'Full pipeline',
+      description: 'Unique businesses tracked from discovery through email delivery and replies.',
+      sentCount: data?.summary?.sentCount || 0,
+      bouncedCount: data?.summary?.bouncedCount || 0,
+      deliveredCount: data?.summary?.deliveredCount ?? Math.max(0, (data?.summary?.sentCount || 0) - (data?.summary?.bouncedCount || 0)),
+      deliveryRate: data?.summary?.deliveryRate ?? null,
+      replyRate: data?.summary?.replyRate ?? null,
+      replyRateOfSent: data?.summary?.replyRate ?? null,
+      interestedRate: data?.summary?.interestedRate ?? null,
+      positiveReplyShare: data?.summary?.positiveReplyShare ?? null,
+      stages: data?.funnel?.stages || []
+    };
+  }
+
+  function svgEl(tag, attrs = {}) {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    return el;
+  }
+
+  function buildAgentTopKpis(data) {
+    const s = data?.summary || {};
+    const agents = Array.isArray(data?.agents) ? data.agents : [];
+    const activeAgentsCount = agents.filter(a => (Number(a.running) || 0) > 0 || (Number(a.retrying) || 0) > 0).length;
+    const sentCount = Number(s.sentCount) || 0;
+    const bouncedCount = Number(s.bouncedCount) || 0;
+    const deliveredCount = s.deliveredCount !== undefined && s.deliveredCount !== null
+      ? Number(s.deliveredCount) || 0
+      : Math.max(0, sentCount - bouncedCount);
+    const deliveryRate = s.deliveryRate !== undefined && s.deliveryRate !== null
+      ? s.deliveryRate
+      : (sentCount > 0 ? Math.round((deliveredCount / sentCount) * 1000) / 10 : null);
+
+    const grid = create('section', '', 'agent-top-kpis');
+    grid.setAttribute('aria-label', 'Agent Studio summary metrics');
+    const items = [
+      {
+        label: 'Total active agents',
+        value: String(activeAgentsCount),
+        sub: `${s.activeRuns || 0} active run${(s.activeRuns || 0) === 1 ? '' : 's'} · ${agents.length} total agents`,
+        icon: 'zap',
+        tone: ''
+      },
+      {
+        label: 'Outreach success rate',
+        value: fmtPct(s.successRate),
+        sub: `${s.completedRuns || 0} completed · ${s.failedRuns || 0} failed`,
+        icon: 'trendingUp',
+        tone: 'slate'
+      },
+      {
+        label: 'Total emails delivered',
+        value: String(deliveredCount),
+        sub: `${sentCount} sent · ${bouncedCount} bounced · ${fmtPct(deliveryRate)} delivery`,
+        icon: 'mail',
+        tone: ''
+      }
+    ];
+    items.forEach((item, idx) => {
+      const card = create('article', '', 'surface agent-top-kpi-card');
+      card.style.setProperty('--kpi-idx', String(idx));
+      const copy = create('div', '', 'agent-top-kpi-copy');
+      copy.append(
+        create('span', item.label, 'agent-top-kpi-label'),
+        create('strong', item.value, 'agent-top-kpi-value'),
+        create('span', item.sub, 'agent-top-kpi-sub')
+      );
+      const ico = create('div', '', `agent-top-kpi-ico${item.tone ? ` ${item.tone}` : ''}`);
+      ico.append(iconEl(item.icon, 19));
+      card.append(copy, ico);
+      grid.append(card);
+    });
+    return grid;
+  }
+
+  function buildFunnelStrip(data) {
+    const wrap = create('section', '', 'surface card-pad agent-funnel-compact');
+    const scopeData = resolveFunnelScopeData(data);
+    const stages = scopeData.stages || [];
+    const head = create('div', '', 'agent-funnel-compact-head');
+    const titleWrap = create('div', '', 'agent-funnel-title-wrap');
+    titleWrap.append(
+      create('h2', 'Live outreach funnel'),
+      create('span', `Updated ${fmtDate(data?.generatedAt)} · 15s live`, 'agent-funnel-live-meta')
+    );
+    const rightActs = create('div', '', 'actions');
+    const openFullBtn = button('Full chart', () => switchTab('metrics'), 'link-btn');
+    openFullBtn.type = 'button';
+    rightActs.append(openFullBtn);
+    head.append(titleWrap, rightActs);
+
+    const track = create('div', '', 'agent-funnel-ribbon');
+    track.style.position = 'relative';
+    const ribbonTooltip = create('div', '', 'agent-funnel-tooltip');
+    ribbonTooltip.setAttribute('role', 'tooltip');
+    const showRibbonTip = (node, stage, idx) => {
+      const meta = create('div', '', 'agent-funnel-tooltip-meta');
+      meta.append(
+        create('span', idx === 0 ? 'Entry stage' : `Step: ${fmtPct(stage.conversionFromPrev)}`),
+        create('span', idx === 0 ? 'Drop-off: —' : `Drop-off: −${stage.dropOffCount || 0}`)
+      );
+      ribbonTooltip.replaceChildren(
+        create('strong', `${stage.label}: ${stage.count || 0}`),
+        create('span', stage.detail || 'Outreach milestone'),
+        meta
+      );
+      const trackRect = track.getBoundingClientRect();
+      const nodeRect = node.getBoundingClientRect();
+      const rawCenter = nodeRect.left - trackRect.left + nodeRect.width / 2;
+      const clampedLeft = Math.max(104, Math.min(Math.max(104, trackRect.width - 104), rawCenter));
+      ribbonTooltip.style.left = `${clampedLeft}px`;
+      ribbonTooltip.style.top = `${Math.max(0, nodeRect.top - trackRect.top)}px`;
+      ribbonTooltip.classList.add('is-visible');
+    };
+    const hideRibbonTip = () => ribbonTooltip.classList.remove('is-visible');
+
+    const maxCount = Math.max(1, ...stages.map(st => Number(st.count) || 0));
+    stages.forEach((stage, idx) => {
+      const node = create('button', '', 'agent-funnel-ribbon-step');
+      node.type = 'button';
+      node.style.setProperty('--funnel-idx', String(idx));
+      node.onclick = () => {
+        activeFunnelStageKey = stage.key;
+        switchTab('metrics');
+      };
+      node.addEventListener('mouseenter', () => showRibbonTip(node, stage, idx));
+      node.addEventListener('focus', () => showRibbonTip(node, stage, idx));
+      node.addEventListener('mouseleave', hideRibbonTip);
+      node.addEventListener('blur', hideRibbonTip);
+      const topLine = create('div', '', 'agent-funnel-ribbon-top');
+      topLine.append(
+        create('span', stage.label, 'agent-funnel-ribbon-label'),
+        create('strong', String(stage.count || 0), 'agent-funnel-ribbon-count')
+      );
+      const barBg = create('div', '', 'agent-funnel-ribbon-track');
+      const barFill = create('div', '', 'agent-funnel-ribbon-fill');
+      barFill.style.setProperty('--funnel-idx', String(idx));
+      const widthPct = stage.count > 0 ? Math.max(8, Math.round((stage.count / maxCount) * 100)) : 0;
+      barFill.style.width = `${widthPct}%`;
+      barFill.style.background = FUNNEL_COLORS[idx % FUNNEL_COLORS.length];
+      barBg.append(barFill);
+      const convText = idx === 0
+        ? 'Top of funnel'
+        : `${fmtPct(stage.conversionFromPrev)} of prev`;
+      node.append(topLine, barBg, create('span', convText, 'agent-funnel-ribbon-rate'));
+      track.append(node);
+    });
+    track.append(ribbonTooltip);
+    track.addEventListener('mouseleave', hideRibbonTip);
+
+    wrap.append(head, track);
+    return wrap;
+  }
+
+  function buildConversionFunnelCard(data) {
+    const scopeData = resolveFunnelScopeData(data);
+    const stages = scopeData.stages || [];
+    const maxCount = Math.max(1, ...stages.map(st => Number(st.count) || 0));
+    if (!activeFunnelStageKey || !stages.some(st => st.key === activeFunnelStageKey)) {
+      activeFunnelStageKey = stages[0]?.key || '';
+    }
+
+    const card = create('section', '', 'surface card-pad stack agent-funnel-card');
+    const head = create('div', '', 'agent-funnel-head');
+    const copy = create('div', '', 'stack-xs');
+    copy.append(
+      create('h2', 'Outreach conversion funnel'),
+      create('p', scopeData.description || 'Real-time conversion milestones from discovery to email delivery and reply rates.', 'small')
+    );
+
+    const controls = create('div', '', 'agent-funnel-controls');
+    const scopeBar = create('div', '', 'agent-scope-bar');
+    scopeBar.setAttribute('role', 'tablist');
+    scopeBar.setAttribute('aria-label', 'Conversion funnel scope');
+    for (const key of ['pipeline', 'agentRuns']) {
+      const sc = data?.funnel?.scopes?.[key];
+      const label = sc?.label || (key === 'pipeline' ? 'Full pipeline' : 'Agent runs');
+      const btn = button(label, () => {
+        if (funnelScope === key) return;
+        funnelScope = key;
+        if (latestMetrics) renderMetricsPanel(latestMetrics);
+      }, 'agent-scope-btn');
+      btn.type = 'button';
+      btn.setAttribute('role', 'tab');
+      const isSelected = funnelScope === key;
+      btn.classList.toggle('is-active', isSelected);
+      btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+      scopeBar.append(btn);
+    }
+    const liveStamp = create('span', `Live · ${fmtDate(data?.generatedAt)}`, 'agent-funnel-live-meta');
+    controls.append(scopeBar, liveStamp);
+    head.append(copy, controls);
+
+    const rateStrip = create('div', '', 'agent-funnel-rates');
+    const deliveredCount = Number(scopeData.deliveredCount) || 0;
+    const sentCount = Number(scopeData.sentCount) || 0;
+    const bouncedCount = Number(scopeData.bouncedCount) || 0;
+    const repliedCount = Number(stages.find(st => st.key === 'replied')?.count) || 0;
+    const interestedCount = Number(stages.find(st => st.key === 'interested')?.count) || 0;
+    rateStrip.append(
+      makeKpiCell('Delivery rate', fmtPct(scopeData.deliveryRate), `${deliveredCount}/${sentCount} delivered · ${bouncedCount} bounced`),
+      makeKpiCell('Reply rate', fmtPct(scopeData.replyRate), `${repliedCount} repl${repliedCount === 1 ? 'y' : 'ies'} of delivered (${fmtPct(scopeData.replyRateOfSent)} of sent)`),
+      makeKpiCell('Interested rate', fmtPct(scopeData.interestedRate), `${interestedCount} positive · ${fmtPct(scopeData.positiveReplyShare)} of replies`)
+    );
+
+    const layout = create('div', '', 'agent-funnel-layout');
+    const svgWrap = create('div', '', 'agent-funnel-svg-wrap');
+    const tooltip = create('div', '', 'agent-funnel-tooltip');
+    tooltip.setAttribute('role', 'tooltip');
+    const svgW = 460;
+    const rowH = 48;
+    const gap = 5;
+    const padY = 6;
+    const svgH = stages.length * (rowH + gap) - gap + padY * 2;
+    const svg = svgEl('svg', {
+      viewBox: `0 0 ${svgW} ${svgH}`,
+      class: 'agent-funnel-svg',
+      role: 'img',
+      'aria-label': `Conversion funnel chart showing ${stages.map(s => `${s.label}: ${s.count}`).join(', ')}`
+    });
+
+    const stageRowsWrap = create('div', '', 'agent-funnel-rows');
+    const detailBar = create('div', '', 'agent-funnel-detail');
+    const rowEls = new Map();
+    const polyEls = new Map();
+
+    function positionTooltip(stage, idx) {
+      if (!stage) {
+        tooltip.classList.remove('is-visible');
+        return;
+      }
+      const y0 = padY + idx * (rowH + gap);
+      const topPct = Math.max(8, Math.min(86, (y0 / svgH) * 100));
+      const meta = create('div', '', 'agent-funnel-tooltip-meta');
+      meta.append(
+        create('span', idx === 0 ? 'Entry stage' : `Step: ${fmtPct(stage.conversionFromPrev)}`),
+        create('span', idx === 0 ? 'Drop-off: —' : `Drop-off: −${stage.dropOffCount || 0}`)
+      );
+      tooltip.replaceChildren(
+        create('strong', `${stage.label}: ${stage.count || 0}`),
+        create('span', stage.detail || 'Outreach milestone'),
+        meta
+      );
+      tooltip.style.left = '50%';
+      tooltip.style.top = `${topPct}%`;
+      tooltip.classList.add('is-visible');
+    }
+
+    function updateActiveStage(stageKey, showTip = false) {
+      activeFunnelStageKey = stageKey;
+      const stage = stages.find(st => st.key === stageKey) || stages[0];
+      for (const [k, el] of rowEls.entries()) el.classList.toggle('is-active', k === stageKey);
+      for (const [k, el] of polyEls.entries()) el.classList.toggle('is-active', k === stageKey);
+      if (!stage) {
+        detailBar.replaceChildren(create('span', 'Run an investigation or save discovered businesses to populate the funnel.', 'small'));
+        tooltip.classList.remove('is-visible');
+        return;
+      }
+      const idx = stages.findIndex(st => st.key === stage.key);
+      if (showTip) positionTooltip(stage, idx);
+      const swatch = create('span', '', 'agent-funnel-swatch');
+      swatch.style.background = FUNNEL_COLORS[idx % FUNNEL_COLORS.length];
+      const titleGroup = create('div', '', 'agent-funnel-detail-title');
+      titleGroup.append(swatch, create('strong', `${stage.label}: ${stage.count}`), create('span', stage.detail || '', 'small'));
+      const statsGroup = create('div', '', 'agent-funnel-detail-stats');
+      statsGroup.append(
+        create('span', idx === 0 ? 'Entry stage' : `Step: ${fmtPct(stage.conversionFromPrev)}`, 'agent-funnel-stat-chip'),
+        create('span', `Overall: ${fmtPct(stage.conversionFromStart)}`, 'agent-funnel-stat-chip'),
+        create('span', idx === 0 ? 'Drop-off: —' : `Drop-off: −${stage.dropOffCount || 0}`, 'agent-funnel-stat-chip')
+      );
+      detailBar.replaceChildren(titleGroup, statsGroup);
+    }
+
+    function widthForCount(count) {
+      const n = Math.max(0, Number(count) || 0);
+      if (n === 0) return 112;
+      const minW = 148;
+      const maxW = svgW - 12;
+      return minW + (maxW - minW) * Math.sqrt(Math.min(1, n / maxCount));
+    }
+
+    const widths = stages.map(st => widthForCount(st.count));
+    stages.forEach((stage, idx) => {
+      const topW = widths[idx];
+      const nextW = idx < stages.length - 1 ? widths[idx + 1] : Math.max(108, topW * 0.86);
+      const y0 = padY + idx * (rowH + gap);
+      const y1 = y0 + rowH;
+      const cx = svgW / 2;
+      const points = [
+        `${(cx - topW / 2).toFixed(1)},${y0}`,
+        `${(cx + topW / 2).toFixed(1)},${y0}`,
+        `${(cx + nextW / 2).toFixed(1)},${y1}`,
+        `${(cx - nextW / 2).toFixed(1)},${y1}`
+      ].join(' ');
+      const isEmpty = (Number(stage.count) || 0) === 0;
+      const fill = isEmpty ? '#edf3f1' : FUNNEL_COLORS[idx % FUNNEL_COLORS.length];
+      const useDarkText = isEmpty || idx >= 5;
+
+      const g = svgEl('g', {
+        class: 'agent-funnel-segment',
+        tabindex: '0',
+        role: 'button',
+        'aria-label': `${stage.label}: ${stage.count}, ${idx === 0 ? 'start stage' : `${fmtPct(stage.conversionFromPrev)} from previous stage`}`
+      });
+      g.style.setProperty('--funnel-idx', String(idx));
+      const poly = svgEl('polygon', {
+        points,
+        fill,
+        stroke: isEmpty ? '#d5e2df' : 'rgba(255,255,255,0.22)',
+        'stroke-width': '1',
+        class: 'agent-funnel-poly'
+      });
+      const countText = svgEl('text', {
+        x: cx,
+        y: y0 + 21,
+        'text-anchor': 'middle',
+        fill: useDarkText ? '#0e2426' : '#ffffff',
+        class: 'agent-funnel-svg-count'
+      });
+      countText.textContent = String(stage.count || 0);
+      const labelText = svgEl('text', {
+        x: cx,
+        y: y0 + 36,
+        'text-anchor': 'middle',
+        fill: useDarkText ? '#334e53' : 'rgba(255,255,255,0.88)',
+        class: 'agent-funnel-svg-label'
+      });
+      labelText.textContent = stage.label.toUpperCase();
+      g.append(poly, countText, labelText);
+      g.addEventListener('mouseenter', () => updateActiveStage(stage.key, true));
+      g.addEventListener('focus', () => updateActiveStage(stage.key, true));
+      g.addEventListener('click', () => updateActiveStage(stage.key, true));
+      polyEls.set(stage.key, g);
+      svg.append(g);
+
+      const row = create('button', '', 'agent-funnel-row');
+      row.type = 'button';
+      row.style.setProperty('--funnel-idx', String(idx));
+      row.addEventListener('mouseenter', () => updateActiveStage(stage.key, true));
+      row.addEventListener('focus', () => updateActiveStage(stage.key, true));
+      row.addEventListener('click', () => updateActiveStage(stage.key, true));
+      row.addEventListener('mouseleave', () => tooltip.classList.remove('is-visible'));
+      row.addEventListener('blur', () => tooltip.classList.remove('is-visible'));
+
+      const left = create('div', '', 'agent-funnel-row-left');
+      const sw = create('span', '', 'agent-funnel-swatch');
+      sw.style.background = fill;
+      const copyBox = create('div', '', 'agent-funnel-row-copy');
+      copyBox.append(create('strong', stage.label), create('small', stage.detail || ''));
+      left.append(sw, copyBox);
+
+      const right = create('div', '', 'agent-funnel-row-metrics');
+      right.append(
+        create('strong', String(stage.count || 0), 'agent-funnel-row-count'),
+        create('span', idx === 0 ? 'Start' : fmtPct(stage.conversionFromPrev), 'agent-funnel-row-pct'),
+        create('small', idx === 0 ? '100% total' : `${fmtPct(stage.conversionFromStart)} total · −${stage.dropOffCount || 0}`, 'agent-funnel-row-sub')
+      );
+      row.append(left, right);
+      rowEls.set(stage.key, row);
+      stageRowsWrap.append(row);
+    });
+
+    svgWrap.addEventListener('mouseleave', () => tooltip.classList.remove('is-visible'));
+    svgWrap.append(svg, tooltip);
+    layout.append(svgWrap, stageRowsWrap);
+    card.append(head, rateStrip, layout, detailBar);
+    updateActiveStage(activeFunnelStageKey, false);
+    return card;
+  }
+
   function renderMetricsPanel(data) {
     const s = data?.summary || {};
     const kpiGrid = create('section', '', 'surface agent-kpi-strip');
@@ -3927,6 +4583,7 @@ async function renderAgentStudio() {
       makeKpiCell('Average duration', fmtDuration(s.avgDurationMs), `Median ${fmtDuration(s.medianDurationMs)} · Slowest ${fmtDuration(s.maxDurationMs)}`),
       makeKpiCell('Active runs', String(s.activeRuns || 0), `${s.totalRuns || 0} total runs · ${s.totalRetries || 0} retries`)
     );
+    const funnelCard = buildConversionFunnelCard(data);
 
     const outcomesCard = create('section', '', 'surface card-pad stack');
     outcomesCard.append(
@@ -4043,7 +4700,7 @@ async function renderAgentStudio() {
       runsCard.append(rWrap);
     }
 
-    metricsBody.replaceChildren(kpiGrid, outcomesCard, agentCard, runsCard);
+    metricsBody.replaceChildren(kpiGrid, funnelCard, outcomesCard, agentCard, runsCard);
     metricsStatus.textContent = `Updated ${fmtDate(data.generatedAt)} · ${s.totalRuns || 0} run${s.totalRuns === 1 ? '' : 's'} analyzed.`;
   }
 
@@ -4255,6 +4912,8 @@ async function renderAgentStudio() {
       const data = await api('/api/agents/metrics');
       if (!shell.isConnected || currentUser?.id !== ownerId) return;
       latestMetrics = data;
+      studioTopKpis.replaceChildren(buildAgentTopKpis(data));
+      studioFunnelStrip.replaceChildren(buildFunnelStrip(data));
       renderMetricsPanel(data);
       renderDiagnosticsPanel(data);
     } catch (error) {
@@ -4593,21 +5252,273 @@ async function renderAgentStudio() {
     }
   }
 
+  function summarizeTaskOutput(task) {
+    const out = task?.output;
+    if (!out || typeof out !== 'object') return [];
+    const lines = [];
+    if (out.summary) lines.push(String(out.summary));
+    if (out.auditReport?.overallScore !== undefined) {
+      lines.push(`Website health score: ${out.auditReport.overallScore}/100 (${out.auditReport.findings?.length || 0} findings)`);
+    }
+    if (Array.isArray(out.sources) && out.sources.length) {
+      lines.push(`${out.sources.length} public source${out.sources.length === 1 ? '' : 's'} analyzed`);
+    }
+    if (Array.isArray(out.gaps) && out.gaps.length) {
+      lines.push(`Gaps spotted: ${out.gaps.slice(0, 4).join(' · ')}`);
+    }
+    if (Array.isArray(out.opportunities) && out.opportunities.length) {
+      lines.push(`${out.opportunities.length} commercial opportunit${out.opportunities.length === 1 ? 'y' : 'ies'} identified`);
+    }
+    if (out.contact?.email) lines.push(`Contact email found: ${out.contact.email}`);
+    if (out.subject) lines.push(`Draft subject: ${out.subject}`);
+    if (out.status && task.task_key === 'quality_assurance') {
+      lines.push(`QA verdict: ${out.status}${Array.isArray(out.issues) && out.issues.length ? ` (${out.issues.join('; ')})` : ''}`);
+    }
+    return lines;
+  }
+
+  function renderHistoryList(runs = []) {
+    syncStatusFilterSummary(runs);
+    historyCard.replaceChildren();
+    const head = create('div', '', 'agent-history-head');
+    head.append(create('h2', `Investigation history (${runs.length})`));
+    const controls = create('div', '', 'agent-history-controls');
+    const statusFilterSel = document.createElement('select');
+    statusFilterSel.className = 'agent-status-filter';
+    statusFilterSel.setAttribute('aria-label', 'Filter investigations by status');
+    populateStatusSelect(statusFilterSel, runs);
+    const searchWrap = create('div', '', 'agent-history-search');
+    searchWrap.append(iconEl('search', 14));
+    const searchIn = document.createElement('input');
+    searchIn.type = 'search';
+    searchIn.placeholder = 'Search businesses…';
+    searchIn.setAttribute('aria-label', 'Search investigated businesses');
+    searchIn.value = historySearchQuery;
+    searchWrap.append(searchIn);
+    controls.append(statusFilterSel, searchWrap);
+    head.append(controls);
+
+    const listEl = create('div', '', 'agent-history-list');
+    const populate = () => {
+      const q = historySearchQuery.trim().toLowerCase();
+      const filtered = runs.filter(r => {
+        if (historyStatusFilter === 'active') {
+          if (!['queued', 'running'].includes(r.status)) return false;
+        } else if (historyStatusFilter !== 'all' && r.status !== historyStatusFilter) {
+          return false;
+        }
+        if (!q) return true;
+        return [r.business?.name, r.business?.industry, r.business?.city, r.status].filter(Boolean).join(' ').toLowerCase().includes(q);
+      });
+      listEl.replaceChildren();
+      if (!runs.length) {
+        listEl.append(create('p', 'Your investigation history will appear here. Start an investigation above to run all 7 agents.', 'small'));
+        return;
+      }
+      if (!filtered.length) {
+        const reason = historyStatusFilter !== 'all' && q
+          ? `No ${historyStatusFilter} investigations match "${historySearchQuery.trim()}".`
+          : historyStatusFilter !== 'all'
+            ? `No investigations with status "${historyStatusFilter}".`
+            : `No investigations match "${historySearchQuery.trim()}".`;
+        listEl.append(create('p', reason, 'small'));
+        return;
+      }
+      for (const run of filtered) {
+        const completed = Number(run.progress?.completed) || 0;
+        const total = Number(run.progress?.total) || 7;
+        const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
+        const card = create('button', '', `agent-history-item${run.id === selectedAgentRunId ? ' is-active' : ''}`);
+        card.type = 'button';
+        card.onclick = () => {
+          studioViewMode = 'detail';
+          studioDetailTab = run.status === 'complete' && run.draftStatus && run.draftStatus !== 'sent' ? 'email' : 'process';
+          selectedAgentRunId = run.id;
+          syncStudioViewMode();
+          showRun(run.id, true);
+        };
+
+        const main = create('div', '', 'agent-history-main');
+        const titleLine = create('div', '', 'agent-history-title-line');
+        titleLine.append(
+          create('span', run.business?.name || 'Business investigation', 'agent-history-name'),
+          create('span', run.status, `pill agent-status-${run.status}`)
+        );
+        if (run.draftStatus === 'sent') {
+          const sentBadge = create('span', '', 'agent-email-badge sent');
+          sentBadge.append(iconEl('check', 11), document.createTextNode('Sent'));
+          titleLine.append(sentBadge);
+        } else if (run.status === 'complete' && (run.hasDraft || run.draftStatus)) {
+          const readyBadge = create('span', '', 'agent-email-badge ready');
+          readyBadge.append(iconEl('mail', 11), document.createTextNode('Email ready'));
+          titleLine.append(readyBadge);
+        }
+
+        const metaParts = [run.business?.industry, run.business?.city, `Updated ${fmtDate(run.updated_at)}`].filter(Boolean);
+        main.append(titleLine, create('span', metaParts.join(' · '), 'agent-history-meta'));
+
+        const progWrap = create('div', '', 'agent-history-progress');
+        const track = create('div', '', 'agent-progress-track');
+        const fill = create('div', '', 'agent-progress-fill');
+        fill.style.width = `${pct}%`;
+        track.append(fill);
+        progWrap.append(track, create('small', `${completed}/${total} steps (${pct}%)`));
+        main.append(progWrap);
+
+        const side = create('div', '', 'agent-history-side');
+        const cta = create('span', '', 'agent-history-cta');
+        cta.append(document.createTextNode('View process & results'), iconEl('chevronRight', 15));
+        side.append(cta);
+
+        card.append(main, side);
+        listEl.append(card);
+      }
+    };
+    statusFilterSel.onchange = () => {
+      historyStatusFilter = statusFilterSel.value;
+      bulkStatusFilterSelect.value = historyStatusFilter;
+      populate();
+    };
+    searchIn.oninput = () => {
+      historySearchQuery = searchIn.value;
+      populate();
+    };
+    populate();
+    historyCard.append(head, listEl);
+  }
+
   async function showRun(runId, autoAdvance = true) {
     selectedAgentRunId = runId;
+    syncStudioViewMode();
     try {
       const info = await api(`/api/agents/runs/${encodeURIComponent(runId)}`);
       if (!detailCard.isConnected || currentUser?.id !== ownerId) return;
       const { run, tasks = [], activity = [], dossier, opportunities = [], draft } = info;
+      const completedSteps = tasks.filter(task => task.status === 'complete').length;
+
+      // Top nav bar with Back button
+      const topNav = create('div', '', 'agent-detail-nav');
+      const backBtn = create('button', '', 'agent-back-btn');
+      backBtn.type = 'button';
+      backBtn.append(iconEl('chevronLeft', 14), document.createTextNode('Back to all investigations'));
+      backBtn.onclick = () => {
+        studioViewMode = 'list';
+        syncStudioViewMode();
+        renderHistoryList(cachedRuns);
+      };
+      const navRight = create('div', '', 'agent-detail-nav-right');
+      const exportCsvBtn = btnWithIcon('download', 'Export CSV', () => {
+        try {
+          const senderIdNow = resolveSenderIdentity({ settings, account: currentUser });
+          const exportDraft = draft ? (draft.outreach_drafts
+            ? {
+                ...draft,
+                outreach_drafts: {
+                  ...draft.outreach_drafts,
+                  recipient: draft.outreach_drafts.recipient || autoRecipient,
+                  subject: applySenderIdentityToText(draft.outreach_drafts.subject || '', senderIdNow, { appendSignOffCompany: false }).replace(/[\r\n]+/g, ' '),
+                  body: applySenderIdentityToText(draft.outreach_drafts.body || '', senderIdNow, { appendSignOffCompany: true })
+                }
+              }
+            : {
+                ...draft,
+                recipient: draft.recipient || autoRecipient,
+                subject: applySenderIdentityToText(draft.subject || '', senderIdNow, { appendSignOffCompany: false }).replace(/[\r\n]+/g, ' '),
+                body: applySenderIdentityToText(draft.body || '', senderIdNow, { appendSignOffCompany: true })
+              }) : null;
+          const csvText = writeAgentRunCsv({ ...info, draft: exportDraft, resolvedRecipient: autoRecipient });
+          const slug = String(run.business?.name || 'investigation').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 48) || 'investigation';
+          const stamp = new Date().toISOString().slice(0, 10);
+          const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = `${slug}-agent-log-${stamp}.csv`;
+          document.body.append(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          report(`Exported investigation log & email CSV for ${run.business?.name || 'business'}.`);
+        } catch (err) {
+          report(err.message || 'Could not export CSV.', true);
+        }
+      }, 'agent-export-btn', 14);
+      exportCsvBtn.type = 'button';
+      const statusBadge = create('span', run.status, `pill agent-status-${run.status}`);
+      navRight.append(exportCsvBtn, statusBadge);
+      topNav.append(backBtn, navRight);
+
       const titleRow = create('div', '', 'agent-detail-title');
-      const detailTitle = create('div', '', 'stack');
-      detailTitle.append(create('h2', run.business?.name || 'Business investigation'), create('p', `${run.business?.industry || 'Business'}${run.business?.city ? ` · ${run.business.city}` : ''} · Started ${fmtDate(run.created_at)}`, 'small'));
+      const detailTitle = create('div', '', 'stack-xs');
+      detailTitle.append(
+        create('h2', run.business?.name || 'Business investigation'),
+        create('p', `${run.business?.industry || 'Business'}${run.business?.city ? ` · ${run.business.city}` : ''} · Started ${fmtDate(run.created_at)} · ${completedSteps}/${tasks.length || 7} steps complete`, 'small')
+      );
       titleRow.append(detailTitle);
-      titleRow.append(create('span', run.status, `pill agent-status-${run.status}`));
+
       const progress = create('div', '', 'agent-progress-track');
       const progressFill = create('div', '', 'agent-progress-fill');
-      progressFill.style.width = `${tasks.length ? Math.round(tasks.filter(task => task.status === 'complete').length / tasks.length * 100) : 0}%`;
+      progressFill.style.width = `${tasks.length ? Math.round((completedSteps / tasks.length) * 100) : 0}%`;
       progress.append(progressFill);
+
+      // Resolve recipient & draft info early so we can show Ready-to-Send banner & action button clearly
+      const draftRow = draft ? (draft.outreach_drafts || draft) : null;
+      const researchOut = tasks.find(t => t.task_key === 'business_research')?.output || {};
+      const auditOut = tasks.find(t => t.task_key === 'website_audit')?.output || {};
+      const matchedLead = leads.find(item => item.id === run.business?.id);
+      const autoRecipient = String(
+        draftRow?.recipient ||
+        info.resolvedRecipient ||
+        dossier?.outreach?.to ||
+        dossier?.research?.contact?.email ||
+        researchOut.contact?.email ||
+        researchOut.candidateContacts?.find(c => isValidOutreachEmail(c?.email))?.email ||
+        auditOut.lead?.email ||
+        (Array.isArray(auditOut.lead?.emails) ? auditOut.lead.emails.find(isValidOutreachEmail) : '') ||
+        dossier?.audit?.email ||
+        (Array.isArray(dossier?.audit?.emails) ? dossier.audit.emails.find(isValidOutreachEmail) : '') ||
+        run.business?.email ||
+        matchedLead?.email ||
+        ''
+      ).trim().toLowerCase();
+
+      // Tab bar inside Business Process & Results view
+      const validTabs = ['process', 'results', ...(draftRow ? ['email'] : []), 'activity'];
+      if (!validTabs.includes(studioDetailTab)) studioDetailTab = 'process';
+
+      const detailTabBar = create('div', '', 'agent-detail-tabs');
+      detailTabBar.setAttribute('role', 'tablist');
+      const tabPanels = {};
+      const tabBtns = {};
+      const syncDetailTabs = () => {
+        for (const [k, btn] of Object.entries(tabBtns)) {
+          const active = studioDetailTab === k;
+          btn.classList.toggle('is-active', active);
+          btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        }
+        for (const [k, panel] of Object.entries(tabPanels)) {
+          panel.hidden = studioDetailTab !== k;
+        }
+      };
+      const addDetailTab = (key, label) => {
+        const b = create('button', label, 'agent-detail-tab');
+        b.type = 'button';
+        b.setAttribute('role', 'tab');
+        b.onclick = () => {
+          studioDetailTab = key;
+          syncDetailTabs();
+        };
+        tabBtns[key] = b;
+        detailTabBar.append(b);
+      };
+      addDetailTab('process', `Process (${completedSteps}/${tasks.length || 7})`);
+      addDetailTab('results', `Results & Dossier${opportunities.length ? ` (${opportunities.length})` : ''}`);
+      if (draftRow) addDetailTab('email', draftRow.status === 'sent' ? 'Email (Sent)' : 'Email & Send');
+      addDetailTab('activity', `Activity (${activity.length})`);
+
+      // Process Panel (expandable step rows)
+      const processPanel = create('div', '', 'agent-detail-panel');
+      tabPanels.process = processPanel;
       const formatTaskError = msg => {
         const clean = String(msg || '').trim();
         if (!clean) return '';
@@ -4618,23 +5529,51 @@ async function renderAgentStudio() {
       };
       const taskList = create('ol', '', 'agent-task-list');
       const hasRetryingTask = tasks.some(task => task.status === 'retrying');
-      for (const task of tasks) {
+      tasks.forEach((task, idx) => {
         const row = create('li', '', `agent-task agent-task-${task.status}`);
         const label = info.agents?.[task.agent_key]?.label || task.agent_key.replaceAll('_', ' ');
-        row.append(create('span', label), create('span', task.status));
-        if (task.last_error) row.append(create('small', formatTaskError(task.last_error), 'small'));
+        const headBtn = create('button', '', 'agent-task-head');
+        headBtn.type = 'button';
+        headBtn.setAttribute('aria-expanded', task.last_error ? 'true' : 'false');
+        const caret = create('span', '▾', 'agent-task-caret');
+        caret.setAttribute('aria-hidden', 'true');
+        headBtn.append(
+          create('span', String(idx + 1), 'agent-task-num'),
+          create('span', label, 'agent-task-label'),
+          create('span', task.status, 'agent-task-state'),
+          caret
+        );
+        const bodyBox = create('div', '', 'agent-task-body');
+        const shouldOpen = Boolean(task.last_error);
+        bodyBox.hidden = !shouldOpen;
+        if (shouldOpen) row.classList.add('is-expanded');
+
+        const summaryLines = summarizeTaskOutput(task);
+        if (task.last_error) bodyBox.append(create('p', formatTaskError(task.last_error), 'agent-task-error'));
         if (task.status === 'retrying' && task.available_at) {
           const waitMs = Date.parse(task.available_at) - Date.now();
-          const waitText = waitMs > 0
-            ? `Scheduled retry in ${fmtDuration(waitMs)} — click "Retry now" to run immediately.`
-            : 'Ready to retry now.';
-          row.append(create('small', waitText, 'small agent-retry-hint'));
+          bodyBox.append(create('p', waitMs > 0 ? `Scheduled retry in ${fmtDuration(waitMs)} — click "Retry now" to run immediately.` : 'Ready to retry now.', 'agent-task-meta'));
         }
+        if (summaryLines.length) {
+          for (const line of summaryLines) bodyBox.append(create('span', line));
+        } else if (!task.last_error) {
+          bodyBox.append(create('span', task.status === 'complete' ? 'Step completed successfully.' : 'Waiting for this step to execute.', 'small'));
+        }
+        if (task.updated_at) bodyBox.append(create('p', `Updated ${fmtDate(task.updated_at)}`, 'agent-task-meta'));
+
+        headBtn.onclick = () => {
+          const willOpen = bodyBox.hidden;
+          bodyBox.hidden = !willOpen;
+          row.classList.toggle('is-expanded', willOpen);
+          headBtn.setAttribute('aria-expanded', String(willOpen));
+        };
+        row.append(headBtn, bodyBox);
         taskList.append(row);
-      }
+      });
+
       const acts = create('div', '', 'actions agent-run-actions');
-      acts.append(
-        button(hasRetryingTask ? 'Retry now' : 'Advance one step now', async ev => {
+      if (run.status !== 'complete' && run.status !== 'cancelled') {
+        acts.append(button(hasRetryingTask ? 'Retry now' : 'Advance one step now', async ev => {
           const btn = ev.currentTarget;
           if (btn) btn.disabled = true;
           try {
@@ -4650,37 +5589,37 @@ async function renderAgentStudio() {
           }
           catch (error) { status.textContent = error.message; }
           finally { if (btn) btn.disabled = false; }
-        }, 'btn-soft'),
-        ...(run.status === 'failed' ? [button('Retry failed steps', async ev => {
+        }, 'btn-soft'));
+      }
+      if (run.status === 'failed') {
+        acts.append(button('Retry failed steps', async ev => {
           const btn = ev.currentTarget;
           if (btn) btn.disabled = true;
           try { await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'retry_failed' }); await load(); }
           catch (error) { status.textContent = error.message; }
           finally { if (btn) btn.disabled = false; }
-        }, 'btn-soft')] : []),
-        ...(run.status === 'queued' || run.status === 'running' ? [button('Cancel run', async ev => {
+        }, 'btn-soft'));
+      }
+      if (run.status === 'queued' || run.status === 'running') {
+        acts.append(button('Cancel run', async ev => {
           const btn = ev.currentTarget;
           if (btn) btn.disabled = true;
           try { await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'cancel' }); await load(); }
           catch (error) { status.textContent = error.message; if (btn) btn.disabled = false; }
-        }, true)] : [])
-      );
-
-      const activityBox = create('div', '', 'agent-activity-list');
-      activityBox.append(create('h3', 'Agent activity'));
-      for (const item of activity.slice(-20).reverse()) {
-        const line = create('div', '', 'agent-activity-item');
-        line.append(create('span', item.message || item.event_type), create('small', fmtDate(item.created_at), 'small'));
-        activityBox.append(line);
+        }, true));
       }
+      processPanel.append(taskList);
+      if (acts.childNodes.length) processPanel.append(acts);
 
-      const sections = [];
+      // Results & Dossier Panel
+      const resultsPanel = create('div', '', 'agent-detail-panel');
+      tabPanels.results = resultsPanel;
       if (dossier) {
         const summary = create('section', '', 'agent-result-section stack');
         summary.append(create('h3', 'Business intelligence dossier'), create('p', dossier.research?.summary || 'Research completed.'));
         if (dossier.audit?.auditReport?.overallScore !== undefined) summary.append(create('p', `Website health ${dossier.audit.auditReport.overallScore}/100 · ${dossier.audit.auditReport.findings?.length || 0} findings`, 'small'));
         if (dossier.marketing?.gaps?.length) summary.append(create('p', `Marketing signals: ${dossier.marketing.gaps.slice(0, 4).join(' · ')}`, 'small'));
-        sections.push(summary);
+        resultsPanel.append(summary);
       }
       if (opportunities.length) {
         const opportunityBox = create('section', '', 'agent-result-section stack');
@@ -4691,144 +5630,359 @@ async function renderAgentStudio() {
           row.append(create('strong', opportunity.title || 'Opportunity'), create('p', opportunity.problem || opportunity.evidence || '', 'small'), create('p', opportunity.solution || '', 'small'));
           opportunityBox.append(row);
         }
-        sections.push(opportunityBox);
+        resultsPanel.append(opportunityBox);
       }
-      if (draft) {
-        const draftRow = draft.outreach_drafts || draft;
-        const researchOut = tasks.find(t => t.task_key === 'business_research')?.output || {};
-        const auditOut = tasks.find(t => t.task_key === 'website_audit')?.output || {};
-        const matchedLead = leads.find(item => item.id === run.business?.id);
-        const autoRecipient = String(
-          draftRow.recipient ||
-          info.resolvedRecipient ||
-          dossier?.outreach?.to ||
-          dossier?.research?.contact?.email ||
-          researchOut.contact?.email ||
-          researchOut.candidateContacts?.find(c => isValidOutreachEmail(c?.email))?.email ||
-          auditOut.lead?.email ||
-          (Array.isArray(auditOut.lead?.emails) ? auditOut.lead.emails.find(isValidOutreachEmail) : '') ||
-          dossier?.audit?.email ||
-          (Array.isArray(dossier?.audit?.emails) ? dossier.audit.emails.find(isValidOutreachEmail) : '') ||
-          run.business?.email ||
-          matchedLead?.email ||
-          ''
-        ).trim().toLowerCase();
-        const outreachBox = create('section', '', 'agent-result-section stack');
-        outreachBox.append(create('h3', 'Personalized email · approval required'));
-        const toField = field('Recipient', 'to', autoRecipient, { type: 'email', required: true });
-        if (!draftRow.recipient && autoRecipient) draftRow.recipient = autoRecipient;
-        const subjectInput = field('Subject', 'subject', draftRow.subject || '', { required: true, maxLength: 150 });
-        const bodyInput = field('Message', 'body', draftRow.body || '', { type: 'textarea', required: true });
-        bodyInput.lastChild.rows = 7;
-        const sendStatus = create('p', '', 'small');
-        const sendActs = create('div', '', 'actions');
-        sendActs.append(
-          button('Save draft edits', async ev => {
-            const btn = ev.currentTarget;
-            if (btn) btn.disabled = true;
-            try {
-              await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, {
-                action: 'save_draft', to: toField.lastChild.value, subject: subjectInput.lastChild.value, body: bodyInput.lastChild.value
-              });
-              sendStatus.textContent = 'Draft saved and available in Research Queue → Drafts to review.';
-              await load();
-            } catch (error) { sendStatus.textContent = error.message; }
-            finally { if (btn) btn.disabled = false; }
-          }, 'btn-soft'),
-          ...(draftRow.status !== 'sent' && account.mailbox ? [button('Send via Gmail', async ev => {
-            const btn = ev.currentTarget;
-            if (btn) btn.disabled = true;
-            sendStatus.textContent = 'Sending the email you approved…';
-            try {
-              await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, {
-                action: 'save_draft', to: toField.lastChild.value, subject: subjectInput.lastChild.value, body: bodyInput.lastChild.value
-              });
-              await workspaceWrite;
-              const researchFingerprint = info.tasks.find(task => task.task_key === 'business_research')?.output?.fingerprint;
-              if (!researchFingerprint) throw new Error('This investigation has no sendable Research Queue draft.');
-              const sent = await api('/api/send', {
-                to: toField.lastChild.value.trim(), subject: subjectInput.lastChild.value.trim(), body: bodyInput.lastChild.value.trim(),
-                leadId: run.business.id, researchFingerprint,
-                attachments: [], requestId: `agent-${run.id}`
-              });
-              const lead = leads.find(item => item.id === run.business.id);
-              if (lead) {
-                lead.threads ||= [];
-                if (!lead.threads.some(thread => thread.id === sent.threadId)) lead.threads.push({ id: sent.threadId, mailbox: account.mailbox, subject: subjectInput.lastChild.value.trim(), time: Date.now(), to: toField.lastChild.value.trim() });
-                persist();
-              }
-              sendStatus.textContent = `Sent to ${toField.lastChild.value.trim()}.`;
-              await load();
-            } catch (error) { sendStatus.textContent = error.message; }
-            finally { if (btn) btn.disabled = false; }
-          })] : [])
-        );
-        outreachBox.append(toField, subjectInput, bodyInput, sendActs, sendStatus);
-        if (draftRow.status === 'sent') outreachBox.append(create('p', 'Gmail confirmed this message was sent.', 'small'));
-        sections.push(outreachBox);
+      if (!dossier && !opportunities.length) {
+        resultsPanel.append(create('p', 'Results and commercial opportunities will appear here as the investigation finishes.', 'small'));
       }
 
-      detailCard.replaceChildren(titleRow, progress, taskList, acts, ...sections, activityBox);
-      if (autoAdvance) await advanceVisibleRun(run, tasks);
-      const completedRecently = !run.completed_at || (Date.now() - Date.parse(run.completed_at) < 15 * 60_000);
-      if (run.status === 'complete' && completedRecently && settings.agentConfig?.autoSendAfterQa && draft && account?.mailbox && !autoSentAttemptedRunIds.has(run.id)) {
-        const draftRow = draft.outreach_drafts || draft;
-        const qa = tasks.find(t => t.task_key === 'quality_assurance')?.output || dossier?.quality || {};
-        const researchFingerprint = tasks.find(t => t.task_key === 'business_research')?.output?.fingerprint || '';
-        const recipient = String(draftRow.recipient || '').trim().toLowerCase();
-        const subject = String(draftRow.subject || '').trim();
-        const bodyText = String(draftRow.body || '').trim();
-        const matchedLead = leads.find(item => item.id === run.business?.id);
-        const alreadyContacted = Boolean(
-          matchedLead && (
-            matchedLead.threads?.length ||
-            ['unsubscribe', 'declined', 'bounced'].includes(matchedLead.classification) ||
-            (Array.isArray(matchedLead.suppressed) && matchedLead.suppressed.some(addr => norm(addr) === recipient))
-          )
-        );
-        const blockedByGate =
-          draftRow.status === 'sent'
-            ? ''
-            : qa.status !== 'passed'
-              ? 'QA did not pass — draft held for manual review.'
-              : !isValidOutreachEmail(recipient)
-                ? 'Valid recipient email is missing — draft held for manual review.'
-                : !researchFingerprint
-                  ? 'Missing research draft link — draft held for manual review.'
-                  : !subject || !bodyText
-                    ? 'Draft is incomplete — held for manual review.'
-                    : alreadyContacted
-                      ? 'Lead already contacted or suppressed — auto-send skipped.'
-                      : '';
-        if (blockedByGate) {
-          autoSentAttemptedRunIds.add(run.id);
-          status.textContent = blockedByGate;
-        } else if (draftRow.status !== 'sent') {
-          autoSentAttemptedRunIds.add(run.id);
-          status.textContent = `QA passed — auto-sending outreach to ${recipient}…`;
+      // Email & Send Panel (always displays Send action clearly!)
+      let readyBanner = null;
+      if (draftRow) {
+        const emailPanel = create('div', '', 'agent-detail-panel');
+        tabPanels.email = emailPanel;
+        const isSent = draftRow.status === 'sent';
+        const outreachBox = create('section', '', 'agent-result-section stack');
+        outreachBox.append(create('h3', isSent ? 'Personalized email · Sent' : 'Personalized email · Ready to send'));
+        const activeSenderIdentity = resolveSenderIdentity({ settings, account: currentUser });
+        const personalizedSubject = applySenderIdentityToText(draftRow.subject || '', activeSenderIdentity, { appendSignOffCompany: false }).replace(/[\r\n]+/g, ' ').slice(0, 150);
+        const personalizedBody = applySenderIdentityToText(draftRow.body || '', activeSenderIdentity, { appendSignOffCompany: true }).slice(0, 6000);
+        const toField = field('Recipient email', 'to', autoRecipient, { type: 'email', required: true });
+        if (!draftRow.recipient && autoRecipient) draftRow.recipient = autoRecipient;
+        const subjectInput = field('Subject', 'subject', personalizedSubject, { required: true, maxLength: 150 });
+        const bodyInput = field('Message', 'body', personalizedBody, { type: 'textarea', required: true });
+        bodyInput.lastChild.rows = 8;
+        const sendStatus = create('p', '', 'small');
+        sendStatus.setAttribute('role', 'status');
+
+        const performSendEmail = async btn => {
+          const targetTo = toField.lastChild.value.trim();
+          const targetSubj = subjectInput.lastChild.value.trim();
+          const targetBody = bodyInput.lastChild.value.trim();
+          if (!isValidOutreachEmail(targetTo)) {
+            sendStatus.textContent = 'Enter a valid recipient email address before sending.';
+            toField.lastChild.focus();
+            return;
+          }
+          if (!targetSubj || !targetBody) {
+            sendStatus.textContent = 'Both subject and message body are required.';
+            return;
+          }
+          if (btn) btn.disabled = true;
           try {
+            if (!account.mailbox) {
+              sendStatus.textContent = 'Opening Google sign-in to connect your Gmail account…';
+              await connectGmailPopup();
+              const verified = await api('/api/gmail/verify', {});
+              account.mailbox = verified.mailbox;
+              renderAccount();
+              renderDashboard();
+            }
+            sendStatus.textContent = `Sending email to ${targetTo}…`;
             await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, {
-              action: 'save_draft', to: recipient, subject, body: bodyText
+              action: 'save_draft', to: targetTo, subject: targetSubj, body: targetBody
             });
             await workspaceWrite;
+            const researchFingerprint = info.tasks.find(task => task.task_key === 'business_research')?.output?.fingerprint;
+            if (!researchFingerprint) throw new Error('This investigation has no sendable Research Queue draft.');
             const sent = await api('/api/send', {
-              to: recipient, subject, body: bodyText,
+              to: targetTo, subject: targetSubj, body: targetBody,
               leadId: run.business.id, researchFingerprint,
               attachments: [], requestId: `agent-${run.id}`
             });
-            if (matchedLead) {
-              matchedLead.threads ||= [];
-              if (!matchedLead.threads.some(thread => thread.id === sent.threadId)) {
-                matchedLead.threads.push({ id: sent.threadId, mailbox: account.mailbox, subject, time: Date.now(), to: recipient });
+            const lead = leads.find(item => item.id === run.business.id);
+            if (lead) {
+              lead.threads ||= [];
+              if (!lead.threads.some(thread => thread.id === sent.threadId)) {
+                lead.threads.push({ id: sent.threadId, mailbox: account.mailbox, subject: targetSubj, time: Date.now(), to: targetTo });
               }
               persist();
             }
-            status.textContent = `Auto-sent verified outreach email to ${recipient}.`;
-            report(`Agent Studio sent verified outreach to ${recipient}.`);
+            sendStatus.textContent = `Sent to ${targetTo}.`;
+            report(`Email sent to ${targetTo}!`);
             await load(false);
           } catch (error) {
-            status.textContent = `Auto-send blocked: ${error.message}`;
-            report(`Auto-send failed: ${error.message}`, true);
+            const msg = /popup-blocked|popup-closed-by-user/i.test(error?.code || error?.message || '')
+              ? 'Google sign-in was cancelled or blocked. Allow pop-ups and try again.'
+              : (error.message || 'Could not send email.');
+            sendStatus.textContent = msg;
+            report(msg, true);
+          } finally {
+            if (btn) btn.disabled = false;
+          }
+        };
+
+        if (!isSent && !account.mailbox) {
+          const hint = create('div', '', 'agent-gmail-hint');
+          hint.append(create('span', 'Connect Gmail to send this draft directly from Agent Studio.'));
+          const openSet = button('Open Settings', () => { location.hash = '#settings'; }, 'btn-soft');
+          openSet.type = 'button';
+          hint.append(openSet);
+          outreachBox.append(hint);
+        }
+
+        const sendActs = create('div', '', 'actions');
+        const saveDraftBtn = button('Save draft edits', async ev => {
+          const btn = ev.currentTarget;
+          if (btn) btn.disabled = true;
+          try {
+            await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, {
+              action: 'save_draft', to: toField.lastChild.value, subject: subjectInput.lastChild.value, body: bodyInput.lastChild.value
+            });
+            sendStatus.textContent = 'Draft saved and available in Research Queue → Drafts to review.';
+            await load(false);
+          } catch (error) { sendStatus.textContent = error.message; }
+          finally { if (btn) btn.disabled = false; }
+        }, 'btn-soft');
+        saveDraftBtn.type = 'button';
+        sendActs.append(saveDraftBtn);
+
+        if (!isSent) {
+          const sendBtn = btnWithIcon('send', account.mailbox ? 'Send via Gmail' : 'Connect Gmail & Send', ev => performSendEmail(ev.currentTarget), 'agent-send-primary', 14);
+          sendBtn.type = 'button';
+          sendActs.append(sendBtn);
+        }
+
+        outreachBox.append(toField, subjectInput, bodyInput, sendActs, sendStatus);
+        if (isSent) outreachBox.append(create('p', 'Gmail confirmed this message was sent.', 'small'));
+        emailPanel.append(outreachBox);
+
+        // Top Ready-to-Send shortcut banner visible on every tab of the detail view
+        const pendingDueAt = !isSent && settings.agentConfig?.autoSendAfterQa && account?.mailbox && !autoSendCancelledIds.has(run.id)
+          ? (autoSendDueByRunId.get(run.id) || 0)
+          : 0;
+        const pendingRemaining = pendingDueAt > Date.now() ? pendingDueAt - Date.now() : 0;
+        readyBanner = create('div', '', `agent-ready-banner${isSent ? ' is-sent' : ''}`);
+        const bannerCopy = create('div', '', 'agent-ready-copy');
+        bannerCopy.append(
+          create('strong', isSent
+            ? 'Email sent via Gmail'
+            : pendingRemaining > 0
+              ? `Auto-send scheduled in ${fmtDuration(pendingRemaining)} → ${autoRecipient || 'recipient'}`
+              : (autoRecipient ? `Ready to send to ${autoRecipient}` : 'Draft ready — add recipient email to send')),
+          create('small', isSent
+            ? (draftRow.subject || 'Delivered outreach email.')
+            : pendingRemaining > 0
+              ? 'Grace period active — cancel to hold this email for manual review, or send now.'
+              : (draftRow.subject ? `Subject: ${draftRow.subject}` : 'Review and send directly from Agent Studio.'))
+        );
+        const bannerActs = create('div', '', 'actions');
+        if (pendingRemaining > 0) {
+          const cancelAutoBtn = button('Cancel auto-send', () => {
+            autoSendCancelledIds.add(run.id);
+            autoSendDueByRunId.delete(run.id);
+            if (autoSendTimerByRunId.has(run.id)) {
+              clearTimeout(autoSendTimerByRunId.get(run.id));
+              autoSendTimerByRunId.delete(run.id);
+            }
+            status.textContent = 'Auto-send cancelled — this draft is held for manual review.';
+            report('Auto-send cancelled for this business.');
+            showRun(run.id, false);
+          }, 'danger');
+          cancelAutoBtn.type = 'button';
+          bannerActs.append(cancelAutoBtn);
+        }
+        const viewEmailBtn = button(isSent ? 'View sent email' : 'Review draft', () => {
+          studioDetailTab = 'email';
+          syncDetailTabs();
+        }, 'btn-soft');
+        viewEmailBtn.type = 'button';
+        bannerActs.append(viewEmailBtn);
+        if (!isSent) {
+          const quickSendBtn = btnWithIcon('send', account.mailbox ? 'Send now' : 'Connect Gmail & Send', ev => {
+            studioDetailTab = 'email';
+            syncDetailTabs();
+            performSendEmail(ev.currentTarget);
+          }, 'agent-send-primary', 14);
+          quickSendBtn.type = 'button';
+          bannerActs.append(quickSendBtn);
+        }
+        readyBanner.append(bannerCopy, bannerActs);
+      }
+
+      // Activity Panel
+      const activityPanel = create('div', '', 'agent-detail-panel');
+      tabPanels.activity = activityPanel;
+      const activityBox = create('div', '', 'agent-activity-list');
+      if (!activity.length) {
+        activityBox.append(create('p', 'No activity events logged yet.', 'small'));
+      } else {
+        for (const item of activity.slice(-30).reverse()) {
+          const line = create('div', '', 'agent-activity-item');
+          line.append(create('span', item.message || item.event_type), create('small', fmtDate(item.created_at), 'small'));
+          activityBox.append(line);
+        }
+      }
+      activityPanel.append(activityBox);
+
+      const children = [topNav, titleRow, progress];
+      if (readyBanner) children.push(readyBanner);
+      children.push(detailTabBar, processPanel, resultsPanel);
+      if (tabPanels.email) children.push(tabPanels.email);
+      children.push(activityPanel);
+      detailCard.replaceChildren(...children);
+      syncDetailTabs();
+
+      if (autoAdvance) await advanceVisibleRun(run, tasks);
+      await maybeAutoSendRun({ run, tasks, dossier, draftRow, matchedLead });
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  }
+
+  async function maybeAutoSendRun({ run, tasks, dossier, draftRow, matchedLead }) {
+    if (!run || !draftRow || run.status !== 'complete') return;
+    if (!settings.agentConfig?.autoSendAfterQa || !account?.mailbox || autoSentAttemptedRunIds.has(run.id) || autoSendCancelledIds.has(run.id)) return;
+    const completedRecently = !run.completed_at || (Date.now() - Date.parse(run.completed_at) < 24 * 60 * 60_000);
+    if (!completedRecently || draftRow.status === 'sent') return;
+    const qa = tasks.find(t => t.task_key === 'quality_assurance')?.output || dossier?.quality || {};
+    const researchFingerprint = tasks.find(t => t.task_key === 'business_research')?.output?.fingerprint || '';
+    const senderIdentity = resolveSenderIdentity({ settings, account: currentUser });
+    const recipient = String(draftRow.recipient || '').trim().toLowerCase();
+    const subject = applySenderIdentityToText(draftRow.subject || '', senderIdentity, { appendSignOffCompany: false }).replace(/[\r\n]+/g, ' ').trim();
+    const bodyText = applySenderIdentityToText(draftRow.body || '', senderIdentity, { appendSignOffCompany: true }).trim();
+    const alreadyContacted = Boolean(
+      matchedLead && (
+        matchedLead.threads?.length ||
+        ['unsubscribe', 'declined', 'bounced'].includes(matchedLead.classification) ||
+        (Array.isArray(matchedLead.suppressed) && matchedLead.suppressed.some(addr => norm(addr) === recipient))
+      )
+    );
+    const blockedByGate = qa.status !== 'passed'
+      ? 'QA did not pass — draft held for manual review.'
+      : !isValidOutreachEmail(recipient)
+        ? 'Valid recipient email is missing — draft held for manual review.'
+        : !researchFingerprint
+          ? 'Missing research draft link — draft held for manual review.'
+          : !subject || !bodyText
+            ? 'Draft is incomplete — held for manual review.'
+            : alreadyContacted
+              ? 'Lead already contacted or suppressed — auto-send skipped.'
+              : '';
+    if (blockedByGate) {
+      autoSentAttemptedRunIds.add(run.id);
+      status.textContent = blockedByGate;
+      return;
+    }
+
+    // Honor configured grace period delay before auto-sending
+    const delayMins = getAutoSendDelayMinutes();
+    if (delayMins > 0) {
+      const completedAtMs = run.completed_at ? Date.parse(run.completed_at) : Date.now();
+      const baseMs = Number.isFinite(completedAtMs) ? completedAtMs : Date.now();
+      const dueAt = autoSendDueByRunId.get(run.id) || (baseMs + delayMins * 60_000);
+      autoSendDueByRunId.set(run.id, dueAt);
+      const remainingMs = dueAt - Date.now();
+      if (remainingMs > 1000) {
+        status.textContent = `Auto-send scheduled for ${recipient} in ${fmtDuration(remainingMs)} (${delayMins}m grace period). Click "Cancel auto-send" to hold it.`;
+        if (!autoSendTimerByRunId.has(run.id)) {
+          const timerId = setTimeout(() => {
+            autoSendTimerByRunId.delete(run.id);
+            if (currentUser?.id === ownerId && settings.agentConfig?.autoSendAfterQa && !autoSendCancelledIds.has(run.id)) {
+              maybeAutoSendRun({ run, tasks, dossier, draftRow, matchedLead });
+            }
+          }, Math.min(remainingMs + 250, 11 * 60_000));
+          autoSendTimerByRunId.set(run.id, timerId);
+        }
+        return;
+      }
+    }
+
+    autoSendDueByRunId.delete(run.id);
+    if (autoSendTimerByRunId.has(run.id)) {
+      clearTimeout(autoSendTimerByRunId.get(run.id));
+      autoSendTimerByRunId.delete(run.id);
+    }
+    autoSentAttemptedRunIds.add(run.id);
+    status.textContent = `Auto-sending approved outreach to ${recipient}…`;
+    try {
+      await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, {
+        action: 'save_draft', to: recipient, subject, body: bodyText
+      });
+      await workspaceWrite;
+      const sent = await api('/api/send', {
+        to: recipient, subject, body: bodyText,
+        leadId: run.business.id, researchFingerprint,
+        attachments: [], requestId: `agent-${run.id}`
+      });
+      if (matchedLead) {
+        matchedLead.threads ||= [];
+        if (!matchedLead.threads.some(thread => thread.id === sent.threadId)) {
+          matchedLead.threads.push({ id: sent.threadId, mailbox: account.mailbox, subject, time: Date.now(), to: recipient });
+        }
+        persist();
+      }
+      status.textContent = `Auto-sent outreach email to ${recipient}.`;
+      report(`Agent Studio auto-sent outreach to ${recipient}.`);
+      await load(false);
+    } catch (error) {
+      status.textContent = `Auto-send blocked: ${error.message}`;
+      report(`Auto-send failed: ${error.message}`, true);
+    }
+  }
+
+  async function load(autoAdvance = true) {
+    try {
+      const payload = await api('/api/agents/runs');
+      if (!shell.isConnected || currentUser?.id !== ownerId) return;
+      cachedRuns = payload.runs || [];
+      if (launchMode === 'bulk') refreshBulkStats();
+      renderHistoryList(cachedRuns);
+      syncStudioViewMode();
+      if (studioViewMode === 'detail' && selectedAgentRunId && cachedRuns.some(run => run.id === selectedAgentRunId)) {
+        await showRun(selectedAgentRunId, autoAdvance);
+      } else {
+        if (studioViewMode === 'detail') {
+          studioViewMode = 'list';
+          syncStudioViewMode();
+        }
+        if (settings.agentConfig?.autoSendAfterQa && account?.mailbox) {
+          const candidate = cachedRuns.find(r =>
+            r.status === 'complete' &&
+            r.hasDraft &&
+            r.draftStatus !== 'sent' &&
+            !autoSentAttemptedRunIds.has(r.id) &&
+            (!r.completed_at || (Date.now() - Date.parse(r.completed_at) < 24 * 60 * 60_000))
+          );
+          if (candidate) {
+            const info = await api(`/api/agents/runs/${encodeURIComponent(candidate.id)}`);
+            const draftRow = info?.draft ? (info.draft.outreach_drafts || info.draft) : null;
+            const matchedLead = leads.find(item => item.id === candidate.business?.id);
+            await maybeAutoSendRun({
+              run: info.run || candidate,
+              tasks: info.tasks || [],
+              dossier: info.dossier,
+              draftRow,
+              matchedLead
+            });
+          }
+        }
+        if (autoAdvance && !advancingAgentRun && location.hash === '#agents' && !document.hidden && !dialog.open) {
+          const orderedActive = [
+            ...[...cachedRuns].reverse().filter(r => r.status === 'running'),
+            ...[...cachedRuns].reverse().filter(r => r.status === 'queued'),
+          ];
+          for (const candidateRun of orderedActive.slice(0, 5)) {
+            const info = await api(`/api/agents/runs/${encodeURIComponent(candidateRun.id)}`);
+            if (!shell.isConnected || currentUser?.id !== ownerId) return;
+            const runObj = info.run || candidateRun;
+            const runTasks = info.tasks || [];
+            const completed = new Set(runTasks.filter(t => t.status === 'complete').map(t => t.task_key));
+            const now = Date.now();
+            const canRun = runTasks.some(t => {
+              const ready = ['pending', 'retrying'].includes(t.status) && (!t.available_at || Date.parse(t.available_at) <= now);
+              const expired = t.status === 'running' && t.lease_until && Date.parse(t.lease_until) <= now;
+              return (ready || expired) && (t.dependencies || []).every(k => completed.has(k));
+            });
+            const allDone = runTasks.length > 0 && runTasks.every(t => ['complete', 'cancelled', 'skipped'].includes(t.status));
+            if (canRun || allDone) {
+              if (!autoSendDueByRunId.size) {
+                const activeCount = orderedActive.length;
+                status.textContent = `Advancing "${runObj.business?.name || 'investigation'}" (${activeCount} active in queue)…`;
+              }
+              await advanceVisibleRun(runObj, runTasks);
+              break;
+            }
           }
         }
       }
@@ -4837,35 +5991,19 @@ async function renderAgentStudio() {
     }
   }
 
-  async function load(autoAdvance = true) {
-    try {
-      const payload = await api('/api/agents/runs');
-      if (!shell.isConnected || currentUser?.id !== ownerId) return;
-      const runs = payload.runs || [];
-      historyCard.replaceChildren(create('h2', 'Investigation history'));
-      if (!runs.length) historyCard.append(create('p', 'Your investigation history will appear here.', 'small'));
-      for (const run of runs) {
-        const selectRun = button('', () => showRun(run.id), 'agent-history-item');
-        selectRun.append(create('strong', run.business?.name || 'Business'), create('small', `${run.status} · ${run.progress?.completed || 0}/${run.progress?.total || 0} steps · ${fmtDate(run.updated_at)}`, 'small'));
-        historyCard.append(selectRun);
-      }
-      if (selectedAgentRunId && runs.some(run => run.id === selectedAgentRunId)) await showRun(selectedAgentRunId, autoAdvance);
-      else if (runs.length) await showRun(runs[0].id, autoAdvance);
-      else detailCard.replaceChildren(create('p', 'Start an investigation to see the agent plan and activity here.', 'small'));
-    } catch (error) {
-      status.textContent = error.message;
-    }
-  }
-
   agentPollTimer = setInterval(() => {
     if (currentUser?.id === ownerId && location.hash === '#agents' && !document.hidden && !dialog.open) {
-      if (selectedAgentTab === 'studio') load();
-      else if (selectedAgentTab === 'metrics' || selectedAgentTab === 'diagnostics') loadMetrics(false);
+      if (selectedAgentTab === 'studio') {
+        load();
+        loadMetrics(false);
+      } else if (selectedAgentTab === 'metrics' || selectedAgentTab === 'diagnostics') {
+        loadMetrics(false);
+      }
     }
   }, 15000);
   await load();
-  if (selectedAgentTab === 'metrics' || selectedAgentTab === 'diagnostics') await loadMetrics(false);
-  else if (selectedAgentTab === 'simulation') await loadSimulationScenarios(false);
+  if (selectedAgentTab === 'simulation') await loadSimulationScenarios(false);
+  else await loadMetrics(false);
 }
 
 async function openRecurringDiscovery() {
@@ -5628,12 +6766,338 @@ function matchesOpportunityFilter(lead, mode) {
   return true;
 }
 
+function getCustomTags() {
+  if (!Array.isArray(settings.customTags)) {
+    settings.customTags = DEFAULT_STARTER_TAGS.map(t => ({ ...t }));
+  }
+  return settings.customTags;
+}
+
+function makeTagChip(tag) {
+  const p = getTagPalette(tag.color);
+  const chip = create('span', '', 'lead-tag-chip');
+  chip.style.setProperty('--tag-bg', p.bg);
+  chip.style.setProperty('--tag-border', p.border);
+  chip.style.setProperty('--tag-text', p.text);
+  chip.style.setProperty('--tag-dot', p.dot);
+  chip.title = `${tag.name} (${tag.category || 'custom'})`;
+  const dot = create('span', '', 'lead-tag-dot');
+  dot.setAttribute('aria-hidden', 'true');
+  chip.append(dot, document.createTextNode(tag.name));
+  return chip;
+}
+
+function buildLeadTagsBar(lead, { allowAdd = true, stopPropagation = true } = {}) {
+  const row = create('div', '', 'lead-tags-row');
+  if (stopPropagation) row.onclick = e => e.stopPropagation();
+  const assigned = getLeadTags(lead, getCustomTags());
+  for (const tag of assigned) row.append(makeTagChip(tag));
+  if (allowAdd) {
+    const addBtn = create('button', assigned.length ? '+ Tag' : '+ Add tag', 'lead-tag-add-btn');
+    addBtn.type = 'button';
+    addBtn.title = `Assign or edit tags for ${lead.name}`;
+    addBtn.onclick = e => {
+      if (stopPropagation) e.stopPropagation();
+      openLeadTagPicker(lead);
+    };
+    row.append(addBtn);
+  }
+  return row;
+}
+
+function buildColorSwatchPicker(selectedKey, onChange) {
+  const wrap = create('div', '', 'tag-swatch-row');
+  wrap.setAttribute('role', 'radiogroup');
+  wrap.setAttribute('aria-label', 'Tag color');
+  let activeKey = selectedKey || TAG_COLOR_PRESETS[0].key;
+  const buttons = [];
+  const sync = () => {
+    for (const { key, btn } of buttons) {
+      const sel = key === activeKey;
+      btn.classList.toggle('is-selected', sel);
+      btn.setAttribute('aria-checked', sel ? 'true' : 'false');
+    }
+  };
+  for (const preset of TAG_COLOR_PRESETS) {
+    const btn = create('button', '', 'tag-swatch-btn');
+    btn.type = 'button';
+    btn.style.setProperty('--swatch-color', preset.dot);
+    btn.title = preset.label;
+    btn.setAttribute('role', 'radio');
+    btn.setAttribute('aria-label', preset.label);
+    btn.onclick = () => {
+      activeKey = preset.key;
+      sync();
+      onChange(preset.key);
+    };
+    buttons.push({ key: preset.key, btn });
+    wrap.append(btn);
+  }
+  sync();
+  return wrap;
+}
+
+function syncTagFilterDropdown() {
+  const sel = $('#filter-tag');
+  if (!sel) return;
+  const tags = getCustomTags();
+  const curVal = sel.value;
+  const { counts, untagged } = countLeadsByTag(leads, tags);
+  sel.replaceChildren();
+  sel.append(new Option('All Tags', ''));
+  for (const t of tags) {
+    sel.append(new Option(`${t.name} (${counts.get(t.id) || 0})`, t.id));
+  }
+  sel.append(new Option(`Untagged (${untagged})`, '__untagged__'));
+  if (curVal && (curVal === '__untagged__' || tags.some(t => t.id === curVal))) {
+    sel.value = curVal;
+  } else {
+    sel.value = '';
+  }
+}
+
+function openLeadTagPicker(lead) {
+  const modal = create('div', '', 'stack');
+  const tags = getCustomTags();
+  const validIds = new Set(tags.map(t => t.id));
+  let selectedIds = new Set(normalizeLeadTagIds(lead.tags, validIds));
+
+  const intro = create('p', `Choose color-coded priority or campaign tags for ${lead.name}.`, 'small');
+  const pickerGrid = create('div', '', 'tag-picker-grid');
+
+  const renderChoices = () => {
+    pickerGrid.replaceChildren();
+    const allTags = getCustomTags();
+    if (!allTags.length) {
+      pickerGrid.append(create('p', 'No custom tags yet — create one below.', 'small'));
+      return;
+    }
+    for (const tag of allTags) {
+      const p = getTagPalette(tag.color);
+      const isSel = selectedIds.has(tag.id);
+      const opt = create('button', '', `tag-picker-opt${isSel ? ' is-selected' : ''}`);
+      opt.type = 'button';
+      opt.style.setProperty('--tag-bg', p.bg);
+      opt.style.setProperty('--tag-dot', p.dot);
+      opt.style.setProperty('--tag-text', p.text);
+      const dot = create('span', '', 'lead-tag-dot');
+      dot.setAttribute('aria-hidden', 'true');
+      opt.append(dot, document.createTextNode(tag.name));
+      if (isSel) opt.append(create('span', '✓', 'tag-picker-check'));
+      opt.onclick = () => {
+        if (selectedIds.has(tag.id)) selectedIds.delete(tag.id);
+        else selectedIds.add(tag.id);
+        lead.tags = [...selectedIds];
+        persist();
+        if (location.hash === '#business') renderBusinessPage();
+        renderChoices();
+      };
+      pickerGrid.append(opt);
+    }
+  };
+  renderChoices();
+
+  // Quick inline create tag row
+  const quickForm = create('form', '', 'tag-create-card');
+  let quickColor = 'blue';
+  const quickHead = create('small', 'Quick-create & apply a new tag', 'small');
+  const quickRow = create('div', '', 'tag-create-grid');
+  const qName = field('Tag label', 'tagName', '', { placeholder: 'e.g. Q2 Outreach', maxLength: 32 });
+  const qCat = selectField('Category', 'category', { priority: 'Priority', campaign: 'Campaign', custom: 'Custom' }, 'campaign');
+  quickRow.append(qName, qCat);
+  const qSwatches = buildColorSwatchPicker(quickColor, c => { quickColor = c; });
+  const qAddBtn = button('Create & apply', () => {}, 'btn-soft');
+  qAddBtn.type = 'submit';
+  quickForm.append(quickHead, quickRow, qSwatches, qAddBtn);
+  quickForm.onsubmit = e => {
+    e.preventDefault();
+    const nm = qName.lastChild.value.trim();
+    if (!nm) { qName.lastChild.focus(); return; }
+    const existing = getCustomTags().find(t => t.name.toLowerCase() === nm.toLowerCase());
+    let targetTag = existing;
+    if (!targetTag) {
+      const nextList = normalizeCustomTags([
+        ...getCustomTags(),
+        { id: `tag-${crypto.randomUUID().slice(0, 8)}`, name: nm, color: quickColor, category: qCat.lastChild.value }
+      ]);
+      settings.customTags = nextList;
+      targetTag = nextList.find(t => t.name.toLowerCase() === nm.toLowerCase());
+    }
+    if (targetTag) {
+      selectedIds.add(targetTag.id);
+      lead.tags = [...selectedIds];
+    }
+    qName.lastChild.value = '';
+    persist();
+    syncTagFilterDropdown();
+    if (location.hash === '#business') renderBusinessPage();
+    renderChoices();
+    report(`Applied tag "${targetTag?.name || nm}" to ${lead.name}.`);
+  };
+
+  const foot = create('div', '', 'actions');
+  foot.append(
+    btnWithIcon('tag', 'Manage all tags', () => openTagManagerModal(), 'btn-soft', 14),
+    button('Done', () => dialog.close())
+  );
+  modal.append(intro, pickerGrid, quickForm, foot);
+  show(`Tags · ${lead.name}`, modal);
+}
+
+function openTagManagerModal() {
+  const modal = create('div', '', 'tag-manager-modal');
+  let editingId = '';
+
+  const createCard = create('form', '', 'tag-create-card');
+  let newColor = 'emerald';
+  const createHead = create('strong', 'Create new tag');
+  const createGrid = create('div', '', 'tag-create-grid');
+  const nameField = field('Tag name', 'name', '', { placeholder: 'e.g. Hot Priority, Q2 Email', maxLength: 32, required: true });
+  const catField = selectField('Category', 'category', { priority: 'Priority', campaign: 'Campaign', custom: 'Custom' }, 'priority');
+  createGrid.append(nameField, catField);
+  const previewRow = create('div', '', 'actions');
+  const renderPreview = () => {
+    const label = nameField.lastChild.value.trim() || 'Preview tag';
+    previewRow.replaceChildren(
+      create('small', 'Preview:', 'small'),
+      makeTagChip({ name: label, color: newColor, category: catField.lastChild.value })
+    );
+  };
+  const swatches = buildColorSwatchPicker(newColor, c => { newColor = c; renderPreview(); });
+  nameField.lastChild.oninput = renderPreview;
+  catField.lastChild.onchange = renderPreview;
+  renderPreview();
+  const createBtn = btnWithIcon('plus', 'Add Tag', () => {}, '', 14);
+  createBtn.type = 'submit';
+  const createFeedback = create('small', '', 'small');
+  createCard.append(createHead, createGrid, swatches, previewRow, createBtn, createFeedback);
+
+  const listHead = create('div', '', 'agent-history-head');
+  const listTitle = create('strong', 'Your tags');
+  listHead.append(listTitle);
+  const listStack = create('div', '', 'tag-list-stack');
+
+  const renderList = () => {
+    const tags = getCustomTags();
+    const { counts } = countLeadsByTag(leads, tags);
+    listTitle.textContent = `Your tags (${tags.length})`;
+    listStack.replaceChildren();
+    if (!tags.length) {
+      listStack.append(create('p', 'No custom tags created yet. Add one above to start labeling leads.', 'small'));
+      return;
+    }
+    for (const tag of tags) {
+      const usageCount = counts.get(tag.id) || 0;
+      const row = create('div', '', 'tag-item-row');
+      const left = create('div', '', 'tag-item-left');
+      left.append(
+        makeTagChip(tag),
+        create('span', `${usageCount} lead${usageCount === 1 ? '' : 's'} · ${tag.category || 'custom'}`, 'tag-item-meta')
+      );
+      const right = create('div', '', 'actions');
+      const editBtn = button(editingId === tag.id ? 'Close' : 'Edit', () => {
+        editingId = editingId === tag.id ? '' : tag.id;
+        renderList();
+      }, 'btn-soft');
+      editBtn.type = 'button';
+      const delBtn = button('Delete', () => {
+        settings.customTags = getCustomTags().filter(t => t.id !== tag.id);
+        for (const lead of leads) {
+          if (Array.isArray(lead.tags) && lead.tags.includes(tag.id)) {
+            lead.tags = lead.tags.filter(id => id !== tag.id);
+          }
+        }
+        if ($('#filter-tag')?.value === tag.id) $('#filter-tag').value = '';
+        if (editingId === tag.id) editingId = '';
+        persist();
+        syncTagFilterDropdown();
+        renderLeads();
+        if (location.hash === '#business') renderBusinessPage();
+        renderList();
+        report(`Deleted tag "${tag.name}".`);
+      }, 'danger');
+      delBtn.type = 'button';
+      right.append(editBtn, delBtn);
+      row.append(left, right);
+
+      if (editingId === tag.id) {
+        const inline = create('form', '', 'tag-edit-inline');
+        let editColor = tag.color;
+        const eGrid = create('div', '', 'tag-create-grid');
+        const eName = field('Rename tag', 'name', tag.name, { maxLength: 32, required: true });
+        const eCat = selectField('Category', 'category', { priority: 'Priority', campaign: 'Campaign', custom: 'Custom' }, tag.category || 'custom');
+        eGrid.append(eName, eCat);
+        const eSwatches = buildColorSwatchPicker(editColor, c => { editColor = c; });
+        const eActs = create('div', '', 'actions');
+        const saveBtn = button('Save changes', () => {}, '');
+        saveBtn.type = 'submit';
+        eActs.append(saveBtn);
+        inline.append(eGrid, eSwatches, eActs);
+        inline.onsubmit = ev => {
+          ev.preventDefault();
+          const nextName = eName.lastChild.value.trim();
+          if (!nextName) return;
+          const dup = getCustomTags().some(t => t.id !== tag.id && t.name.toLowerCase() === nextName.toLowerCase());
+          if (dup) { report(`A tag named "${nextName}" already exists.`, true); return; }
+          tag.name = nextName;
+          tag.color = editColor;
+          tag.category = eCat.lastChild.value;
+          editingId = '';
+          persist();
+          syncTagFilterDropdown();
+          renderLeads();
+          if (location.hash === '#business') renderBusinessPage();
+          renderList();
+          report(`Updated tag "${tag.name}".`);
+        };
+        row.append(inline);
+      }
+      listStack.append(row);
+    }
+  };
+
+  createCard.onsubmit = e => {
+    e.preventDefault();
+    const nm = nameField.lastChild.value.trim();
+    if (!nm) { createFeedback.textContent = 'Enter a tag name.'; return; }
+    if (getCustomTags().some(t => t.name.toLowerCase() === nm.toLowerCase())) {
+      createFeedback.textContent = `A tag named "${nm}" already exists.`;
+      return;
+    }
+    if (getCustomTags().length >= 60) {
+      createFeedback.textContent = 'Maximum of 60 custom tags reached.';
+      return;
+    }
+    const next = normalizeCustomTags([
+      ...getCustomTags(),
+      { id: `tag-${crypto.randomUUID().slice(0, 8)}`, name: nm, color: newColor, category: catField.lastChild.value }
+    ]);
+    settings.customTags = next;
+    nameField.lastChild.value = '';
+    createFeedback.textContent = '';
+    renderPreview();
+    persist();
+    syncTagFilterDropdown();
+    renderLeads();
+    renderList();
+    report(`Created tag "${nm}".`);
+  };
+
+  renderList();
+  const foot = create('div', '', 'actions');
+  foot.append(button('Done', () => dialog.close()));
+  modal.append(createCard, listHead, listStack, foot);
+  show('Manage Custom Tags', modal);
+}
+
 function getFilteredLeads() {
   const query = norm($('#filter-query')?.value || $('#global-search')?.value);
   const statusFilter = $('#filter-status')?.value || '';
   const oppFilter = $('#filter-opportunity')?.value || '';
   const platformFilter = $('#filter-platform')?.value || '';
+  const tagFilter = $('#filter-tag')?.value || '';
   const sortOrder = $('#filter-sort')?.value || 'recent';
+  const tags = getCustomTags();
 
   const filtered = leads.filter(lead => {
     const folderLabel = (lead.folder || '').trim() || 'General / Manual';
@@ -5642,8 +7106,9 @@ function getFilteredLeads() {
     if (statusFilter && status !== statusFilter) return false;
     if (!matchesOpportunityFilter(lead, oppFilter)) return false;
     if (platformFilter && (lead.platform || '') !== platformFilter) return false;
+    if (tagFilter && !matchesTagFilter(lead, tagFilter, tags)) return false;
     if (!query) return true;
-    const haystack = [lead.name, lead.industry, lead.city, lead.email, lead.phone, lead.address, lead.about, lead.platform, lead.folder]
+    const haystack = [lead.name, lead.industry, lead.city, lead.email, lead.phone, lead.address, lead.about, lead.platform, lead.folder, buildTagSearchText(lead, tags)]
       .map(norm)
       .join(' ');
     return haystack.includes(query);
@@ -5696,6 +7161,7 @@ function renderLeads() {
   }
   const exportBtn = $('#export');
   if (exportBtn) exportBtn.disabled = leads.length === 0;
+  syncTagFilterDropdown();
 
   const kpiGrid = $('#leads-kpi-grid');
   if (kpiGrid) {
@@ -5718,7 +7184,7 @@ function renderLeads() {
     );
   }
 
-  // Render Saved Search Folders bar
+  // Render Saved Search Folders bar (compact single-row rail + searchable popover for 100+ folders)
   const foldersEl = $('#leads-folders');
   if (foldersEl) {
     const folderMap = new Map();
@@ -5729,50 +7195,308 @@ function renderLeads() {
       entry.latest = Math.max(entry.latest, Number(l.savedAt) || 0);
       folderMap.set(fName, entry);
     }
-    const folderList = [...folderMap.values()].sort((a, b) => b.latest - a.latest);
+    const baseList = [...folderMap.values()].sort((a, b) => b.latest - a.latest);
+    const unlockedNames = new Set(baseList.slice(0, 1).map(f => f.name));
+    const sortFolders = list => {
+      if (folderSortMode === 'count') return [...list].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+      if (folderSortMode === 'alpha') return [...list].sort((a, b) => a.name.localeCompare(b.name));
+      return list;
+    };
+    const folderList = sortFolders(baseList);
     if (selectedLeadFolder && !folderMap.has(selectedLeadFolder)) selectedLeadFolder = '';
 
     if (folderList.length > 0) {
       foldersEl.hidden = false;
-      const fHead = create('div', '', 'folders-head');
-      const fTitle = create('strong');
-      fTitle.append(iconEl('folder', 15), document.createTextNode(`Search Folders (${folderList.length})`));
-      const fHeadRight = create('div', '', 'actions');
-      fHeadRight.append(
-        create('span', 'Every search from Find Businesses is automatically saved into its own folder.', 'small'),
-        btnWithIcon('sparkles', selectedLeadFolder ? `Research "${selectedLeadFolder}"` : 'Research a folder…', () => {
-          openFolderResearchModal(selectedLeadFolder || folderList[0]?.name || '');
-        }, 'btn-soft', 14)
-      );
-      fHead.append(fTitle, fHeadRight);
+
+      const selectFolder = fName => {
+        const isLockedFolder = Boolean(fName) && !unlockedNames.has(fName) && getUserTierLevel() < 2;
+        if (isLockedFolder && !requireTier(2, 'Unlimited Search Folders', 'Organize every industry and city search into unlimited dedicated folders on Silver (Starter) and above.')) {
+          return;
+        }
+        selectedLeadFolder = fName;
+        folderPopoverOpen = false;
+        leadsPage = 1;
+        renderLeads();
+      };
+
+      const allChip = create('button', '', 'folder-chip folder-chip-all' + (!selectedLeadFolder ? ' active' : ''));
+      allChip.type = 'button';
+      allChip.title = `Show all ${leads.length} saved leads`;
+      allChip.append(iconEl('folder', 13), create('span', 'All Leads', 'folder-name'), create('span', String(leads.length), 'folder-cnt'));
+      allChip.onclick = () => selectFolder('');
+
+      const railWrap = create('div', '', 'folders-rail-wrap');
+      const prevBtn = create('button', '', 'folders-scroll-btn');
+      prevBtn.type = 'button';
+      prevBtn.setAttribute('aria-label', 'Scroll folders left');
+      prevBtn.title = 'Scroll folders left';
+      prevBtn.append(iconEl('chevronLeft', 14));
 
       const fGrid = create('div', '', 'folders-grid');
-      const allChip = create('button', '', 'folder-chip' + (!selectedLeadFolder ? ' active' : ''));
-      allChip.type = 'button';
-      allChip.append(iconEl('folder', 14), document.createTextNode('All Leads'), create('span', String(leads.length), 'folder-cnt'));
-      allChip.onclick = () => { selectedLeadFolder = ''; leadsPage = 1; renderLeads(); };
-      fGrid.append(allChip);
+      fGrid.setAttribute('role', 'tablist');
+      fGrid.setAttribute('aria-label', 'Saved search folders');
 
-      folderList.forEach((f, idx) => {
-        const isLockedFolder = idx >= 1 && getUserTierLevel() < 2;
-        const chip = create('button', '', 'folder-chip' + (selectedLeadFolder === f.name ? ' active' : ''));
+      const nextBtn = create('button', '', 'folders-scroll-btn');
+      nextBtn.type = 'button';
+      nextBtn.setAttribute('aria-label', 'Scroll folders right');
+      nextBtn.title = 'Scroll folders right';
+      nextBtn.append(iconEl('chevronRight', 14));
+
+      const quickBar = create('div', '', 'folders-topbar');
+      const quickSearchWrap = create('div', '', 'folders-quick-search');
+      quickSearchWrap.append(iconEl('search', 13));
+      const quickSearchIn = document.createElement('input');
+      quickSearchIn.type = 'search';
+      quickSearchIn.placeholder = `Quick search ${folderList.length} saved folders…`;
+      quickSearchIn.setAttribute('aria-label', 'Quick search saved folders');
+      quickSearchIn.value = folderSearchQuery;
+      const quickClearBtn = create('button', '×', 'folders-quick-clear');
+      quickClearBtn.type = 'button';
+      quickClearBtn.setAttribute('aria-label', 'Clear folder search');
+      quickClearBtn.title = 'Clear search';
+      quickClearBtn.hidden = !folderSearchQuery;
+      quickSearchWrap.append(quickSearchIn, quickClearBtn);
+      const quickMeta = create('span', '', 'folders-quick-meta');
+      quickBar.append(quickSearchWrap, quickMeta);
+
+      const chipEls = [];
+      let activeChipEl = null;
+      folderList.forEach(f => {
+        const isLockedFolder = !unlockedNames.has(f.name) && getUserTierLevel() < 2;
+        const isActive = selectedLeadFolder === f.name;
+        const chip = create('button', '', 'folder-chip' + (isActive ? ' active' : ''));
         chip.type = 'button';
+        chip.setAttribute('role', 'tab');
+        chip.setAttribute('aria-selected', isActive ? 'true' : 'false');
+        chip.dataset.folderName = f.name.toLowerCase();
+        chip.title = `${f.name} (${f.count} lead${f.count === 1 ? '' : 's'})`;
         chip.append(
-          iconEl(isLockedFolder ? 'lock' : 'folder', 14),
-          document.createTextNode(f.name + (isLockedFolder ? ' [Starter+]' : '')),
+          iconEl(isLockedFolder ? 'lock' : 'folder', 13),
+          create('span', f.name + (isLockedFolder ? ' [Starter+]' : ''), 'folder-name'),
           create('span', String(f.count), 'folder-cnt')
         );
-        chip.onclick = () => {
-          if (isLockedFolder && !requireTier(2, 'Unlimited Search Folders', 'Organize every industry and city search into unlimited dedicated folders on Silver (Starter) and above.')) {
-            return;
-          }
-          selectedLeadFolder = f.name;
-          leadsPage = 1;
-          renderLeads();
-        };
+        chip.onclick = () => selectFolder(f.name);
+        if (isActive) activeChipEl = chip;
+        chipEls.push(chip);
         fGrid.append(chip);
       });
-      foldersEl.replaceChildren(fHead, fGrid);
+      const railEmptyEl = create('span', 'No matching folders.', 'folders-rail-empty');
+      railEmptyEl.hidden = true;
+      fGrid.append(railEmptyEl);
+
+      const syncRailArrows = () => {
+        const maxScroll = Math.max(0, fGrid.scrollWidth - fGrid.clientWidth);
+        const canScroll = maxScroll > 4;
+        prevBtn.hidden = !canScroll;
+        nextBtn.hidden = !canScroll;
+        prevBtn.disabled = fGrid.scrollLeft <= 2;
+        nextBtn.disabled = fGrid.scrollLeft >= maxScroll - 2;
+      };
+      const applyQuickFilter = () => {
+        const q = folderSearchQuery.trim().toLowerCase();
+        let shown = 0;
+        for (const chip of chipEls) {
+          const match = !q || chip.dataset.folderName.includes(q);
+          chip.hidden = !match;
+          if (match) shown++;
+        }
+        railEmptyEl.hidden = shown > 0 || !q;
+        quickClearBtn.hidden = !folderSearchQuery;
+        quickMeta.textContent = q
+          ? `${shown} of ${folderList.length} folders`
+          : `${folderList.length} folder${folderList.length === 1 ? '' : 's'}`;
+        requestAnimationFrame(syncRailArrows);
+      };
+      prevBtn.onclick = () => { fGrid.scrollBy({ left: -240, behavior: 'smooth' }); };
+      nextBtn.onclick = () => { fGrid.scrollBy({ left: 240, behavior: 'smooth' }); };
+      fGrid.addEventListener('scroll', syncRailArrows, { passive: true });
+      railWrap.append(prevBtn, fGrid, nextBtn);
+
+      // Right-side compact controls: Searchable Browse Popover + Research Folder
+      const actionsWrap = create('div', '', 'folders-actions');
+      const browseWrap = create('div', '', 'folder-browse-wrap');
+      const browseBtn = create('button', '', 'folder-browse-btn');
+      browseBtn.type = 'button';
+      browseBtn.setAttribute('aria-haspopup', 'listbox');
+      browseBtn.setAttribute('aria-expanded', folderPopoverOpen ? 'true' : 'false');
+      browseBtn.title = `Browse & search all ${folderList.length} folders`;
+      const caret = create('span', '▾', 'folder-caret');
+      caret.setAttribute('aria-hidden', 'true');
+      browseBtn.append(iconEl('search', 13), create('span', `Folders (${folderList.length})`), caret);
+
+      const popover = create('div', '', 'folder-popover');
+      popover.hidden = !folderPopoverOpen;
+      popover.setAttribute('role', 'region');
+      popover.setAttribute('aria-label', 'Search saved folders');
+
+      const searchWrap = create('div', '', 'folder-popover-search');
+      searchWrap.append(iconEl('search', 13));
+      const searchIn = document.createElement('input');
+      searchIn.type = 'search';
+      searchIn.placeholder = `Filter ${folderList.length} saved folders…`;
+      searchIn.setAttribute('aria-label', 'Filter saved folders');
+      searchIn.value = folderSearchQuery;
+      searchWrap.append(searchIn);
+
+      const metaRow = create('div', '', 'folder-popover-meta');
+      const metaCount = create('span', '');
+      const sortSel = document.createElement('select');
+      sortSel.className = 'folder-sort-select';
+      sortSel.setAttribute('aria-label', 'Sort folders');
+      sortSel.append(
+        new Option('Sort: Latest', 'recent'),
+        new Option('Sort: Most leads', 'count'),
+        new Option('Sort: A–Z', 'alpha')
+      );
+      sortSel.value = folderSortMode;
+      metaRow.append(metaCount, sortSel);
+
+      const listEl = create('div', '', 'folder-popover-list');
+      listEl.setAttribute('role', 'listbox');
+
+      const renderPopoverList = () => {
+        const q = folderSearchQuery.trim().toLowerCase();
+        const ordered = sortFolders(baseList);
+        const matches = q ? ordered.filter(f => f.name.toLowerCase().includes(q)) : ordered;
+        metaCount.textContent = q
+          ? `${matches.length} of ${ordered.length} folders`
+          : `${ordered.length} folder${ordered.length === 1 ? '' : 's'} total`;
+        listEl.replaceChildren();
+
+        if (!q || 'all leads'.includes(q)) {
+          const allRow = create('button', '', 'folder-popover-item' + (!selectedLeadFolder ? ' active' : ''));
+          allRow.type = 'button';
+          allRow.setAttribute('role', 'option');
+          allRow.setAttribute('aria-selected', !selectedLeadFolder ? 'true' : 'false');
+          const allLeft = create('div', '', 'folder-popover-item-left');
+          allLeft.append(iconEl('folder', 14), create('span', 'All Leads', 'folder-popover-item-name'));
+          const allRight = create('div', '', 'folder-popover-item-right');
+          if (!selectedLeadFolder) allRight.append(iconEl('check', 13));
+          allRight.append(create('span', String(leads.length), 'folder-popover-cnt'));
+          allRow.append(allLeft, allRight);
+          allRow.onclick = () => selectFolder('');
+          listEl.append(allRow);
+        }
+
+        if (!matches.length) {
+          listEl.append(create('div', `No folders match "${folderSearchQuery.trim()}".`, 'folder-popover-empty'));
+          return;
+        }
+        for (const f of matches) {
+          const isLockedFolder = !unlockedNames.has(f.name) && getUserTierLevel() < 2;
+          const isActive = selectedLeadFolder === f.name;
+          const item = create('button', '', 'folder-popover-item' + (isActive ? ' active' : ''));
+          item.type = 'button';
+          item.setAttribute('role', 'option');
+          item.setAttribute('aria-selected', isActive ? 'true' : 'false');
+          item.title = f.name;
+          const left = create('div', '', 'folder-popover-item-left');
+          left.append(iconEl(isLockedFolder ? 'lock' : 'folder', 14), create('span', f.name, 'folder-popover-item-name'));
+          const right = create('div', '', 'folder-popover-item-right');
+          if (isActive) right.append(iconEl('check', 13));
+          right.append(create('span', String(f.count), 'folder-popover-cnt'));
+          item.append(left, right);
+          item.onclick = () => selectFolder(f.name);
+          listEl.append(item);
+        }
+      };
+
+      quickSearchIn.oninput = () => {
+        folderSearchQuery = quickSearchIn.value;
+        searchIn.value = folderSearchQuery;
+        applyQuickFilter();
+        renderPopoverList();
+      };
+      quickClearBtn.onclick = () => {
+        folderSearchQuery = '';
+        quickSearchIn.value = '';
+        searchIn.value = '';
+        applyQuickFilter();
+        renderPopoverList();
+        quickSearchIn.focus();
+      };
+      searchIn.oninput = () => {
+        folderSearchQuery = searchIn.value;
+        quickSearchIn.value = folderSearchQuery;
+        applyQuickFilter();
+        renderPopoverList();
+      };
+      sortSel.onchange = () => {
+        folderSortMode = sortSel.value;
+        renderPopoverList();
+        renderLeads();
+      };
+
+      browseBtn.onclick = e => {
+        e.stopPropagation();
+        folderPopoverOpen = !folderPopoverOpen;
+        popover.hidden = !folderPopoverOpen;
+        browseBtn.setAttribute('aria-expanded', String(folderPopoverOpen));
+        if (folderPopoverOpen) {
+          renderPopoverList();
+          setTimeout(() => searchIn.focus(), 20);
+        }
+      };
+      popover.onclick = e => e.stopPropagation();
+      if (!folderPopoverDocBound) {
+        folderPopoverDocBound = true;
+        document.addEventListener('click', e => {
+          if (!folderPopoverOpen) return;
+          if (!e.target?.closest?.('.folder-browse-wrap')) {
+            folderPopoverOpen = false;
+            const openPop = document.querySelector('#leads-folders .folder-popover');
+            const openBtn = document.querySelector('#leads-folders .folder-browse-btn');
+            if (openPop) openPop.hidden = true;
+            if (openBtn) openBtn.setAttribute('aria-expanded', 'false');
+          }
+        });
+        window.addEventListener('keydown', e => {
+          if (e.key === 'Escape' && folderPopoverOpen) {
+            folderPopoverOpen = false;
+            const openPop = document.querySelector('#leads-folders .folder-popover');
+            const openBtn = document.querySelector('#leads-folders .folder-browse-btn');
+            if (openPop) openPop.hidden = true;
+            if (openBtn) {
+              openBtn.setAttribute('aria-expanded', 'false');
+              openBtn.focus();
+            }
+          }
+        });
+        window.addEventListener('resize', () => {
+          const grid = document.querySelector('#leads-folders .folders-grid');
+          const btns = document.querySelectorAll('#leads-folders .folders-scroll-btn');
+          if (!grid || btns.length < 2) return;
+          const maxScroll = Math.max(0, grid.scrollWidth - grid.clientWidth);
+          const canScroll = maxScroll > 4;
+          btns[0].hidden = !canScroll;
+          btns[1].hidden = !canScroll;
+          btns[0].disabled = grid.scrollLeft <= 2;
+          btns[1].disabled = grid.scrollLeft >= maxScroll - 2;
+        });
+      }
+
+      renderPopoverList();
+      popover.append(searchWrap, metaRow, listEl);
+      browseWrap.append(browseBtn, popover);
+
+      const researchBtn = create('button', '', 'btn-soft folder-research-btn');
+      researchBtn.type = 'button';
+      researchBtn.title = selectedLeadFolder ? `Research "${selectedLeadFolder}"` : 'Research a folder…';
+      researchBtn.append(iconEl('sparkles', 13), create('span', 'Research', 'btn-label-desk'));
+      researchBtn.onclick = () => openFolderResearchModal(selectedLeadFolder || folderList[0]?.name || '');
+
+      actionsWrap.append(browseWrap, researchBtn);
+      const railRow = create('div', '', 'folders-row');
+      railRow.append(allChip, railWrap, actionsWrap);
+      foldersEl.replaceChildren(quickBar, railRow);
+      applyQuickFilter();
+
+      requestAnimationFrame(() => {
+        if (activeChipEl && !activeChipEl.hidden && activeChipEl.scrollIntoView) {
+          activeChipEl.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'center' });
+        }
+        syncRailArrows();
+      });
     } else {
       foldersEl.hidden = true;
     }
@@ -5913,7 +7637,8 @@ function renderLeads() {
     const bizText = create('div');
     bizText.append(
       create('strong', lead.name),
-      create('small', [lead.city, lead.email || 'No email', lead.phone].filter(Boolean).join(' · '))
+      create('small', [lead.city, lead.email || 'No email', lead.phone].filter(Boolean).join(' · ')),
+      buildLeadTagsBar(lead)
     );
     bizBox.append(makeAvatar(lead), bizText);
     tdBiz.append(bizBox);
@@ -6036,7 +7761,8 @@ function renderLeads() {
       button('Agent Studio', event => sendToAgentStudio(lead, event.currentTarget), true),
       button('Email', () => compose(lead))
     );
-    mCard.append(mHead, mPills, mActs);
+    const mTags = buildLeadTagsBar(lead);
+    mCard.append(mHead, mPills, mTags, mActs);
     mobCards.append(mCard);
   }
   table.append(thead, tbody);
@@ -6147,7 +7873,7 @@ function renderBusinessPage() {
   const h1 = create('h1', lead.name);
   h1.style.margin = '0';
   h1.style.fontSize = '24px';
-  heroText.append(h1, create('p', lead.siteTitle || lead.about || 'Saved Business Prospect', 'small'), pills);
+  heroText.append(h1, create('p', lead.siteTitle || lead.about || 'Saved Business Prospect', 'small'), pills, buildLeadTagsBar(lead));
   heroCard.append(makeAvatar(lead, true), heroText);
 
   const contactCard = create('article', '', 'surface dossier-card');
@@ -8677,6 +10403,7 @@ function renderProfile() {
     'send', 'blue', 'Outreach & Sender Profile', 'Identity used in templates & AI pitches',
     [
       ['Sender Name', settings.senderName || currentUser?.name || 'Not set'],
+      ['Business / Company', settings.senderCompany || 'Not set'],
       ['Core Service / Offer', settings.senderService || 'Not configured yet'],
       ['Connected Gmail', account.mailbox || 'Not connected'],
       ['Follow-up Cadence', settings.defaultFollowUpDays ? `Every ${settings.defaultFollowUpDays} days` : 'Off'],
@@ -9210,27 +10937,31 @@ function renderSettings() {
   } else if (settingsTab === 'outreach') {
     // 1. Sender Identity Card
     const idCard = create('article', '', 'surface card-pad');
-    idCard.append(cardHead('user', '', 'Sender Identity', 'Used automatically in {{your_name}}, {{your_service}}, and AI pitch generation.'));
+    idCard.append(cardHead('user', '', 'Sender Identity', 'Used automatically in drafted emails, sign-offs, templates, and AI pitch generation.'));
 
     const fieldsGrid = create('div', '', 'grid-2');
     const sName = field('Your Display Name', 'senderName', settings.senderName, { placeholder: 'e.g. Ayoola Adebisi' });
+    const sCompany = field('Your Business / Company Name', 'senderCompany', settings.senderCompany || '', { placeholder: 'e.g. Job Hunta Studio' });
     const sService = field('Your Service / Offer', 'senderService', settings.senderService, { placeholder: 'e.g. Shopify CRO, web design & local SEO' });
-    fieldsGrid.append(sName, sService);
+    fieldsGrid.append(sName, sCompany);
 
     const sigBox = create('div', '', 'sig-preview');
     const updateSig = () => {
       const nm = settings.senderName || currentUser?.name || 'Your Name';
+      const co = settings.senderCompany || '';
       const srv = settings.senderService || 'your core service offer';
       sigBox.replaceChildren(
         create('small', 'Live Outreach Preview'),
-        document.createTextNode(`“Hi team, I’m ${nm}. I help businesses with ${srv} and put together a quick idea for your website.”`)
+        document.createTextNode(`“Hi team, I’m ${nm}${co ? ` from ${co}` : ''}. I help businesses with ${srv} and put together a quick idea for your website. Best, ${nm}${co ? `, ${co}` : ''}”`)
       );
     };
     updateSig();
 
     sName.lastChild.oninput = () => { settings.senderName = sName.lastChild.value.trim(); updateSig(); };
+    sCompany.lastChild.oninput = () => { settings.senderCompany = sCompany.lastChild.value.trim(); updateSig(); };
     sService.lastChild.oninput = () => { settings.senderService = sService.lastChild.value.trim(); updateSig(); };
     sName.lastChild.onchange = autoSaveSettings;
+    sCompany.lastChild.onchange = autoSaveSettings;
     sService.lastChild.onchange = autoSaveSettings;
 
     idCard.append(
@@ -9247,6 +10978,7 @@ function renderSettings() {
         }, 'danger')] : [])
       ),
       fieldsGrid,
+      sService,
       sigBox
     );
 
@@ -9274,7 +11006,40 @@ function renderSettings() {
       presetWrap.append(p);
     });
 
+    const autoSendEnabled = Boolean(settings.agentConfig?.autoSendAfterQa);
+    const autoSendToggleWrap = create('label', '', 'toggle-switch');
+    const autoSendInp = create('input');
+    autoSendInp.type = 'checkbox';
+    autoSendInp.checked = autoSendEnabled;
+    autoSendInp.onchange = () => {
+      settings.agentConfig = { ...defaultAgentConfig, ...(settings.agentConfig || {}), autoSendAfterQa: Boolean(autoSendInp.checked) };
+      autoSaveSettings();
+      renderSettings();
+      report(autoSendInp.checked
+        ? 'Auto-approve & send enabled: finished agent emails that pass QA will send automatically via Gmail.'
+        : 'Auto-approve & send disabled: drafts will wait for your manual approval.');
+    };
+    autoSendToggleWrap.append(autoSendInp, create('span', '', 'toggle-slider'), create('span', autoSendEnabled ? 'ON' : 'OFF'));
+
+    const autoSendDelaySlider = buildAutoSendDelayControl(val => {
+      settings.agentConfig = { ...defaultAgentConfig, ...(settings.agentConfig || {}), autoSendDelayMinutes: val };
+      autoSaveSettings();
+      report(`Auto-send grace period set to ${formatDelayLabel(val)}.`);
+    });
+
     autoCard.append(
+      actionRow(
+        'Auto-approve & send after agent finishes',
+        account.mailbox
+          ? `Connected as ${account.mailbox}. When ON, completed investigations that pass QA with a valid, uncontacted recipient email will send automatically.`
+          : 'Connect Gmail in Integrations first. When ON, completed investigations that pass QA with a valid, uncontacted recipient email will send automatically.',
+        autoSendToggleWrap
+      ),
+      actionRow(
+        'Auto-send grace period',
+        'Pause after an investigation finishes before sending so you have time to review or cancel.',
+        autoSendDelaySlider
+      ),
       actionRow('Default Follow-up Reminder', 'Automatically sets a follow-up due date after sending an initial outreach email.', presetWrap),
       actionRow(
         `Email Template Cards (${settings.templates.length} saved)`,
@@ -9486,8 +11251,8 @@ function renderSettings() {
 
     const agentCard = create('article', '', 'surface card-pad stack');
     agentCard.append(cardHead(
-      'bot', 'blue', 'Agent Studio Settings',
-      'Set investigation depth, daily run capacity, competitor research, retry count, and pause new investigations.'
+      'sparkles', 'blue', 'Agent Studio Settings',
+      'Set investigation depth, daily run capacity, auto-approve email sending, competitor research, retry count, and pause new investigations.'
     ));
     const agentMode = selectField('Default investigation depth', 'defaultMode', {
       deep: 'Deep research (recommended)', standard: 'Standard research'
@@ -9505,9 +11270,29 @@ function renderSettings() {
       agentMode,
       agentLimit,
       agentRetries,
+      actionRow(
+        'Auto-approve & send email after agent finishes',
+        account.mailbox
+          ? `Automatically send verified drafts via ${account.mailbox} once all 7 steps finish, QA passes, and the recipient has no prior outreach.`
+          : 'Connect Gmail in Integrations to enable automatic sending. Once enabled, finished runs that pass QA send automatically.',
+        makeToggle(agentCfg.autoSendAfterQa, value => {
+          saveAgentCfg({ autoSendAfterQa: value }, true);
+          report(value
+            ? 'Auto-approve & send enabled: finished agent emails that pass QA will send automatically via Gmail.'
+            : 'Auto-approve & send disabled: drafts will wait for your manual approval.');
+        })
+      ),
+      actionRow(
+        'Auto-send grace period',
+        'Wait 0–10 minutes after an investigation finishes before auto-sending so you can review or cancel.',
+        buildAutoSendDelayControl(val => {
+          saveAgentCfg({ autoSendDelayMinutes: val }, false);
+          report(`Auto-send grace period set to ${formatDelayLabel(val)}.`);
+        })
+      ),
       actionRow('Competitor research', 'Search for public competitor references and include them in the strategy dossier.', makeToggle(agentCfg.includeCompetitors, value => saveAgentCfg({ includeCompetitors: value }, true))),
       actionRow('Pause new Agent Studio runs', 'Stops new investigations. Existing runs remain available to the background worker.', makeToggle(agentCfg.pauseNewRuns, value => saveAgentCfg({ pauseNewRuns: value }, true))),
-      actionRow('Open Agent Studio', 'Launch investigations and review completed dossiers and outreach drafts.', btnWithIcon('bot', 'Open Agent Studio', () => { location.hash = '#agents'; }, 'btn-soft'))
+      actionRow('Open Agent Studio', 'Launch investigations and review completed dossiers and outreach drafts.', btnWithIcon('sparkles', 'Open Agent Studio', () => { location.hash = '#agents'; }, 'btn-soft'))
     );
 
     panel.append(capCard, qualityCard, retryCard, agentCard);
@@ -9807,6 +11592,45 @@ function editLead(lead) {
   actions.append(submit);
   if (lead) actions.append(button('Delete', () => { dialog.close(); deleteLead(lead); }, 'danger'));
 
+  const allTags = getCustomTags();
+  const selectedTagIds = new Set(normalizeLeadTagIds(lead?.tags, new Set(allTags.map(t => t.id))));
+  const tagsSection = create('div', '', 'stack');
+  tagsSection.style.gap = '6px';
+  const tagsHead = create('div', '', 'agent-history-head');
+  tagsHead.append(create('small', 'Custom tags (priority / campaign)', 'small'));
+  const manageLink = button('Manage tags', () => openTagManagerModal(), 'btn-soft');
+  manageLink.type = 'button';
+  tagsHead.append(manageLink);
+  const tagPickerWrap = create('div', '', 'tag-picker-grid');
+  const renderFormTags = () => {
+    tagPickerWrap.replaceChildren();
+    if (!allTags.length) {
+      tagPickerWrap.append(create('small', 'No custom tags yet — click Manage tags to add one.', 'small'));
+      return;
+    }
+    for (const tag of allTags) {
+      const p = getTagPalette(tag.color);
+      const isSel = selectedTagIds.has(tag.id);
+      const opt = create('button', '', `tag-picker-opt${isSel ? ' is-selected' : ''}`);
+      opt.type = 'button';
+      opt.style.setProperty('--tag-bg', p.bg);
+      opt.style.setProperty('--tag-dot', p.dot);
+      opt.style.setProperty('--tag-text', p.text);
+      const dot = create('span', '', 'lead-tag-dot');
+      dot.setAttribute('aria-hidden', 'true');
+      opt.append(dot, document.createTextNode(tag.name));
+      if (isSel) opt.append(create('span', '✓', 'tag-picker-check'));
+      opt.onclick = () => {
+        if (selectedTagIds.has(tag.id)) selectedTagIds.delete(tag.id);
+        else selectedTagIds.add(tag.id);
+        renderFormTags();
+      };
+      tagPickerWrap.append(opt);
+    }
+  };
+  renderFormTags();
+  tagsSection.append(tagsHead, tagPickerWrap);
+
   form.append(
     field('Business name', 'name', lead?.name, { required: true }),
     field('Industry', 'industry', lead?.industry),
@@ -9818,6 +11642,7 @@ function editLead(lead) {
     field('Notes', 'about', lead?.about, { type: 'textarea', maxLength: 6000 }),
     statusSelect,
     field('Follow-up date', 'due', lead?.due, { type: 'date' }),
+    tagsSection,
     feedback,
     actions
   );
@@ -9826,6 +11651,7 @@ function editLead(lead) {
     const values = Object.fromEntries([...new FormData(form)].map(([k, v]) => [k, v.trim()]));
     if (!values.name) { feedback.textContent = 'Enter a business name.'; return; }
     if (duplicate(values, lead?.id)) { feedback.textContent = 'This business is already saved.'; return; }
+    values.tags = [...selectedTagIds];
     if (lead) Object.assign(lead, values);
     else leads.unshift({ ...values, id: crypto.randomUUID(), savedAt: Date.now(), threads: [] });
     persist();
@@ -10700,17 +12526,11 @@ window.addEventListener('beforeunload', () => {
 });
 
 function syncDiscoverModeUi() {
-  const isB2b = discoverMode === 'b2b';
-  for (const btn of document.querySelectorAll('#discover-mode-toggle .mode-pill')) {
-    btn.classList.toggle('active', btn.dataset.mode === discoverMode);
-  }
-  if ($('#discover-live-wrap')) $('#discover-live-wrap').hidden = isB2b;
-  if ($('#b2b-hero-copy')) $('#b2b-hero-copy').hidden = !isB2b;
-  if ($('#inspect-url')) $('#inspect-url').hidden = isB2b;
-  if ($('#b2b-builder-panel')) $('#b2b-builder-panel').hidden = !isB2b;
+  discoverMode = 'live';
+  if ($('#discover-live-wrap')) $('#discover-live-wrap').hidden = false;
+  if ($('#inspect-url')) $('#inspect-url').hidden = false;
   const resultsPanel = document.querySelector('#discover .results-panel');
-  if (resultsPanel) resultsPanel.hidden = isB2b;
-  if (isB2b) renderB2bBuilderPanel();
+  if (resultsPanel) resultsPanel.hidden = false;
 }
 
 function renderPlaybookStrip() {
@@ -10722,12 +12542,13 @@ function renderPlaybookStrip() {
     body.style.gap = '4px';
     body.append(create('h3', tip.title), create('p', tip.summary));
     const act = button(tip.ctaLabel + ' →', () => {
-      if (tip.targetAction === 'b2b_db') {
-        discoverMode = 'b2b';
-        syncDiscoverModeUi();
-      } else if (tip.targetAction === 'sequences') {
+      if (tip.targetAction === 'sequences') {
         campaignView = 'sequences';
         location.hash = '#broadcast';
+      } else if (tip.targetAction === 'b2b_db') {
+        discoverMode = 'live';
+        syncDiscoverModeUi();
+        $('#industry-input')?.focus();
       } else {
         campaignView = 'playbook';
         location.hash = '#broadcast';
@@ -10902,15 +12723,15 @@ function renderB2bBuilderPanel() {
 }
 
 function initDiscoverControls() {
-  const modeToggle = $('#discover-mode-toggle');
-  if (modeToggle && !modeToggle.dataset.wired) {
-    modeToggle.dataset.wired = '1';
-    for (const btn of modeToggle.querySelectorAll('.mode-pill')) {
-      btn.onclick = () => {
-        discoverMode = btn.dataset.mode || 'live';
-        syncDiscoverModeUi();
-      };
-    }
+  const advToggle = $('#discover-advanced-toggle');
+  const advPanel = $('#discover-advanced-panel');
+  if (advToggle && advPanel && !advToggle.dataset.wired) {
+    advToggle.dataset.wired = '1';
+    advToggle.onclick = () => {
+      const willOpen = advPanel.hidden;
+      advPanel.hidden = !willOpen;
+      advToggle.setAttribute('aria-expanded', String(willOpen));
+    };
   }
   renderPlaybookStrip();
   renderDiscoverMetaBar();
@@ -11310,7 +13131,21 @@ for (const sel of ['#results-platform-filter', '#results-confidence-filter', '#r
 function setMobileNav(open) {
   document.body.classList.toggle('nav-open', open);
   const toggleBtn = $('#menu-toggle');
-  if (toggleBtn) toggleBtn.setAttribute('aria-expanded', String(open));
+  if (toggleBtn && !window.matchMedia('(min-width: 861px)').matches) {
+    toggleBtn.setAttribute('aria-expanded', String(open));
+  }
+}
+
+function setDesktopSidebarCollapsed(collapsed) {
+  document.body.classList.toggle('sidebar-collapsed', collapsed);
+  const toggleBtn = $('#menu-toggle');
+  if (toggleBtn) {
+    toggleBtn.setAttribute('aria-expanded', String(!collapsed));
+    toggleBtn.setAttribute('title', collapsed ? 'Open sidebar' : 'Collapse sidebar');
+  }
+  try {
+    localStorage.setItem('jobhunta.sidebarCollapsed', collapsed ? '1' : '0');
+  } catch {}
 }
 
 function buildAdminTrendChartSvg(series = [], metricKey = 'searches', label = 'Searches') {
@@ -12169,7 +14004,18 @@ function navigate() {
   if (page === 'admin') renderAdminPanel(true);
 }
 
-$('#menu-toggle').onclick = () => setMobileNav(!document.body.classList.contains('nav-open'));
+try {
+  if (window.matchMedia('(min-width: 861px)').matches && localStorage.getItem('jobhunta.sidebarCollapsed') === '1') {
+    setDesktopSidebarCollapsed(true);
+  }
+} catch {}
+$('#menu-toggle').onclick = () => {
+  if (window.matchMedia('(min-width: 861px)').matches) {
+    setDesktopSidebarCollapsed(!document.body.classList.contains('sidebar-collapsed'));
+  } else {
+    setMobileNav(!document.body.classList.contains('nav-open'));
+  }
+};
 $('#sidebar-close').onclick = () => setMobileNav(false);
 $('#sidebar-backdrop').onclick = () => setMobileNav(false);
 for (const navLink of document.querySelectorAll('aside a')) navLink.addEventListener('click', () => setMobileNav(false));
@@ -12193,6 +14039,11 @@ if ($('#filter-opportunity')) {
   };
 }
 $('#filter-platform').onchange = () => { leadsPage = 1; renderLeads(); };
+if ($('#filter-tag')) $('#filter-tag').onchange = () => { leadsPage = 1; renderLeads(); };
+if ($('#manage-tags')) {
+  $('#manage-tags').replaceChildren(iconEl('tag', 14), document.createTextNode('Manage Tags'));
+  $('#manage-tags').onclick = () => openTagManagerModal();
+}
 $('#filter-sort').onchange = e => {
   if ((e.target.value === 'worst-rank' || e.target.value === 'worst-audit') &&
       !requireTier(2, 'Worst-First Ranking & Performance Sorting', 'Sort your pipeline to surface the lowest-ranked and worst-performing websites first on Silver (Starter) and above.')) {
@@ -12268,11 +14119,18 @@ function applyUserSession(user, serverLeads = [], serverSettings = {}, serverMai
     for (const localLead of cachedLeads) if (!duplicate(localLead)) leads.push(localLead);
   }
   settings = {
-    senderName: user.name || '', senderService: '', autoEnrichDiscovery: false, defaultFollowUpDays: 4,
-    researchConfig: { ...defaultResearchConfig }, researchBatches: [], templates: defaultTemplates,
+    senderName: user.name || '', senderCompany: '', senderService: '', autoEnrichDiscovery: false, defaultFollowUpDays: 4,
+    researchConfig: { ...defaultResearchConfig }, researchBatches: [],
+    customTags: DEFAULT_STARTER_TAGS.map(t => ({ ...t })),
+    templates: defaultTemplates,
     agentConfig: { ...defaultAgentConfig },
     ...cachedSettings, ...(serverSettings && typeof serverSettings === 'object' ? serverSettings : {})
   };
+  settings.customTags = Array.isArray(serverSettings?.customTags)
+    ? normalizeCustomTags(serverSettings.customTags)
+    : Array.isArray(cachedSettings?.customTags)
+      ? normalizeCustomTags(cachedSettings.customTags)
+      : DEFAULT_STARTER_TAGS.map(t => ({ ...t }));
   settings.researchConfig = {
     ...defaultResearchConfig,
     ...(cachedSettings?.researchConfig || {}),
@@ -12391,13 +14249,28 @@ initGmailAuth(() => {
 });
 
 try {
-  account = await api('/api/status');
+  const isVercelHost = location.hostname.endsWith('.vercel.app');
+  const timeoutMsg = isVercelHost
+    ? 'Could not reach the server. Check your Vercel environment variables (especially SESSION_SECRET) and try again.'
+    : 'Could not reach the server. Please wait a moment and reload the page.';
+  account = await Promise.race([
+    api('/api/status'),
+    new Promise((_, reject) => setTimeout(() => reject(new Error(timeoutMsg)), 20000))
+  ]);
   const datalist = $('#industries');
   datalist.replaceChildren(...account.industries.map(industry => new Option(industry, industry)));
   if (account.user) applyUserSession(account.user, account.leads, account.settings, account.mailbox);
   else showAuthScreen();
   setInterval(() => { if (currentUser && !document.hidden) refresh(); }, 30000);
 } catch (error) {
-  if (!currentUser) showAuthScreen();
-  report(error.message, true);
+  if (!currentUser) {
+    showAuthScreen();
+    const errEl = $('#auth-error');
+    if (errEl) {
+      errEl.textContent = error.message || 'Server error while loading workspace.';
+      errEl.hidden = false;
+    }
+  } else {
+    report(error.message, true);
+  }
 }

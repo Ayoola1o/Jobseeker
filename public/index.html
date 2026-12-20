@@ -150,11 +150,6 @@
       </a>
       </div>
     </nav>
-    <div class="sidebar-plan-card" id="sidebar-plan-card">
-      <strong id="sidebar-plan-title">Upgrade Plan</strong>
-      <p id="sidebar-plan-sub">Get more leads &amp; features</p>
-      <a href="#profile" class="plan-cta">Upgrade Now</a>
-    </div>
     <div class="sidebar-footer">
       <div id="sidebar-user"><i></i> Personal workspace</div>
       <button id="logout-btn" class="secondary logout-btn" type="button">
@@ -181,8 +176,10 @@
         </div>
       </div>
       <div class="actions header-actions">
-        <label class="header-persona-wrap" title="Switch active Outreach Persona">
-          <span class="persona-lbl">Persona:</span>
+        <label class="header-persona-wrap" title="Switch active Outreach Persona" aria-label="Switch active Outreach Persona">
+          <span class="persona-user-ico" aria-hidden="true">
+            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+          </span>
           <select id="header-persona-select" class="header-persona-select" aria-label="Active Outreach Persona">
             <option value="web_dev">Web Developer</option>
             <option value="digital_marketer">Digital Marketer</option>
@@ -231,10 +228,6 @@
 
       <section id="discover" class="page" hidden>
         <div class="discover-hero">
-          <div class="discover-mode-toggle" id="discover-mode-toggle" role="tablist" aria-label="Discovery Mode">
-            <button type="button" class="mode-pill active" data-mode="live">Live Web Omnichannel Scraper</button>
-            <button type="button" class="mode-pill" data-mode="b2b">B2B Contact Database (List Builder)</button>
-          </div>
           <div id="discover-live-wrap">
             <div class="discover-hero-copy">
               <h1>Discover Businesses.<br>Find New Opportunities.</h1>
@@ -265,8 +258,13 @@
               </label>
               <button type="submit" class="search-submit-btn" id="search-submit-btn">Search Businesses</button>
             </form>
-            <details class="discover-advanced-details">
-              <summary>Advanced options (optional)</summary>
+            <div class="discover-advanced-trigger-row">
+              <button type="button" id="discover-advanced-toggle" class="discover-advanced-btn" aria-expanded="false" aria-controls="discover-advanced-panel">
+                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="9" cy="18" r="2"/></svg>
+                <span>Advanced</span>
+              </button>
+            </div>
+            <div id="discover-advanced-panel" class="discover-advanced-panel" hidden>
               <div class="discover-advanced-body">
                 <label class="advanced-inline-field" id="seg-rank-mode"><span>Search Depth</span>
                   <select name="rankMode" id="rank-mode" form="search">
@@ -288,7 +286,7 @@
                   </label>
                 </div>
               </div>
-            </details>
+            </div>
             <div class="discover-meta-bar" id="discover-meta-bar"></div>
             <div class="popular-chips" id="popular-chips-row">
               <span>Popular Searches:</span>
@@ -299,14 +297,9 @@
               <button type="button" class="chip-pill" data-industry="Real estate">Real Estate</button>
             </div>
           </div>
-          <div id="b2b-hero-copy" hidden>
-            <h1>Job Hunta B2B Contact &amp; Tech Database</h1>
-            <p>Build high-converting prospect lists in seconds — filter continuously indexed companies by industry, city, technology stack, MX-verified emails, direct phone numbers, buyer intent, and AI Lead Score.</p>
-          </div>
         </div>
 
         <div id="leadgen-playbook-strip" class="playbook-strip"></div>
-        <div id="b2b-builder-panel" class="surface card-pad stack" hidden></div>
 
         <form id="inspect-url" class="surface search url-inspector">
           <label>Direct Shopify Store or Website Inspector
@@ -407,6 +400,7 @@
             <p>Manage, filter, and organize your discovered business leads.</p>
           </div>
           <div class="actions">
+            <button id="manage-tags" class="btn-soft" type="button">Manage Tags</button>
             <button id="enrich-all" class="btn-soft" type="button">Find missing emails</button>
             <button id="import" class="btn-soft" type="button">Import CSV</button>
             <button id="export" class="btn-soft" type="button">Export CSV</button>
@@ -461,6 +455,9 @@
             <option value="Wix">Wix</option>
             <option value="Squarespace">Squarespace</option>
             <option value="Webflow">Webflow</option>
+          </select>
+          <select id="filter-tag" aria-label="Filter by custom tag">
+            <option value="">All Tags</option>
           </select>
           <select id="filter-sort" aria-label="Sort leads">
             <option value="recent">Sort: Newest</option>

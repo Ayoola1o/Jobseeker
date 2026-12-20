@@ -134,12 +134,38 @@ export function computeAgentStudioMetrics({
   let completedRuns = 0;
   let failedRuns = 0;
   let cancelledRuns = 0;
+  let draftReadyRuns = 0;
   let sentCount = 0;
   let interestedCount = 0;
   let declinedCount = 0;
   let bouncedCount = 0;
   let otherRepliesCount = 0;
   const runDurations = [];
+
+  const discoveredKeys = new Set();
+  const analyzedKeys = new Set();
+  const draftReadyKeys = new Set();
+  const sentKeys = new Set();
+  const bouncedKeys = new Set();
+  const repliedKeys = new Set();
+  const interestedKeys = new Set();
+
+  for (const lead of leads) {
+    if (!lead || typeof lead !== 'object') continue;
+    const key = normalizeBusinessKey(lead) || (lead.id ? `id:${lead.id}` : '');
+    if (!key) continue;
+    discoveredKeys.add(key);
+    const hasThread = Array.isArray(lead.threads) && lead.threads.length > 0;
+    const replyStatus = classifyLeadReply(lead);
+    if (hasThread) sentKeys.add(key);
+    if (replyStatus === 'bounced') {
+      sentKeys.add(key);
+      bouncedKeys.add(key);
+    } else if (replyStatus) {
+      repliedKeys.add(key);
+      if (replyStatus === 'interested') interestedKeys.add(key);
+    }
+  }
 
   const anomalies = [];
   const runSummaries = [];
@@ -255,15 +281,38 @@ export function computeAgentStudioMetrics({
 
     const draft = draftByRun.get(run.id) || null;
     const lead = findMatchingLead(run, leadLookup);
+    const bizKey = normalizeBusinessKey(lead || run.business || {}) || (lead?.id ? `id:${lead.id}` : `run:${run.id}`);
+    discoveredKeys.add(bizKey);
+    if (status === 'complete') analyzedKeys.add(bizKey);
+
     const hasLeadThread = Boolean(lead && Array.isArray(lead.threads) && lead.threads.length > 0);
     const isSent = draft?.status === 'sent' || hasLeadThread;
-    if (isSent) sentCount++;
+    const hasDraft = Boolean(draft) || isSent;
+    if (hasDraft) {
+      draftReadyRuns++;
+      draftReadyKeys.add(bizKey);
+    }
+    if (isSent) {
+      sentCount++;
+      sentKeys.add(bizKey);
+    }
 
     const replyStatus = classifyLeadReply(lead);
-    if (replyStatus === 'interested') interestedCount++;
-    else if (replyStatus === 'declined' || replyStatus === 'unsubscribe' || replyStatus === 'opt_out') declinedCount++;
-    else if (replyStatus === 'bounced') bouncedCount++;
-    else if (replyStatus) otherRepliesCount++;
+    if (replyStatus === 'interested') {
+      interestedCount++;
+      repliedKeys.add(bizKey);
+      interestedKeys.add(bizKey);
+    } else if (replyStatus === 'declined' || replyStatus === 'unsubscribe' || replyStatus === 'opt_out') {
+      declinedCount++;
+      repliedKeys.add(bizKey);
+    } else if (replyStatus === 'bounced') {
+      bouncedCount++;
+      sentKeys.add(bizKey);
+      bouncedKeys.add(bizKey);
+    } else if (replyStatus) {
+      otherRepliesCount++;
+      repliedKeys.add(bizKey);
+    }
 
     if (runSummaries.length < 30) {
       runSummaries.push({
@@ -288,6 +337,146 @@ export function computeAgentStudioMetrics({
   }
 
   const totalReplies = interestedCount + declinedCount + otherRepliesCount;
+  const deliveredCount = Math.max(0, sentCount - bouncedCount);
+  const deliveryRate = percent(deliveredCount, sentCount);
+  const interestedRate = percent(interestedCount, sentCount);
+  const positiveReplyShare = percent(interestedCount, totalReplies);
+
+  const pipelineSent = sentKeys.size;
+  const pipelineBounced = bouncedKeys.size;
+  const pipelineDelivered = Math.max(0, pipelineSent - pipelineBounced);
+  const pipelineReplied = repliedKeys.size;
+  const pipelineInterested = interestedKeys.size;
+
+  function buildFunnelStages(rawStages) {
+    const startCount = rawStages[0]?.count || 0;
+    return rawStages.map((stage, idx) => {
+      const prevCount = idx === 0 ? null : rawStages[idx - 1].count;
+      const conversionFromPrev = idx === 0 ? 100 : percent(stage.count, prevCount);
+      const conversionFromStart = startCount > 0 ? percent(stage.count, startCount) : null;
+      const dropOffCount = idx === 0 ? 0 : Math.max(0, prevCount - stage.count);
+      return {
+        key: stage.key,
+        label: stage.label,
+        count: stage.count,
+        detail: stage.detail,
+        conversionFromPrev,
+        conversionFromStart,
+        dropOffCount
+      };
+    });
+  }
+
+  const pipelineStages = buildFunnelStages([
+    {
+      key: 'discovered',
+      label: 'Discovered',
+      count: discoveredKeys.size,
+      detail: `${leads.length} saved lead${leads.length === 1 ? '' : 's'} · ${runs.length} agent run${runs.length === 1 ? '' : 's'}`
+    },
+    {
+      key: 'analyzed',
+      label: 'Analyzed',
+      count: analyzedKeys.size,
+      detail: `${completedRuns} completed · ${activeRuns} active · ${failedRuns} failed`
+    },
+    {
+      key: 'drafts',
+      label: 'Draft ready',
+      count: draftReadyKeys.size,
+      detail: `${drafts.length} saved draft${drafts.length === 1 ? '' : 's'} awaiting review or sent`
+    },
+    {
+      key: 'delivered',
+      label: 'Delivered',
+      count: pipelineDelivered,
+      detail: `${pipelineSent} sent · ${pipelineBounced} bounced (${percent(pipelineDelivered, pipelineSent) ?? '—'}% delivery)`
+    },
+    {
+      key: 'replied',
+      label: 'Replied',
+      count: pipelineReplied,
+      detail: `${percent(pipelineReplied, pipelineDelivered) ?? '—'}% of delivered · ${percent(pipelineReplied, pipelineSent) ?? '—'}% of sent`
+    },
+    {
+      key: 'interested',
+      label: 'Interested',
+      count: pipelineInterested,
+      detail: `${percent(pipelineInterested, pipelineReplied) ?? '—'}% of replies positive`
+    }
+  ]);
+
+  const agentRunStages = buildFunnelStages([
+    {
+      key: 'discovered',
+      label: 'Investigated',
+      count: runs.length,
+      detail: `${activeRuns} active · ${cancelledRuns} cancelled`
+    },
+    {
+      key: 'analyzed',
+      label: 'Completed',
+      count: completedRuns,
+      detail: `${failedRuns} failed · ${percent(completedRuns, completedRuns + failedRuns) ?? '—'}% run success`
+    },
+    {
+      key: 'drafts',
+      label: 'Draft ready',
+      count: draftReadyRuns,
+      detail: `${drafts.length} outreach draft${drafts.length === 1 ? '' : 's'} created`
+    },
+    {
+      key: 'delivered',
+      label: 'Delivered',
+      count: deliveredCount,
+      detail: `${sentCount} sent · ${bouncedCount} bounced (${deliveryRate ?? '—'}% delivery)`
+    },
+    {
+      key: 'replied',
+      label: 'Replied',
+      count: totalReplies,
+      detail: `${percent(totalReplies, deliveredCount) ?? '—'}% of delivered · ${percent(totalReplies, sentCount) ?? '—'}% of sent`
+    },
+    {
+      key: 'interested',
+      label: 'Interested',
+      count: interestedCount,
+      detail: `${positiveReplyShare ?? '—'}% of replies positive`
+    }
+  ]);
+
+  const funnel = {
+    defaultScope: discoveredKeys.size > 0 ? 'pipeline' : 'agentRuns',
+    scopes: {
+      pipeline: {
+        label: 'Full pipeline',
+        description: 'Unique businesses tracked from discovery and Agent Studio analysis through email delivery and reply outcomes.',
+        sentCount: pipelineSent,
+        bouncedCount: pipelineBounced,
+        deliveredCount: pipelineDelivered,
+        deliveryRate: percent(pipelineDelivered, pipelineSent),
+        replyRate: percent(pipelineReplied, pipelineDelivered),
+        replyRateOfSent: percent(pipelineReplied, pipelineSent),
+        interestedRate: percent(pipelineInterested, pipelineSent),
+        positiveReplyShare: percent(pipelineInterested, pipelineReplied),
+        stages: pipelineStages
+      },
+      agentRuns: {
+        label: 'Agent runs',
+        description: 'Cohort of Agent Studio investigations from start through completion, draft generation, delivery, and replies.',
+        sentCount,
+        bouncedCount,
+        deliveredCount,
+        deliveryRate,
+        replyRate: percent(totalReplies, deliveredCount),
+        replyRateOfSent: percent(totalReplies, sentCount),
+        interestedRate,
+        positiveReplyShare,
+        stages: agentRunStages
+      }
+    },
+    stages: pipelineStages
+  };
 
   // Per-agent task stats
   const agentBuckets = new Map();
@@ -428,13 +617,18 @@ export function computeAgentStudioMetrics({
       totalRetries,
       draftsCount: drafts.length,
       sentCount,
+      deliveredCount,
+      deliveryRate,
       replyCount: totalReplies,
       interestedCount,
+      interestedRate,
+      positiveReplyShare,
       declinedCount,
       bouncedCount,
       otherRepliesCount,
       replyRate: percent(totalReplies, sentCount)
     },
+    funnel,
     agents,
     runSummaries,
     anomalies: anomalies.slice(0, 60),

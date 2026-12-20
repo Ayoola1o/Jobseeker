@@ -9,6 +9,8 @@ import { createAgentRepository } from '../agents/repository.mjs';
 import { computeAgentStudioMetrics } from '../agents/metrics.mjs';
 import { SIMULATION_SCENARIOS, runAllPipelineSimulations, runPipelineSimulation } from '../agents/simulation.mjs';
 import { crawlBusinessWebsite } from '../agents/crawlee-site-crawler.mjs';
+import { resolveSenderIdentity, applySenderIdentityToText, applySenderIdentityToDraft } from '../public/sender-identity.mjs';
+import { writeAgentRunCsv } from '../public/csv.mjs';
 
 function memoryRepository(run, initialTasks) {
   const tasks = structuredClone(initialTasks);
@@ -390,6 +392,141 @@ test('resolveGeminiApiKey prefers CUSTOM_GEMINI_API_KEY over GEMINI_API_KEY and 
     if (prevDefault === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = prevDefault;
   }
+});
+
+test('computeAgentStudioMetrics builds conversion funnel milestones from discovery to delivery and reply rates', () => {
+  const data = computeAgentStudioMetrics({
+    nowMs: Date.parse('2026-12-20T12:00:00.000Z'),
+    leads: [
+      { id: 'l1', name: 'Acme', website: 'https://acme.example', classification: 'interested', threads: [{ id: 't1' }] },
+      { id: 'l2', name: 'Beta', website: 'https://beta.example', classification: 'bounced', threads: [{ id: 't2' }] },
+      { id: 'l3', name: 'Gamma', website: 'https://gamma.example', classification: 'new', threads: [{ id: 't3' }] },
+      { id: 'l4', name: 'Delta', website: 'https://delta.example', classification: 'new' },
+      { id: 'l5', name: 'Epsilon', website: 'https://epsilon.example', classification: 'new' }
+    ],
+    runs: [
+      { id: 'r1', status: 'complete', business: { id: 'l1', name: 'Acme', website: 'https://acme.example' }, created_at: '2026-12-20T10:00:00.000Z' },
+      { id: 'r2', status: 'complete', business: { id: 'l2', name: 'Beta', website: 'https://beta.example' }, created_at: '2026-12-20T10:05:00.000Z' },
+      { id: 'r3', status: 'complete', business: { id: 'l3', name: 'Gamma', website: 'https://gamma.example' }, created_at: '2026-12-20T10:10:00.000Z' },
+      { id: 'r4', status: 'complete', business: { name: 'Zeta Custom', website: 'https://zeta.example' }, created_at: '2026-12-20T10:15:00.000Z' },
+      { id: 'r5', status: 'failed', business: { id: 'l4', name: 'Delta', website: 'https://delta.example' }, created_at: '2026-12-20T10:20:00.000Z' }
+    ],
+    drafts: [
+      { id: 'd1', run_id: 'r1', status: 'sent' },
+      { id: 'd2', run_id: 'r2', status: 'sent' },
+      { id: 'd3', run_id: 'r3', status: 'sent' },
+      { id: 'd4', run_id: 'r4', status: 'pending_review' }
+    ]
+  });
+
+  // Summary delivery & positive reply rates
+  assert.equal(data.summary.sentCount, 3);
+  assert.equal(data.summary.bouncedCount, 1);
+  assert.equal(data.summary.deliveredCount, 2);
+  assert.equal(data.summary.deliveryRate, 66.7);
+  assert.equal(data.summary.interestedCount, 1);
+  assert.equal(data.summary.interestedRate, 33.3);
+  assert.equal(data.summary.positiveReplyShare, 100);
+
+  // Full pipeline scope deduplicates shared businesses and adds standalone run business (5 leads + Zeta = 6)
+  const p = data.funnel.scopes.pipeline;
+  assert.deepEqual(p.stages.map(s => [s.key, s.count]), [
+    ['discovered', 6],
+    ['analyzed', 4],
+    ['drafts', 4],
+    ['delivered', 2],
+    ['replied', 1],
+    ['interested', 1]
+  ]);
+  assert.equal(p.deliveryRate, 66.7);
+  assert.equal(p.replyRate, 50);
+  assert.equal(p.stages[1].conversionFromPrev, 66.7);
+  assert.equal(p.stages[1].dropOffCount, 2);
+
+  // Agent runs cohort scope
+  const a = data.funnel.scopes.agentRuns;
+  assert.deepEqual(a.stages.map(s => [s.key, s.count]), [
+    ['discovered', 5],
+    ['analyzed', 4],
+    ['drafts', 4],
+    ['delivered', 2],
+    ['replied', 1],
+    ['interested', 1]
+  ]);
+
+  // Empty dataset handles zero denominators without NaN
+  const empty = computeAgentStudioMetrics({});
+  assert.equal(empty.summary.deliveryRate, null);
+  assert.equal(empty.funnel.scopes.pipeline.stages[0].count, 0);
+  assert.equal(empty.funnel.scopes.pipeline.stages[1].conversionFromPrev, null);
+});
+
+test('resolveSenderIdentity and applySenderIdentityToText replace [Your Name] and add company/business name cleanly', () => {
+  const id = resolveSenderIdentity({
+    settings: { senderName: '', senderCompany: 'Apex Digital Studio', senderService: 'Shopify CRO' },
+    account: { name: 'Ayoola Adebisi' }
+  });
+  assert.equal(id.name, 'Ayoola Adebisi');
+  assert.equal(id.company, 'Apex Digital Studio');
+  assert.equal(id.service, 'Shopify CRO');
+
+  // Replaces [Your Name] and appends business/company name below sign-off
+  const replaced = applySenderIdentityToText('Hi team,\n\nI saw 30 scripts on your homepage.\n\nBest,\n[Your Name]', id);
+  assert.equal(replaced, 'Hi team,\n\nI saw 30 scripts on your homepage.\n\nBest,\nAyoola Adebisi\nApex Digital Studio');
+  assert.ok(!/\[your name\]/i.test(replaced));
+
+  // Replaces explicit company/business placeholders without duplicating company at the end
+  const withCompanyPlaceholder = applySenderIdentityToText('Hi from [Your Company Name],\n\nQuick note.\n\nBest,\n[Your Name]\n[Business Name]', id);
+  assert.equal(withCompanyPlaceholder, 'Hi from Apex Digital Studio,\n\nQuick note.\n\nBest,\nAyoola Adebisi\nApex Digital Studio');
+
+  // Handles bare sign-off with no name line
+  const bareSignoff = applySenderIdentityToText('Quick note about speed.\n\nBest regards,', id);
+  assert.equal(bareSignoff, 'Quick note about speed.\n\nBest regards,\nAyoola Adebisi\nApex Digital Studio');
+
+  // Strips empty company cleanly without orphaned connectors
+  const noCompany = resolveSenderIdentity({ settings: { senderName: 'Ayoola Adebisi' }, account: {} });
+  const cleaned = applySenderIdentityToText('Hi, I am [Your Name] at [Your Company].\n\nBest,\n[Your Name]', noCompany);
+  assert.equal(cleaned, 'Hi, I am Ayoola Adebisi.\n\nBest,\nAyoola Adebisi');
+
+  // Hydrates nested draft object safely
+  const hydrated = applySenderIdentityToDraft({ outreach_drafts: { recipient: 'a@b.com', subject: 'Note from [Your Company]', body: 'Best,\n[Your Name]' } }, id);
+  assert.equal(hydrated.outreach_drafts.subject, 'Note from Apex Digital Studio');
+  assert.equal(hydrated.outreach_drafts.body, 'Best,\nAyoola Adebisi\nApex Digital Studio');
+  assert.equal(hydrated.outreach_drafts.recipient, 'a@b.com');
+});
+
+test('writeAgentRunCsv exports summary, steps, opportunities, email, and activity with safe CSV escaping', () => {
+  const csv = writeAgentRunCsv({
+    run: {
+      id: 'run-123',
+      status: 'complete',
+      created_at: '2026-12-20T00:00:00Z',
+      completed_at: '2026-12-20T00:05:00Z',
+      business: { name: 'The RMB Shop', website: 'https://rmb.example', city: 'Phoenix', industry: 'Retail' }
+    },
+    agents: { business_research: { label: 'Business Research' } },
+    tasks: [
+      { task_key: 'business_research', agent_key: 'business_research', status: 'complete', updated_at: '2026-12-20T00:01:00Z', output: { summary: 'Found "13" sources, great fit' } }
+    ],
+    opportunities: [
+      { opportunity: { title: 'Script optimization', problem: '30 external scripts', solution: 'Defer non-critical JS', priority: 'high' } }
+    ],
+    draft: { status: 'sent', recipient: 'long@rmb.example', subject: '=SUM(1,2) Quick note', body: 'Line 1\nBest,\nAyoola Adebisi\nApex Digital Studio' },
+    activity: [
+      { event_type: 'run_completed', message: 'All 7 steps done', created_at: '2026-12-20T00:05:00Z' }
+    ]
+  });
+
+  assert.match(csv, /^record_type,business_name,business_website,/);
+  assert.ok(csv.includes('summary,The RMB Shop,'));
+  assert.ok(csv.includes('step,The RMB Shop,'));
+  assert.ok(csv.includes('opportunity,The RMB Shop,'));
+  assert.ok(csv.includes('email,The RMB Shop,'));
+  assert.ok(csv.includes('activity,The RMB Shop,'));
+  // Escapes inner double quotes and neutralizes leading '=' formula injection
+  assert.ok(csv.includes('"Found ""13"" sources, great fit"'));
+  assert.ok(csv.includes("'=SUM(1,2) Quick note"));
+  assert.ok(csv.includes('Apex Digital Studio'));
 });
 
 

@@ -392,3 +392,158 @@ export function writeDiscoveredBusinessCsv(items = [], opts = {}) {
     dedupedCount
   };
 }
+
+function summarizeAgentTaskForCsv(task = {}) {
+  const out = task?.output;
+  const parts = [];
+  if (task?.last_error) parts.push(`Error: ${String(task.last_error).trim()}`);
+  if (out && typeof out === 'object') {
+    if (out.summary) parts.push(String(out.summary));
+    if (out.auditReport?.overallScore !== undefined) {
+      parts.push(`Website health score: ${out.auditReport.overallScore}/100 (${out.auditReport.findings?.length || 0} findings)`);
+    }
+    if (Array.isArray(out.sources) && out.sources.length) parts.push(`${out.sources.length} source(s) analyzed`);
+    if (Array.isArray(out.gaps) && out.gaps.length) parts.push(`Gaps: ${out.gaps.slice(0, 6).join('; ')}`);
+    if (Array.isArray(out.opportunities) && out.opportunities.length) parts.push(`${out.opportunities.length} opportunity(ies)`);
+    if (out.contact?.email) parts.push(`Contact email: ${out.contact.email}`);
+    if (out.subject) parts.push(`Draft subject: ${out.subject}`);
+    if (out.status && task.task_key === 'quality_assurance') {
+      const issues = Array.isArray(out.issues) ? out.issues : Array.isArray(out.problems) ? out.problems : [];
+      parts.push(`QA verdict: ${out.status}${issues.length ? ` (${issues.join('; ')})` : ''}`);
+    }
+  }
+  return parts.join(' | ');
+}
+
+export function writeAgentRunCsv(info = {}) {
+  const run = info?.run || {};
+  const business = run.business || {};
+  const tasks = Array.isArray(info?.tasks) ? info.tasks : [];
+  const activity = Array.isArray(info?.activity) ? info.activity : [];
+  const opportunities = Array.isArray(info?.opportunities) ? info.opportunities : [];
+  const dossier = info?.dossier || null;
+  const rawDraft = info?.draft ? (info.draft.outreach_drafts || info.draft) : null;
+  const emailStatus = rawDraft?.status || '';
+  const emailRecipient = rawDraft?.recipient || rawDraft?.to || info?.resolvedRecipient || '';
+  const emailSubject = rawDraft?.subject || '';
+  const emailBody = rawDraft?.body || '';
+
+  const headers = [
+    'record_type',
+    'business_name',
+    'business_website',
+    'business_city',
+    'business_industry',
+    'run_id',
+    'run_status',
+    'step_number',
+    'step_key',
+    'step_status',
+    'timestamp',
+    'title_or_event',
+    'details_or_summary',
+    'email_status',
+    'email_recipient',
+    'email_subject',
+    'email_body'
+  ];
+
+  const base = [
+    business.name || '',
+    business.website || '',
+    business.city || '',
+    business.industry || '',
+    run.id || '',
+    run.status || ''
+  ];
+  const rows = [];
+
+  // Summary row with overall dossier and generated email
+  const completedSteps = tasks.filter(t => t.status === 'complete').length;
+  rows.push([
+    'summary',
+    ...base,
+    `${completedSteps}/${tasks.length || 7}`,
+    'investigation_summary',
+    run.status || '',
+    run.completed_at || run.updated_at || run.created_at || '',
+    dossier?.research?.summary ? 'Business intelligence dossier' : 'Investigation overview',
+    [
+      dossier?.research?.summary || '',
+      dossier?.audit?.auditReport?.overallScore !== undefined ? `Website health: ${dossier.audit.auditReport.overallScore}/100` : '',
+      Array.isArray(dossier?.marketing?.gaps) && dossier.marketing.gaps.length ? `Marketing gaps: ${dossier.marketing.gaps.join('; ')}` : ''
+    ].filter(Boolean).join(' | '),
+    emailStatus,
+    emailRecipient,
+    emailSubject,
+    emailBody
+  ]);
+
+  // Step rows (full process log)
+  tasks.forEach((task, idx) => {
+    const label = info?.agents?.[task.agent_key]?.label || String(task.task_key || task.agent_key || '').replaceAll('_', ' ');
+    rows.push([
+      'step',
+      ...base,
+      String(idx + 1),
+      task.task_key || task.agent_key || '',
+      task.status || '',
+      task.updated_at || task.created_at || '',
+      label,
+      summarizeAgentTaskForCsv(task),
+      '', '', '', ''
+    ]);
+  });
+
+  // Opportunity rows
+  for (const item of opportunities) {
+    const opp = item?.opportunity || item || {};
+    rows.push([
+      'opportunity',
+      ...base,
+      '',
+      'commercial_opportunity',
+      opp.priority || '',
+      item?.created_at || '',
+      opp.title || 'Opportunity',
+      [opp.problem || opp.evidence || '', opp.solution ? `Solution: ${opp.solution}` : ''].filter(Boolean).join(' | '),
+      '', '', '', ''
+    ]);
+  }
+
+  // Dedicated email row if a generated draft exists
+  if (rawDraft) {
+    rows.push([
+      'email',
+      ...base,
+      '',
+      'outreach_email',
+      emailStatus || 'draft',
+      rawDraft.updated_at || rawDraft.created_at || run.completed_at || '',
+      emailStatus === 'sent' ? 'Sent outreach email' : 'Generated outreach draft',
+      '',
+      emailStatus || 'draft',
+      emailRecipient,
+      emailSubject,
+      emailBody
+    ]);
+  }
+
+  // Activity log rows (chronological)
+  for (const entry of activity) {
+    rows.push([
+      'activity',
+      ...base,
+      '',
+      entry.event_type || 'log',
+      '',
+      entry.created_at || '',
+      entry.event_type || 'Activity',
+      entry.message || '',
+      '', '', '', ''
+    ]);
+  }
+
+  return [headers.join(','), ...rows.map(row => row.map(escapeSafeExportField).join(','))].join('\r\n');
+}
+
