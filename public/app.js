@@ -100,7 +100,7 @@ const defaultResearchConfig = {
   websiteCrawlMaxPages: 25
 };
 const defaultAgentConfig = {
-  defaultMode: 'deep', includeCompetitors: true, dailyRunLimit: 10, maxRetries: 3, pauseNewRuns: false, autoSendAfterQa: false, autoSendDelayMinutes: 2
+  defaultMode: 'deep', includeCompetitors: true, dailyRunLimit: 10, bulkInvestigationLimit: 100, bulkMailLimit: 100, maxRetries: 3, pauseNewRuns: false, autoSendAfterQa: false, autoSendDelayMinutes: 2
 };
 
 let currentUser = null;
@@ -451,9 +451,10 @@ function collectLeadResearchAssets(lead = {}) {
   const images = [];
   const seenImg = new Set();
   const pushImg = (url, label, sub = '', warn = false, contain = false) => {
-    if (!url || !/^https?:\/\//i.test(url) || seenImg.has(url)) return;
-    seenImg.add(url);
-    images.push({ url, label, sub, warn, contain });
+    const safeUrl = normalizeBusinessImageUrl(url);
+    if (!safeUrl || seenImg.has(safeUrl)) return;
+    seenImg.add(safeUrl);
+    images.push({ url: safeUrl, label, sub, warn, contain });
   };
 
   if (lead.logoUrl) pushImg(lead.logoUrl, 'Brand Logo', 'Extracted from website header / touch icon', false, true);
@@ -1217,10 +1218,26 @@ function getAvatarColor(name = '') {
   for (let i = 0; i < name.length; i++) hash = (hash * 31 + name.charCodeAt(i)) | 0;
   return avatarColors[Math.abs(hash) % avatarColors.length];
 }
+function normalizeBusinessImageUrl(value) {
+  const raw = String(value || '').trim();
+  if (!/^https?:\/\//i.test(raw)) return '';
+  try {
+    const url = new URL(raw);
+    const host = url.hostname.toLowerCase();
+    if (url.protocol === 'http:' && (host === 'cdn.shopify.com' || host.endsWith('.myshopify.com'))) {
+      url.protocol = 'https:';
+    }
+    return url.href;
+  } catch {
+    return '';
+  }
+}
 function resolveLeadLogoUrl(leadOrName) {
   if (!leadOrName || typeof leadOrName !== 'object') return '';
-  if (leadOrName.logoUrl && /^https?:\/\//i.test(leadOrName.logoUrl)) return leadOrName.logoUrl;
-  if (leadOrName.imageUrl && /^https?:\/\//i.test(leadOrName.imageUrl)) return leadOrName.imageUrl;
+  const logoUrl = normalizeBusinessImageUrl(leadOrName.logoUrl);
+  if (logoUrl) return logoUrl;
+  const imageUrl = normalizeBusinessImageUrl(leadOrName.imageUrl);
+  if (imageUrl) return imageUrl;
   if (leadOrName.website) {
     try {
       const host = new URL(leadOrName.website).hostname;
@@ -3815,12 +3832,10 @@ async function renderAgentStudio() {
   for (const f of bulkFolders) bulkFolderOpts[f.name] = `${f.name} (${f.total} leads · ${f.withWebsite} with website)`;
   if (!bulkFolders.length) bulkFolderOpts[''] = 'No saved folders yet — discover leads first';
   const bulkFolderSelect = selectField('Choose saved folder', 'bulkFolder', bulkFolderOpts);
-  const bulkLimitSelect = selectField('Batch size', 'bulkLimit', {
-    '5': '5 leads',
-    '10': '10 leads (recommended)',
-    '20': '20 leads',
-    '50': 'Up to 50 leads'
-  }, '10');
+  const bulkCap = Math.max(1, Math.min(100, Number(settings.agentConfig?.bulkInvestigationLimit) || 100));
+  const bulkSizes = [...new Set([5, 10, 20, 50, bulkCap].filter(size => size <= bulkCap))].sort((a, b) => a - b);
+  const bulkLimitOptions = Object.fromEntries(bulkSizes.map(size => [String(size), `${size} business${size === 1 ? '' : 'es'}`]));
+  const bulkLimitSelect = selectField(`Businesses to queue (cap ${bulkCap})`, 'bulkLimit', bulkLimitOptions, String(bulkCap));
   const bulkGrid = create('div', '', 'grid-2');
   bulkGrid.append(bulkFolderSelect, bulkLimitSelect);
   const bulkIncludeLabel = document.createElement('label');
@@ -3849,10 +3864,11 @@ async function renderAgentStudio() {
         limit: Number(bulkLimitSelect.lastChild.value) || 10,
         includeCompleted: bulkIncludeDone.checked
       });
-      const parts = [`Started ${res.started} investigation${res.started === 1 ? '' : 's'} from "${res.folder}"`];
+      const parts = [`Queued ${res.started} investigation${res.started === 1 ? '' : 's'} from "${res.folder}"`];
+      if (res.deferred) parts.push(`${res.deferred} deferred by today's ${settings.agentConfig?.dailyRunLimit || 10}-business cap`);
       if (res.skippedDuplicate) parts.push(`${res.skippedDuplicate} already queued/done`);
       if (res.skippedNoWebsite) parts.push(`${res.skippedNoWebsite} missing website`);
-      if (res.skippedLimit) parts.push(`${res.skippedLimit} left for next batch`);
+      if (res.skippedLimit) parts.push(`${res.skippedLimit} beyond the ${bulkCap}-business bulk cap; run another batch later`);
       const summary = parts.join(' · ') + '.';
       status.textContent = summary;
       report(summary, res.started === 0);
@@ -3890,13 +3906,14 @@ async function renderAgentStudio() {
       if (seenIds.has(String(l.id))) { dup++; continue; }
       eligible++;
     }
-    const batchMax = Number(bulkLimitSelect.lastChild.value) || 10;
+    const batchMax = Math.min(bulkCap, Number(bulkLimitSelect.lastChild.value) || bulkCap);
     const willQueue = Math.min(eligible, batchMax);
+    const beyondBatch = Math.max(0, eligible - willQueue);
     bulkStatsBar.replaceChildren(
       create('span', `${eligible} eligible`, 'stat-chip'),
       create('span', `${dup} already done/active`, 'stat-chip'),
       create('span', `${noWeb} no website`, 'stat-chip'),
-      create('span', `Will queue up to ${willQueue} (daily cap applies)`)
+      create('span', `Queue ${willQueue}${beyondBatch ? ` · ${beyondBatch} beyond this batch cap` : ''} · remaining daily capacity defers to the next day`)
     );
     bulkStartBtn.disabled = eligible === 0;
   }
@@ -9478,12 +9495,28 @@ function renderBroadcast() {
 
   const progressText = create('p', '', 'small');
   const activeBroadcastTier = getActiveTier();
-  const maxBatch = activeBroadcastTier.maxBroadcastRecipients;
-  const cappedLeads = maxBatch === null ? targetLeads : targetLeads.slice(0, Math.max(0, maxBatch || 50));
+  const agentConfig = { ...defaultAgentConfig, ...(settings.agentConfig || {}) };
+  const configuredMailCap = Math.max(1, Math.min(100, Number(agentConfig.bulkMailLimit) || 100));
+  const planMailCap = activeBroadcastTier.maxBroadcastRecipients === null
+    ? 100
+    : Math.max(0, Number(activeBroadcastTier.maxBroadcastRecipients) || 0);
+  const emailLimit = currentUser?.usage?.dailyEmailLimit;
+  const emailsRemaining = emailLimit == null ? 100 : Math.max(0, Number(emailLimit) - (Number(currentUser?.usage?.emailsToday) || 0));
+  const effectiveMailCap = Math.min(configuredMailCap, planMailCap, emailsRemaining);
+  const cappedLeads = targetLeads.slice(0, effectiveMailCap);
+  const cappedForPlan = targetLeads.length > cappedLeads.length;
+  if (cappedForPlan) {
+    const reason = emailsRemaining <= Math.min(configuredMailCap, planMailCap)
+      ? 'your remaining daily email allowance'
+      : planMailCap <= configuredMailCap
+        ? 'your plan’s per-campaign recipient limit'
+        : 'the campaign cap in Settings';
+    progressText.textContent = `This run is capped at ${cappedLeads.length} of ${targetLeads.length} eligible recipients by ${reason}. The rest remain unsent; start another campaign when eligible.`;
+  }
   const sendBtn = button(
     broadcastSending
       ? 'Sending Campaign…'
-      : `Send Campaign (${cappedLeads.length} recipient${cappedLeads.length === 1 ? '' : 's'}${activeBroadcastTier.level < 3 ? ' · Pro+' : ''})`,
+      : `Send Campaign (${cappedLeads.length} of ${targetLeads.length})${activeBroadcastTier.level < 3 ? ' · Pro+' : ''}`,
     async () => {
       if (!requireTier(3, 'Email Broadcast Campaigns', 'Send personalized multi-recipient Gmail broadcast campaigns on Gold (Pro) and above.')) return;
       if (!account.mailbox) { report('Connect your Gmail account in Settings first.', true); return; }
@@ -9496,6 +9529,7 @@ function renderBroadcast() {
       sendBtn.disabled = true;
       let sentCount = 0;
       let failedCount = 0;
+      let limitStopped = false;
       const attachments = broadcastAtts.getAttachments();
 
       for (let i = 0; i < cappedLeads.length; i++) {
@@ -9524,6 +9558,8 @@ function renderBroadcast() {
         } catch (err) {
           failedCount++;
           if (err.message.includes('limit')) {
+            limitStopped = true;
+            progressText.textContent = `Stopped at your plan’s daily email cap. ${cappedLeads.length - i} recipients were not sent; try them after the allowance resets.`;
             report(err.message, true);
             break;
           }
@@ -9535,14 +9571,19 @@ function renderBroadcast() {
       pushNotification({
         icon: 'megaphone',
         tone: failedCount ? 'amber' : 'blue',
-        title: `Broadcast campaign complete (${sentCount} sent)`,
-        sub: `${currentTpl.name} · ${sentCount} delivered${failedCount ? `, ${failedCount} failed` : ''}`,
+        title: `${limitStopped ? 'Broadcast paused at plan limit' : 'Broadcast campaign complete'} (${sentCount} sent)`,
+        sub: `${currentTpl.name} · ${sentCount} delivered${failedCount ? `, ${failedCount} failed` : ''}${limitStopped ? ` · ${cappedLeads.length - sentCount} not sent` : ''}`,
         targetHash: '#inbox'
       });
-      report(`Campaign finished: ${sentCount} sent, ${failedCount} failed.`);
+      if (!limitStopped) {
+        progressText.textContent = cappedForPlan
+          ? `Campaign sent ${sentCount}${failedCount ? `; ${failedCount} failed` : ''}. ${targetLeads.length - cappedLeads.length} recipients were held by the plan/settings cap.`
+          : `Campaign sent ${sentCount}${failedCount ? `; ${failedCount} failed` : ''}.`;
+        report(`Campaign finished: ${sentCount} sent, ${failedCount} failed${cappedForPlan ? `; ${targetLeads.length - cappedLeads.length} were held by the plan/settings cap` : ''}.`);
+      }
     }
   );
-  sendBtn.disabled = broadcastSending || !targetLeads.length;
+  sendBtn.disabled = broadcastSending || !cappedLeads.length;
   if (!account.mailbox) {
     progressText.textContent = 'Connect your Gmail account in Settings to send campaigns.';
   }
@@ -11252,7 +11293,7 @@ function renderSettings() {
     const agentCard = create('article', '', 'surface card-pad stack');
     agentCard.append(cardHead(
       'sparkles', 'blue', 'Agent Studio Settings',
-      'Set investigation depth, daily run capacity, auto-approve email sending, competitor research, retry count, and pause new investigations.'
+      'Set daily investigation capacity, per-batch investigation and mailing caps, auto-send behavior, competitor research, retry count, and pause controls.'
     ));
     const agentMode = selectField('Default investigation depth', 'defaultMode', {
       deep: 'Deep research (recommended)', standard: 'Standard research'
@@ -11262,6 +11303,14 @@ function renderSettings() {
     agentLimit.lastChild.min = '1';
     agentLimit.lastChild.max = '100';
     agentLimit.lastChild.onchange = () => saveAgentCfg({ dailyRunLimit: Math.max(1, Math.min(100, Math.round(Number(agentLimit.lastChild.value) || 10))) }, true);
+    const bulkInvestigationLimit = field('Maximum businesses per bulk investigation (1–100)', 'bulkInvestigationLimit', String(agentCfg.bulkInvestigationLimit), { type: 'number' });
+    bulkInvestigationLimit.lastChild.min = '1';
+    bulkInvestigationLimit.lastChild.max = '100';
+    bulkInvestigationLimit.lastChild.onchange = () => saveAgentCfg({ bulkInvestigationLimit: Math.max(1, Math.min(100, Math.round(Number(bulkInvestigationLimit.lastChild.value) || 100))) }, true);
+    const bulkMailLimit = field('Maximum recipients per bulk campaign (1–100)', 'bulkMailLimit', String(agentCfg.bulkMailLimit), { type: 'number' });
+    bulkMailLimit.lastChild.min = '1';
+    bulkMailLimit.lastChild.max = '100';
+    bulkMailLimit.lastChild.onchange = () => saveAgentCfg({ bulkMailLimit: Math.max(1, Math.min(100, Math.round(Number(bulkMailLimit.lastChild.value) || 100))) }, true);
     const agentRetries = selectField('Maximum attempts per agent step', 'maxRetries', {
       '1': '1 attempt', '2': '2 attempts', '3': '3 attempts', '5': '5 attempts', '8': '8 attempts'
     }, String(agentCfg.maxRetries));
@@ -11269,6 +11318,8 @@ function renderSettings() {
     agentCard.append(
       agentMode,
       agentLimit,
+      bulkInvestigationLimit,
+      bulkMailLimit,
       agentRetries,
       actionRow(
         'Auto-approve & send email after agent finishes',

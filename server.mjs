@@ -267,7 +267,7 @@ export function normalizeResearchConfig(raw = {}) {
 }
 
 export function createDefaultAgentConfig() {
-  return { defaultMode: 'deep', includeCompetitors: true, dailyRunLimit: 10, maxRetries: 3, pauseNewRuns: false, autoSendAfterQa: false, autoSendDelayMinutes: 2 };
+  return { defaultMode: 'deep', includeCompetitors: true, dailyRunLimit: 10, bulkInvestigationLimit: 100, bulkMailLimit: 100, maxRetries: 3, pauseNewRuns: false, autoSendAfterQa: false, autoSendDelayMinutes: 2 };
 }
 
 export function normalizeAgentConfig(raw = {}) {
@@ -279,6 +279,8 @@ export function normalizeAgentConfig(raw = {}) {
     defaultMode: raw?.defaultMode === 'standard' ? 'standard' : 'deep',
     includeCompetitors: raw?.includeCompetitors !== undefined ? Boolean(raw.includeCompetitors) : base.includeCompetitors,
     dailyRunLimit: Math.max(1, Math.min(100, Math.round(Number(raw?.dailyRunLimit) || base.dailyRunLimit))),
+    bulkInvestigationLimit: Math.max(1, Math.min(100, Math.round(Number(raw?.bulkInvestigationLimit) || base.bulkInvestigationLimit))),
+    bulkMailLimit: Math.max(1, Math.min(100, Math.round(Number(raw?.bulkMailLimit) || base.bulkMailLimit))),
     maxRetries: Math.max(1, Math.min(8, Math.round(Number(raw?.maxRetries) || base.maxRetries))),
     pauseNewRuns: Boolean(raw?.pauseNewRuns),
     autoSendAfterQa: Boolean(raw?.autoSendAfterQa),
@@ -888,12 +890,13 @@ async function findUserById(userId) {
         headers: supabaseHeaders(),
         signal: AbortSignal.timeout(6000)
       });
-      if (res.ok) {
-        const rows = await res.json();
-        if (Array.isArray(rows) && rows[0]) return rows[0];
-      }
-    } catch {
-      // Fallback to local store
+      if (!res.ok) throw new Error(`Supabase returned HTTP ${res.status}.`);
+      const rows = await res.json();
+      if (!Array.isArray(rows)) throw new Error('Unexpected Supabase user response.');
+      return rows[0] || null;
+    } catch (error) {
+      console.error('Supabase account lookup failed:', error.name || 'Error', error.message || 'Unknown error');
+      fail(503, 'Could not verify your account with Supabase. Check the database connection and try again.');
     }
   }
   return store.users.find(u => u.id === userId) || null;
@@ -1104,6 +1107,7 @@ async function syncToSupabase(userId, leadChanges) {
     supabaseStatus = { configured: true, connected: true, error: null };
   } catch (error) {
     supabaseStatus = { configured: true, connected: false, error: error.message };
+    console.error('Supabase workspace save failed:', error.name || 'Error', error.message || 'Unknown error');
     fail(503, 'Workspace could not be saved to Supabase. Try again.');
   }
 }
@@ -6714,12 +6718,19 @@ async function advanceAgentRunForUser(runId, userId, account, workspace, { force
   return { ...result, repository };
 }
 
+async function countAgentRunsStartedToday(repository, timeZone) {
+  const today = localDateInZone(timeZone);
+  const runs = await repository.listRuns(500);
+  return runs.filter(item => item.started_at && localDateInZone(timeZone, Date.parse(item.started_at)) === today).length;
+}
+
 export async function processAgentRuns({ deadline = Date.now() + CRON_SAFE_BUDGET_MS, maxRuns = 4 } = {}) {
   const now = new Date().toISOString();
   const activeRuns = await discoveryRows('agent_runs', {
     status: 'in.(queued,running)', order: 'created_at.asc', limit: String(Math.max(1, Math.min(12, maxRuns * 3)))
   });
   const outcomes = [];
+  const capacityByUser = new Map();
   for (const run of activeRuns.slice(0, maxRuns)) {
     if (deadline - Date.now() < 5000) break;
     const account = await findUserById(run.user_id);
@@ -6732,6 +6743,26 @@ export async function processAgentRuns({ deadline = Date.now() + CRON_SAFE_BUDGE
     if (supabaseConfigured) await loadFromSupabase(run.user_id);
     const workspace = getWorkspace(run.user_id);
     try {
+      if (!run.started_at) {
+        let capacity = capacityByUser.get(run.user_id);
+        if (!capacity) {
+          const config = normalizeAgentConfig(workspace.settings?.agentConfig);
+          const timeZone = normalizeResearchConfig(workspace.settings?.researchConfig).timeZone;
+          const repository = createWorkspaceAgentRepository(run.user_id);
+          capacity = {
+            used: await countAgentRunsStartedToday(repository, timeZone),
+            limit: config.dailyRunLimit,
+            timeZone
+          };
+          capacityByUser.set(run.user_id, capacity);
+        }
+        if (capacity.used >= capacity.limit) {
+          outcomes.push({ runId: run.id, outcome: 'deferred_daily_cap' });
+          continue;
+        }
+        capacity.used++;
+        await createWorkspaceAgentRepository(run.user_id).updateRun(run.id, { started_at: now, updated_at: now });
+      }
       const result = await advanceAgentRunForUser(run.id, run.user_id, account, workspace);
       outcomes.push({ runId: run.id, task: result.task?.task_key || null, outcome: result.outcome });
     } catch (error) {
@@ -8602,12 +8633,15 @@ function hydrateSession(session, rawAuthCookie, rawUserCookie) {
 }
 
 export async function handleRequest(req, res) {
+  const devSourceMapOrigin = !isServerless && process.env.NODE_ENV !== 'production'
+    ? ' https://www.gstatic.com'
+    : '';
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self' https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://apis.google.com https://*.firebaseapp.com https://*.firebaseio.com; frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; base-uri 'none'; form-action 'self'"
+    `default-src 'self'; script-src 'self' https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://apis.google.com https://*.firebaseapp.com https://*.firebaseio.com${devSourceMapOrigin}; frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; base-uri 'none'; form-action 'self'`
   );
   const json = (value, status = 200) => { res.writeHead(status, jsonHeaders); res.end(JSON.stringify(value)); };
   const redirect = location => { res.writeHead(303, { Location: location }); res.end(); };
@@ -9231,7 +9265,7 @@ export async function handleRequest(req, res) {
       const agentConfig = normalizeAgentConfig(workspace.settings?.agentConfig);
       const tz = normalizeResearchConfig(workspace.settings?.researchConfig).timeZone;
       const today = localDateInZone(tz);
-      const runsToday = runs.filter(item => localDateInZone(tz, Date.parse(item.created_at || '')) === today).length;
+      const runsToday = runs.filter(item => item.started_at && localDateInZone(tz, Date.parse(item.started_at)) === today).length;
       const tasksByRunId = {};
       const recentIds = new Set(metrics.runSummaries.slice(0, 20).map(r => r.id));
       for (const t of tasks) {
@@ -9501,7 +9535,7 @@ export async function handleRequest(req, res) {
         await saveStore(session.userId, []);
 
         const agentConfig = normalizeAgentConfig(workspace.settings?.agentConfig);
-        const recentRuns = await repository.listRuns(100);
+        const recentRuns = await repository.listRuns(500);
         const candidateBusinessKey = String(business.website || business.name).trim().toLowerCase().slice(0, 512);
         if (!input.forceNew) {
           const activeDuplicate = recentRuns.find(item =>
@@ -9514,8 +9548,8 @@ export async function handleRequest(req, res) {
           }
         }
         if (agentConfig.pauseNewRuns) fail(409, 'New Agent Studio runs are paused in Settings.');
-        const today = localDateInZone(normalizeResearchConfig(workspace.settings?.researchConfig).timeZone);
-        const todaysRuns = recentRuns.filter(item => localDateInZone(normalizeResearchConfig(workspace.settings?.researchConfig).timeZone, Date.parse(item.created_at || '')) === today).length;
+        const timeZone = normalizeResearchConfig(workspace.settings?.researchConfig).timeZone;
+        const todaysRuns = recentRuns.filter(item => item.started_at && localDateInZone(timeZone, Date.parse(item.started_at)) === localDateInZone(timeZone)).length;
         if (todaysRuns >= agentConfig.dailyRunLimit) fail(429, `Agent Studio daily limit reached (${agentConfig.dailyRunLimit} runs). Change the limit in Settings → Research & Queue.`);
         business._researchMode = agentConfig.defaultMode;
         const { run, tasks } = planBusinessInvestigation({ userId: session.userId, business, maxAttempts: agentConfig.maxRetries });
@@ -9537,18 +9571,14 @@ export async function handleRequest(req, res) {
         const folderName = String(input.folder || '').trim();
         if (!folderName) fail(400, 'Choose a saved leads folder to investigate.');
         const includeCompleted = Boolean(input.includeCompleted);
-        const requestedLimit = Math.max(1, Math.min(50, Math.round(Number(input.limit) || 10)));
         const agentConfig = normalizeAgentConfig(workspace.settings?.agentConfig);
+        const requestedLimit = Math.max(1, Math.min(agentConfig.bulkInvestigationLimit, 100, Math.round(Number(input.limit) || agentConfig.bulkInvestigationLimit)));
         if (agentConfig.pauseNewRuns) fail(409, 'New Agent Studio runs are paused in Settings.');
 
         const tz = normalizeResearchConfig(workspace.settings?.researchConfig).timeZone;
-        const today = localDateInZone(tz);
-        const recentRuns = await repository.listRuns(100);
-        const todaysRuns = recentRuns.filter(item => localDateInZone(tz, Date.parse(item.created_at || '')) === today).length;
-        let remainingToday = Math.max(0, agentConfig.dailyRunLimit - todaysRuns);
-        if (remainingToday <= 0) {
-          fail(429, `Agent Studio daily limit reached (${agentConfig.dailyRunLimit} runs). Change the limit in Settings → Research & Queue.`);
-        }
+        const recentRuns = await repository.listRuns(500);
+        const todaysRuns = recentRuns.filter(item => item.started_at && localDateInZone(tz, Date.parse(item.started_at)) === localDateInZone(tz)).length;
+        const availableToday = Math.max(0, agentConfig.dailyRunLimit - todaysRuns);
 
         const folderLeads = workspace.leads.filter(lead => ((lead.folder || '').trim() || 'General / Manual') === folderName);
         if (!folderLeads.length) fail(404, `No saved leads found in folder "${folderName}".`);
@@ -9563,6 +9593,8 @@ export async function handleRequest(req, res) {
         }
 
         const createdRuns = [];
+        const createdTasks = [];
+        const createdActivities = [];
         let skippedNoWebsite = 0;
         let skippedDuplicate = 0;
         let skippedLimit = 0;
@@ -9589,7 +9621,7 @@ export async function handleRequest(req, res) {
             skippedDuplicate++;
             continue;
           }
-          if (createdRuns.length >= requestedLimit || remainingToday <= 0) {
+          if (createdRuns.length >= requestedLimit) {
             skippedLimit++;
             continue;
           }
@@ -9605,18 +9637,22 @@ export async function handleRequest(req, res) {
             sourceFolder: folderName,
             priorMemory: []
           };
-          await repository.createRun(run);
-          await repository.createTasks(tasks);
-          await repository.appendActivity(run.id, {
+          createdRuns.push(run);
+          createdTasks.push(...tasks);
+          createdActivities.push({
+            run_id: run.id,
             type: 'run_started',
             message: `Bulk investigation queued for ${business.name} from folder "${folderName}".`,
             created_at: run.created_at
           });
           seenIds.add(String(lead.id));
           seenKeys.add(businessKey);
-          createdRuns.push(run);
-          remainingToday--;
         }
+
+        await repository.createRuns(createdRuns);
+        await repository.createTasks(createdTasks);
+        await repository.appendActivities(createdActivities);
+        const deferred = Math.max(0, createdRuns.length - availableToday);
 
         return json({
           ok: true,
@@ -9625,7 +9661,9 @@ export async function handleRequest(req, res) {
           skippedNoWebsite,
           skippedDuplicate,
           skippedLimit,
-          remainingToday,
+          startedToday: Math.min(createdRuns.length, availableToday),
+          deferred,
+          remainingToday: Math.max(0, availableToday - createdRuns.length),
           runs: createdRuns
         }, 201);
       }
@@ -9689,6 +9727,15 @@ export async function handleRequest(req, res) {
       }
       if (input.action === 'advance' || input.action === 'retry_now') {
         if (!resolveGeminiApiKey().configured) fail(503, 'Set CUSTOM_GEMINI_API_KEY or GEMINI_API_KEY in Settings > Secrets to advance agent tasks.');
+        if (!run.started_at) {
+          const config = normalizeAgentConfig(workspace.settings?.agentConfig);
+          const timeZone = normalizeResearchConfig(workspace.settings?.researchConfig).timeZone;
+          const runsToday = await countAgentRunsStartedToday(repository, timeZone);
+          if (runsToday >= config.dailyRunLimit) {
+            return json({ ok: true, run, outcome: 'deferred_daily_cap', dailyRunLimit: config.dailyRunLimit });
+          }
+          await repository.updateRun(runId, { started_at: new Date().toISOString(), updated_at: new Date().toISOString() });
+        }
         const forceDue = input.action === 'retry_now' || Boolean(input.forceRetry);
         const result = await advanceAgentRunForUser(runId, session.userId, account, workspace, { forceDue });
         return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome });

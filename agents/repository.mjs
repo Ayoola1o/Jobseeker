@@ -7,12 +7,16 @@ export function createAgentRepository({ userId, rows, claimTask }) {
       const [created] = await rows('agent_runs', {}, 'POST', run);
       return created || run;
     },
+    async createRuns(runs) {
+      if (!Array.isArray(runs) || !runs.length) return [];
+      return rows('agent_runs', {}, 'POST', runs, 'return=representation');
+    },
     async getRun(runId) {
       const [run] = await rows('agent_runs', { ...owner, id: `eq.${runId}`, limit: '1' });
       return run || null;
     },
     async listRuns(limit = 50) {
-      return rows('agent_runs', { ...owner, order: 'created_at.desc', limit: String(Math.max(1, Math.min(100, limit))) });
+      return rows('agent_runs', { ...owner, order: 'created_at.desc', limit: String(Math.max(1, Math.min(500, limit))) });
     },
     async updateRun(runId, patch) {
       const [updated] = await rows('agent_runs', { ...owner, id: `eq.${runId}` }, 'PATCH', patch);
@@ -48,6 +52,19 @@ export function createAgentRepository({ userId, rows, claimTask }) {
         details: activity.details || {}
       });
       return created || null;
+    },
+    async appendActivities(activities) {
+      if (!Array.isArray(activities) || !activities.length) return [];
+      return rows('agent_activity', {}, 'POST', activities.map(activity => {
+        const { type, ...fields } = activity;
+        return {
+          ...fields,
+          run_id: activity.run_id,
+          user_id: userId,
+          event_type: type || 'note',
+          details: activity.details || {}
+        };
+      }), 'return=minimal');
     },
     async listActivity(runId, limit = 200) {
       return rows('agent_activity', { ...owner, run_id: `eq.${runId}`, order: 'created_at.asc', limit: String(limit) });
