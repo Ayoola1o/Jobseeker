@@ -11,6 +11,7 @@ import { SIMULATION_SCENARIOS, runAllPipelineSimulations, runPipelineSimulation 
 import { crawlBusinessWebsite } from '../agents/crawlee-site-crawler.mjs';
 import { resolveSenderIdentity, applySenderIdentityToText, applySenderIdentityToDraft } from '../public/sender-identity.mjs';
 import { writeAgentRunCsv } from '../public/csv.mjs';
+import { EMBEDDING_MODEL, cosineSimilarity, buildLeadEmbeddingText, rankLeadsBySemanticMatch } from '../agents/semantic-match.mjs';
 
 function memoryRepository(run, initialTasks) {
   const tasks = structuredClone(initialTasks);
@@ -529,7 +530,75 @@ test('writeAgentRunCsv exports summary, steps, opportunities, email, and activit
   assert.ok(csv.includes('Apex Digital Studio'));
 });
 
+test('semantic lead matcher ranks text and multimodal queries via cosine similarity and caches lead embeddings', async () => {
+  assert.equal(EMBEDDING_MODEL, 'gemini-embedding-2');
+  assert.equal(Math.round(cosineSimilarity([1, 0, 0], [1, 0, 0]) * 100), 100);
+  assert.equal(cosineSimilarity([1, 0], [0, 1]), 0);
+  assert.equal(cosineSimilarity([], [1]), 0);
 
+  const summary = buildLeadEmbeddingText({
+    id: 'lead-a',
+    name: 'Glow Skin Co',
+    industry: 'Skincare',
+    city: 'Austin',
+    platform: 'Shopify',
+    tagNames: ['High Priority'],
+    auditReport: { overallScore: 54 }
+  });
+  assert.match(summary, /Glow Skin Co/);
+  assert.match(summary, /Shopify/);
+  assert.match(summary, /High Priority/);
+  assert.match(summary, /54\/100/);
 
+  await assert.rejects(() => rankLeadsBySemanticMatch({ query: '   ', leads: [{ id: '1', name: 'A' }] }), /Enter a search description/);
 
+  const calls = [];
+  const fakeClient = {
+    models: {
+      async embedContent({ model, contents }) {
+        calls.push({ model, content: contents[0] });
+        const input = contents[0];
+        if (typeof input === 'object' && input.parts) {
+          // Multimodal query vector favors skincare/ecommerce
+          return { embeddings: [{ values: [0.95, 0.25, 0.05] }] };
+        }
+        const text = String(input || '');
+        if (/Glow Skin/i.test(text)) return { embeddings: [{ values: [0.92, 0.3, 0.05] }] };
+        if (/Peak Dental/i.test(text)) return { embeddings: [{ values: [0.05, 0.1, 0.98] }] };
+        return { embeddings: [{ values: [0.6, 0.6, 0.2] }] };
+      }
+    }
+  };
 
+  const leads = [
+    { id: 'sem-1', name: 'Peak Dental Studio', industry: 'Dentist', city: 'Dallas' },
+    { id: 'sem-2', name: 'Glow Skin Co', industry: 'Skincare Ecommerce', platform: 'Shopify', city: 'Austin' },
+    { id: 'sem-3', name: 'Urban Boutique', industry: 'Retail', city: 'Miami' }
+  ];
+  const png1px = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=';
+  const first = await rankLeadsBySemanticMatch({
+    query: 'Shopify skincare brand',
+    imageDataUrl: png1px,
+    leads,
+    embedClient: fakeClient
+  });
+
+  assert.equal(first.model, 'gemini-embedding-2');
+  assert.equal(first.totalCompared, 3);
+  assert.equal(first.matches[0].id, 'sem-2');
+  assert.equal(first.matches[2].id, 'sem-1');
+  assert.ok(first.matches[0].scorePct > first.matches[2].scorePct);
+  assert.ok(calls.every(c => c.model === 'gemini-embedding-2'));
+  assert.ok(calls[0].content.parts.some(p => p.inlineData?.mimeType === 'image/png'));
+
+  const callsAfterFirst = calls.length;
+  const second = await rankLeadsBySemanticMatch({
+    query: 'Shopify skincare brand',
+    imageDataUrl: png1px,
+    leads,
+    embedClient: fakeClient
+  });
+  assert.equal(second.cachedCount, 3);
+  // Only the query vector should be re-embedded on second run
+  assert.equal(calls.length - callsAfterFirst, 1);
+});

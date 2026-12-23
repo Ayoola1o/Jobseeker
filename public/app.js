@@ -150,6 +150,9 @@ let results = [];
 let resultsPage = 1;
 let leadsPage = 1;
 let selectedLeadFolder = '';
+let smartMatchScoresById = new Map();
+let smartMatchQueryLabel = '';
+let smartMatchMeta = null;
 let activeSearchFolder = '';
 let folderPopoverOpen = false;
 let folderSearchQuery = '';
@@ -7411,16 +7414,270 @@ function openTagManagerModal() {
   show('Manage Custom Tags', modal);
 }
 
-function getFilteredLeads() {
+function clearSmartMatch(rerender = true) {
+  smartMatchScoresById = new Map();
+  smartMatchQueryLabel = '';
+  smartMatchMeta = null;
+  leadsPage = 1;
+  if (rerender) renderLeads();
+}
+
+function buildSimilarLeadQuery(lead = {}) {
+  const parts = [];
+  if (lead.industry) parts.push(`${lead.industry} business`);
+  if (lead.platform && lead.platform !== 'Custom / Website') parts.push(`using ${lead.platform}`);
+  if (lead.city) parts.push(`near ${lead.city}`);
+  if (lead.aboutSummary || lead.about) {
+    parts.push(String(lead.aboutSummary || lead.about).replace(/\s+/g, ' ').trim().slice(0, 180));
+  }
+  return parts.join(', ') || lead.name || '';
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Could not read the selected file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function openSmartMatchModal(prefillQuery = '') {
+  if (!leads.length) {
+    report('Save at least one business lead before running Smart Match.', true);
+    return;
+  }
+
+  let imageDataUrl = '';
+  let imageName = '';
+  let audioDataUrl = '';
+  let audioName = '';
+
+  const modal = create('div', '', 'smart-match-modal');
+  const intro = create(
+    'p',
+    'Describe your ideal lead in plain English, or attach a reference image or audio clip to rank saved businesses by semantic similarity.',
+    'small muted'
+  );
+
+  const queryLabel = create('label', 'What kind of business are you looking for?', 'smart-match-label');
+  const queryInput = create('textarea', '', 'smart-match-textarea');
+  queryInput.rows = 3;
+  queryInput.maxLength = 1000;
+  queryInput.placeholder = 'e.g., Shopify skincare brands with slow mobile sites that could use CRO or redesign help';
+  queryInput.value = prefillQuery || (smartMatchQueryLabel && !smartMatchQueryLabel.includes('attachment') ? smartMatchQueryLabel : '');
+  queryLabel.append(queryInput);
+
+  const mediaGrid = create('div', '', 'smart-match-media-grid');
+
+  // Image attachment picker
+  const imgCard = create('div', '', 'smart-match-media-card');
+  const imgHead = create('div', '', 'smart-match-media-head');
+  imgHead.append(iconEl('image', 15), create('strong', 'Reference image (optional)'));
+  const imgHint = create('small', 'PNG, JPG, WebP, or GIF up to 4 MB', 'muted');
+  const imgInput = create('input');
+  imgInput.type = 'file';
+  imgInput.accept = 'image/png,image/jpeg,image/webp,image/gif';
+  imgInput.hidden = true;
+  const imgPreview = create('div', '', 'smart-match-media-preview');
+  imgPreview.hidden = true;
+  const imgPickBtn = btnWithIcon('image', 'Choose image', () => imgInput.click(), 'btn-soft');
+  const syncImgPreview = () => {
+    if (!imageDataUrl) {
+      imgPreview.hidden = true;
+      imgPreview.replaceChildren();
+      imgPickBtn.hidden = false;
+      return;
+    }
+    imgPickBtn.hidden = true;
+    imgPreview.hidden = false;
+    const thumb = create('img', '', 'smart-match-img-thumb');
+    thumb.src = imageDataUrl;
+    thumb.alt = imageName || 'Reference image';
+    const meta = create('span', imageName || 'Attached image', 'smart-match-file-name');
+    const rm = create('button', '', 'lead-icon-btn danger');
+    rm.type = 'button';
+    rm.title = 'Remove image';
+    rm.setAttribute('aria-label', 'Remove image');
+    rm.append(iconEl('x', 13));
+    rm.onclick = () => {
+      imageDataUrl = '';
+      imageName = '';
+      imgInput.value = '';
+      syncImgPreview();
+    };
+    imgPreview.replaceChildren(thumb, meta, rm);
+  };
+  imgInput.onchange = async () => {
+    const file = imgInput.files?.[0];
+    if (!file) return;
+    if (file.size > 4 * 1024 * 1024) {
+      errBox.textContent = 'Reference image must be under 4 MB.';
+      errBox.hidden = false;
+      imgInput.value = '';
+      return;
+    }
+    try {
+      imageDataUrl = await readFileAsDataUrl(file);
+      imageName = file.name;
+      errBox.hidden = true;
+      syncImgPreview();
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.hidden = false;
+    }
+  };
+  imgCard.append(imgHead, imgHint, imgPickBtn, imgPreview, imgInput);
+
+  // Audio attachment picker
+  const audCard = create('div', '', 'smart-match-media-card');
+  const audHead = create('div', '', 'smart-match-media-head');
+  audHead.append(iconEl('mic', 15), create('strong', 'Reference audio (optional)'));
+  const audHint = create('small', 'MP3, WAV, OGG, WebM, or M4A up to 4 MB', 'muted');
+  const audInput = create('input');
+  audInput.type = 'file';
+  audInput.accept = 'audio/mpeg,audio/mp3,audio/wav,audio/ogg,audio/webm,audio/mp4,audio/m4a';
+  audInput.hidden = true;
+  const audPreview = create('div', '', 'smart-match-media-preview');
+  audPreview.hidden = true;
+  const audPickBtn = btnWithIcon('mic', 'Choose audio', () => audInput.click(), 'btn-soft');
+  const syncAudPreview = () => {
+    if (!audioDataUrl) {
+      audPreview.hidden = true;
+      audPreview.replaceChildren();
+      audPickBtn.hidden = false;
+      return;
+    }
+    audPickBtn.hidden = true;
+    audPreview.hidden = false;
+    const meta = create('span', audioName || 'Attached audio', 'smart-match-file-name');
+    const rm = create('button', '', 'lead-icon-btn danger');
+    rm.type = 'button';
+    rm.title = 'Remove audio';
+    rm.setAttribute('aria-label', 'Remove audio');
+    rm.append(iconEl('x', 13));
+    rm.onclick = () => {
+      audioDataUrl = '';
+      audioName = '';
+      audInput.value = '';
+      syncAudPreview();
+    };
+    audPreview.replaceChildren(iconEl('mic', 14), meta, rm);
+  };
+  audInput.onchange = async () => {
+    const file = audInput.files?.[0];
+    if (!file) return;
+    if (file.size > 4 * 1024 * 1024) {
+      errBox.textContent = 'Reference audio clip must be under 4 MB.';
+      errBox.hidden = false;
+      audInput.value = '';
+      return;
+    }
+    try {
+      audioDataUrl = await readFileAsDataUrl(file);
+      audioName = file.name;
+      errBox.hidden = true;
+      syncAudPreview();
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.hidden = false;
+    }
+  };
+  audCard.append(audHead, audHint, audPickBtn, audPreview, audInput);
+  mediaGrid.append(imgCard, audCard);
+
+  const hasActiveSubset = Boolean(
+    selectedLeadFolder ||
+    $('#filter-query')?.value ||
+    $('#filter-status')?.value ||
+    $('#filter-opportunity')?.value ||
+    $('#filter-platform')?.value ||
+    $('#filter-tag')?.value
+  );
+  const scopeLabel = create('label', '', 'smart-match-scope');
+  const scopeCheck = create('input');
+  scopeCheck.type = 'checkbox';
+  scopeCheck.checked = hasActiveSubset;
+  const scopedLeads = () => getFilteredLeadsWithoutSmartMatch();
+  scopeLabel.append(
+    scopeCheck,
+    document.createTextNode(hasActiveSubset
+      ? `Only search currently filtered leads (${scopedLeads().length} of ${leads.length})`
+      : `Limit to current folder/filter (${leads.length} saved leads)`)
+  );
+
+  const errBox = create('div', '', 'smart-match-error');
+  errBox.hidden = true;
+
+  const foot = create('div', '', 'smart-match-footer');
+  const cancelBtn = button('Cancel', () => dialog.close(), 'btn-soft');
+  const clearBtn = smartMatchScoresById.size
+    ? button('Clear current match', () => { clearSmartMatch(); dialog.close(); }, 'danger')
+    : null;
+  const runBtn = btnWithIcon('sparkles', 'Run Smart Match', async () => {
+    const query = queryInput.value.trim();
+    if (!query && !imageDataUrl && !audioDataUrl) {
+      errBox.textContent = 'Enter a description, or attach an image or audio clip to match leads.';
+      errBox.hidden = false;
+      return;
+    }
+    errBox.hidden = true;
+    runBtn.disabled = true;
+    runBtn.replaceChildren(iconEl('sparkles', 15), document.createTextNode('Matching…'));
+    try {
+      const targetPool = scopeCheck.checked ? scopedLeads() : leads;
+      const leadIds = targetPool.map(l => l.id).filter(Boolean);
+      const data = await api('/api/leads/semantic-match', {
+        query,
+        imageDataUrl,
+        audioDataUrl,
+        leadIds,
+        topK: 80
+      });
+      const matches = Array.isArray(data?.matches) ? data.matches : [];
+      smartMatchScoresById = new Map(matches.map(m => [String(m.id), m]));
+      const labelParts = [];
+      if (query) labelParts.push(query.length > 52 ? `${query.slice(0, 52)}…` : query);
+      if (imageDataUrl) labelParts.push('image attachment');
+      if (audioDataUrl) labelParts.push('audio attachment');
+      smartMatchQueryLabel = labelParts.join(' + ') || 'Smart Match';
+      smartMatchMeta = {
+        model: data?.model || 'gemini-embedding-2',
+        totalCompared: Number(data?.totalCompared) || matches.length,
+        cachedCount: Number(data?.cachedCount) || 0
+      };
+      leadsPage = 1;
+      dialog.close();
+      renderLeads();
+      report(`Ranked ${matches.length} lead${matches.length === 1 ? '' : 's'} using ${smartMatchMeta.model} (${smartMatchMeta.totalCompared} compared).`);
+    } catch (err) {
+      errBox.textContent = err.message || 'Smart Match failed.';
+      errBox.hidden = false;
+      report(err.message || 'Smart Match failed.', true);
+    } finally {
+      runBtn.disabled = false;
+      runBtn.replaceChildren(iconEl('sparkles', 15), document.createTextNode('Run Smart Match'));
+    }
+  });
+  if (clearBtn) foot.append(clearBtn);
+  const footRight = create('div', '', 'actions');
+  footRight.append(cancelBtn, runBtn);
+  foot.append(footRight);
+
+  modal.append(intro, queryLabel, mediaGrid, scopeLabel, errBox, foot);
+  show('Smart Search & Match', modal);
+  requestAnimationFrame(() => queryInput.focus());
+}
+
+function getFilteredLeadsWithoutSmartMatch() {
   const query = norm($('#filter-query')?.value || $('#global-search')?.value);
   const statusFilter = $('#filter-status')?.value || '';
   const oppFilter = $('#filter-opportunity')?.value || '';
   const platformFilter = $('#filter-platform')?.value || '';
   const tagFilter = $('#filter-tag')?.value || '';
-  const sortOrder = $('#filter-sort')?.value || 'recent';
   const tags = getCustomTags();
 
-  const filtered = leads.filter(lead => {
+  return leads.filter(lead => {
     const folderLabel = (lead.folder || '').trim() || 'General / Manual';
     if (selectedLeadFolder && folderLabel !== selectedLeadFolder) return false;
     const status = leadStatus(lead);
@@ -7434,6 +7691,18 @@ function getFilteredLeads() {
       .join(' ');
     return haystack.includes(query);
   });
+}
+
+function getFilteredLeads() {
+  const sortOrder = $('#filter-sort')?.value || 'recent';
+  let filtered = getFilteredLeadsWithoutSmartMatch();
+
+  if (smartMatchScoresById.size > 0) {
+    filtered = filtered
+      .filter(lead => smartMatchScoresById.has(String(lead.id)))
+      .sort((a, b) => (smartMatchScoresById.get(String(b.id))?.similarity ?? -1) - (smartMatchScoresById.get(String(a.id))?.similarity ?? -1));
+    return filtered;
+  }
 
   if (sortOrder === 'name') {
     filtered.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
@@ -7897,13 +8166,27 @@ function renderLeads() {
   if (summary) {
     if (!leads.length) {
       summary.textContent = 'No saved leads yet.';
-    } else if (selectedLeadFolder) {
-      const metaBar = create('div', '', 'table-meta-bar');
-      metaBar.append(create('span', `Folder "${selectedLeadFolder}" · Showing ${filtered.length} lead${filtered.length === 1 ? '' : 's'} — click any business row to open its full dossier.`));
+    } else if (smartMatchScoresById.size > 0) {
+      const metaBar = create('div', '', 'table-meta-bar smart-match-bar');
+      const label = create('div', '', 'smart-match-summary-text');
+      label.append(
+        create('span', 'Smart Match', 'pill smart-match-badge'),
+        create('span', `“${smartMatchQueryLabel}” · ${filtered.length} ranked match${filtered.length === 1 ? '' : 'es'}`)
+      );
       const metaActs = create('div', '', 'actions');
       metaActs.append(
-        btnWithIcon('sparkles', 'Research this folder', () => openFolderResearchModal(selectedLeadFolder)),
-        button('Show All Folders', () => { selectedLeadFolder = ''; leadsPage = 1; renderLeads(); }, true),
+        btnWithIcon('sparkles', 'Refine Match', () => openSmartMatchModal(), 'btn-soft', 14),
+        button('Clear Match', () => clearSmartMatch(), true)
+      );
+      metaBar.append(label, metaActs);
+      summary.replaceChildren(metaBar);
+    } else if (selectedLeadFolder) {
+      const metaBar = create('div', '', 'table-meta-bar');
+      metaBar.append(create('span', `Folder “${selectedLeadFolder}” · ${filtered.length} lead${filtered.length === 1 ? '' : 's'} — select a business to open its full dossier.`));
+      const metaActs = create('div', '', 'actions');
+      metaActs.append(
+        btnWithIcon('sparkles', 'Research folder', () => openFolderResearchModal(selectedLeadFolder), '', 14),
+        button('All Folders', () => { selectedLeadFolder = ''; leadsPage = 1; renderLeads(); }, true),
         button('Delete Folder', () => {
           const toDelete = selectedLeadFolder;
           const before = leads.length;
@@ -7918,7 +8201,9 @@ function renderLeads() {
       metaBar.append(metaActs);
       summary.replaceChildren(metaBar);
     } else {
-      summary.textContent = `Showing ${filtered.length} of ${leads.length} saved lead${leads.length === 1 ? '' : 's'} — click any business row to open its full dossier.`;
+      const metaBar = create('div', '', 'table-meta-bar');
+      metaBar.append(create('span', `Showing ${filtered.length} of ${leads.length} saved lead${leads.length === 1 ? '' : 's'} — select any business to open its dossier.`));
+      summary.replaceChildren(metaBar);
     }
   }
 
@@ -7926,7 +8211,7 @@ function renderLeads() {
   if (!filtered.length) {
     if (leadsPaginationEl) leadsPaginationEl.hidden = true;
     $('#lead-list').replaceChildren(empty('bookmark', leads.length ? 'No matching leads' : 'No leads yet',
-      leads.length ? 'Try clearing or changing your search and status filters.' : 'Save a business from Find Businesses or add a contact manually.'));
+      leads.length ? 'Try clearing or changing your search, tags, or status filters.' : 'Save a business from Find Businesses or add a contact manually.'));
     return;
   }
 
@@ -7935,12 +8220,7 @@ function renderLeads() {
   if (leadsPage < 1) leadsPage = 1;
   const pageLeads = filtered.slice((leadsPage - 1) * pageSize, leadsPage * pageSize);
 
-  const wrap = create('div', '', 'data-table-wrap');
-  const table = create('table', '', 'data-table');
-  const thead = create('thead');
-  thead.innerHTML = '<tr><th>Business</th><th>Industry &amp; Ranking</th><th>Status</th><th>Performance &amp; Platform</th><th>Actions</th></tr>';
-  const tbody = create('tbody');
-  const mobCards = create('div', '', 'mob-lead-cards');
+  const listEl = create('div', '', 'leads-clean-list');
 
   for (const lead of pageLeads) {
     const status = leadStatus(lead);
@@ -7948,147 +8228,138 @@ function renderLeads() {
     const sig = lead.signals || {};
     const perfScore = lead.website ? getLeadPerformanceScore(lead) : null;
     const scoreClass = perfScore !== null ? (perfScore < 60 ? 'pill warn' : perfScore < 78 ? 'pill wait' : 'pill') : '';
+    const matchInfo = smartMatchScoresById.get(String(lead.id));
 
-    // Desktop table row
-    const tr = create('tr', '', 'clickable-row');
-    tr.onclick = () => openBusinessPage(lead);
+    const row = create('article', '', 'lead-row-card' + (matchInfo ? ' is-matched' : ''));
+    row.tabIndex = 0;
+    row.setAttribute('role', 'button');
+    row.setAttribute('aria-label', `Open dossier for ${lead.name}`);
+    row.onclick = () => openBusinessPage(lead);
+    row.onkeydown = e => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openBusinessPage(lead);
+      }
+    };
 
-    const tdBiz = create('td');
-    const bizBox = create('div', '', 'cell-biz');
-    const bizText = create('div');
-    bizText.append(
-      create('strong', lead.name),
-      create('small', [lead.city, lead.email || 'No email', lead.phone].filter(Boolean).join(' · ')),
-      buildLeadTagsBar(lead)
-    );
-    bizBox.append(makeAvatar(lead), bizText);
-    tdBiz.append(bizBox);
+    // Column 1: Business identity, contact metadata, folder, and custom tags
+    const mainCol = create('div', '', 'lead-row-main');
+    const bizText = create('div', '', 'lead-row-identity');
+    const nameLine = create('div', '', 'lead-row-title-line');
+    nameLine.append(create('strong', lead.name, 'lead-row-name'));
+    if (lead.industry) {
+      nameLine.append(create('span', lead.industry, 'lead-row-industry'));
+    }
+    const contactParts = [lead.city, lead.email || 'No email', lead.phone].filter(Boolean);
+    const contactLine = create('div', contactParts.join(' · '), 'lead-row-sub');
 
-    const tdInd = create('td');
-    tdInd.append(create('div', lead.industry || '—'));
-    const rankRow = create('div', '', 'actions');
-    rankRow.style.marginTop = '4px';
+    const tagRow = create('div', '', 'lead-row-meta-tags');
+    const tagsBar = buildLeadTagsBar(lead);
+    if (lead.folder && !selectedLeadFolder) {
+      const fPill = create('span', '', 'lead-folder-tag');
+      fPill.append(iconEl('folder', 11), document.createTextNode(lead.folder));
+      tagRow.append(fPill);
+    }
+    if (tagsBar && tagsBar.childNodes.length) {
+      tagRow.append(tagsBar);
+    }
+    bizText.append(nameLine, contactLine);
+    if (tagRow.childNodes.length) bizText.append(tagRow);
+    mainCol.append(makeAvatar(lead), bizText);
+
+    // Column 2: Compact signal chips (Match %, Score, Status, Rank, Performance, Platform, Verification)
+    const signalCol = create('div', '', 'lead-row-signals');
+    if (matchInfo) {
+      const matchTone = matchInfo.scorePct >= 75 ? 'pill smart-match-badge strong' : 'pill smart-match-badge';
+      const matchPill = create('span', '', matchTone);
+      matchPill.append(iconEl('sparkles', 11), document.createTextNode(`${matchInfo.scorePct}% Match`));
+      signalCol.append(matchPill);
+    }
+
+    const { pill: aiScorePill, scoreObj } = makeLeadScorePill(lead);
+    signalCol.append(aiScorePill, create('span', status, statusPillClass(status)));
+
     if (lead.searchRank) {
       const rankTone = lead.searchRank >= 21 ? 'pill warn' : lead.searchRank >= 11 ? 'pill wait' : 'pill neutral';
-      rankRow.append(create('span', `Rank #${lead.searchRank}`, rankTone));
+      signalCol.append(create('span', `Rank #${lead.searchRank}`, rankTone));
     }
     if (lead.rating) {
       const rNum = parseFloat(lead.rating);
-      rankRow.append(create('span', `★ ${lead.rating}`, (!Number.isNaN(rNum) && rNum < 4.2) ? 'pill wait' : 'pill neutral'));
-    }
-    if (rankRow.childNodes.length) tdInd.append(rankRow);
-
-    const tdStatus = create('td');
-    const stGroup = create('div', '', 'actions');
-    const { pill: aiScorePill, scoreObj } = makeLeadScorePill(lead);
-    stGroup.append(aiScorePill, create('span', status, statusPillClass(status)));
-    if (scoreObj.intent.surgeLevel !== 'Baseline') {
-      stGroup.append(create('span', scoreObj.intent.signals[0]?.label || scoreObj.intent.surgeLevel, 'intent-pill'));
-    }
-    if (lead.emailStatus === 'verified_active') stGroup.append(create('span', 'Reply-Verified', 'verify-pill verified'));
-    else if (lead.mxValid || lead.emailStatus === 'mx_valid') stGroup.append(create('span', 'MX Valid', 'verify-pill verified'));
-    else if (lead.emailStatus === 'bounced' || lead.classification === 'bounced') stGroup.append(create('span', 'Bounced', 'verify-pill bounced'));
-    if (lead.jobChangeAlert) stGroup.append(create('span', 'Job Change Alert', 'verify-pill bounced'));
-    if (lead.aiBrief) {
-      const aiPill = create('span', '', 'pill');
-      aiPill.append(iconEl('sparkles', 12), document.createTextNode('AI Pitch'));
-      stGroup.append(aiPill);
-    }
-    tdStatus.append(stGroup);
-
-    const tdPlat = create('td');
-    const platWrap = create('div', '', 'actions');
-
-    if (lead.platform && lead.platform !== 'Custom / Website') platWrap.append(create('span', lead.platform, 'pill neutral'));
-    else if (!lead.website) platWrap.append(create('span', 'No Website', 'pill warn'));
-    else platWrap.append(create('span', (lead.source || '').includes('bing') ? 'Bing Maps' : 'Website', 'small'));
-
-    if (lead.website && (activeModules.has('web_tech') || activeModules.has('ecommerce_cro') || activeModules.has('seo_local'))) {
-      const labelPrefix = lead.auditReport ? 'Audit' : 'Est.';
-      platWrap.append(create('span', `${labelPrefix} ${perfScore}/100`, scoreClass));
-      if (activeModules.has('web_tech') && lead.auditReport?.ttfbMs > 800) {
-        platWrap.append(create('span', `Slow ${lead.auditReport.ttfbMs}ms`, 'pill warn'));
-      }
-    }
-    if (activeModules.has('ads_funnel') && lead.website) {
-      if (sig.hasAnalytics === false) platWrap.append(create('span', 'No Ad Pixels', 'pill warn'));
-      if (sig.hasBookingOrForm === false) platWrap.append(create('span', 'No Lead Form', 'pill wait'));
-    }
-    if (activeModules.has('social_brand') && !hasLinkedSocials(lead)) {
-      platWrap.append(create('span', 'No Socials', 'pill wait'));
-    }
-    if (activeModules.has('ecommerce_cro') && (lead.platform === 'Shopify' || lead.platform === 'WooCommerce') && !sig.hasReviewsApp) {
-      platWrap.append(create('span', 'No Review App', 'pill wait'));
-    }
-    if (lead.folder && !selectedLeadFolder) {
-      const fPill = create('span', '', 'pill neutral');
-      fPill.append(iconEl('folder', 11), document.createTextNode(lead.folder));
-      platWrap.append(fPill);
-    }
-    tdPlat.append(platWrap);
-
-    const tdAct = create('td');
-    const actGroup = create('div', '', 'actions');
-    actGroup.onclick = e => e.stopPropagation();
-    actGroup.append(
-      button('View', () => openBusinessPage(lead), 'btn-soft'),
-      button('Agent Studio', event => sendToAgentStudio(lead, event.currentTarget), true),
-      button('Email', () => compose(lead)),
-      button('Call', () => openColdCallCockpit(lead), 'btn-soft'),
-      button('Edit', () => editLead(lead), true),
-      button('Delete', () => deleteLead(lead), 'danger')
-    );
-    tdAct.append(actGroup);
-
-    tr.append(tdBiz, tdInd, tdStatus, tdPlat, tdAct);
-    tbody.append(tr);
-
-    // Mobile Lead Card (Screen 1)
-    const mCard = create('article', '', 'mob-lead-card');
-    mCard.onclick = () => openBusinessPage(lead);
-    const mHead = create('div', '', 'mob-lead-head');
-    const mMeta = create('div', '', 'mob-lead-meta');
-    mMeta.append(
-      create('strong', lead.name),
-      create('small', [lead.industry, lead.city, lead.email || 'No email'].filter(Boolean).join(' · '))
-    );
-    mHead.append(makeAvatar(lead), mMeta);
-
-    const mPills = create('div', '', 'mob-lead-pills');
-    if (lead.searchRank) {
-      mPills.append(create('span', `Rank #${lead.searchRank}`, lead.searchRank >= 21 ? 'pill warn' : lead.searchRank >= 11 ? 'pill wait' : 'pill neutral'));
-    }
-    if (lead.website) {
-      mPills.append(create('span', `${lead.auditReport ? 'Audit' : 'Est.'} ${perfScore}/100`, scoreClass));
-    } else {
-      mPills.append(create('span', 'No Website', 'pill warn'));
+      signalCol.append(create('span', `★ ${lead.rating}`, (!Number.isNaN(rNum) && rNum < 4.2) ? 'pill wait' : 'pill neutral'));
     }
     if (lead.platform && lead.platform !== 'Custom / Website') {
-      mPills.append(create('span', lead.platform, lead.platform === 'Shopify' ? 'pill' : 'pill neutral'));
+      signalCol.append(create('span', lead.platform, 'pill neutral'));
+    } else if (!lead.website) {
+      signalCol.append(create('span', 'No Website', 'pill warn'));
     }
-    if (lead.auditReport?.ttfbMs > 800) {
-      mPills.append(create('span', `Slow ${lead.auditReport.ttfbMs}ms`, 'pill wait'));
+    if (lead.website && (activeModules.has('web_tech') || activeModules.has('ecommerce_cro') || activeModules.has('seo_local'))) {
+      const labelPrefix = lead.auditReport ? 'Audit' : 'Est.';
+      signalCol.append(create('span', `${labelPrefix} ${perfScore}/100`, scoreClass));
+      if (activeModules.has('web_tech') && lead.auditReport?.ttfbMs > 800) {
+        signalCol.append(create('span', `Slow ${lead.auditReport.ttfbMs}ms`, 'pill warn'));
+      }
     }
+    if (scoreObj.intent.surgeLevel !== 'Baseline') {
+      signalCol.append(create('span', scoreObj.intent.signals[0]?.label || scoreObj.intent.surgeLevel, 'intent-pill'));
+    }
+    if (lead.emailStatus === 'verified_active') signalCol.append(create('span', 'Reply-Verified', 'verify-pill verified'));
+    else if (lead.mxValid || lead.emailStatus === 'mx_valid') signalCol.append(create('span', 'MX Valid', 'verify-pill verified'));
+    else if (lead.emailStatus === 'bounced' || lead.classification === 'bounced') signalCol.append(create('span', 'Bounced', 'verify-pill bounced'));
+    if (lead.jobChangeAlert) signalCol.append(create('span', 'Job Change Alert', 'verify-pill bounced'));
     if (lead.aiBrief) {
-      mPills.append(create('span', 'AI Pitch', 'pill'));
-    } else if (status !== 'New') {
-      mPills.append(create('span', status, statusPillClass(status)));
+      const aiPill = create('span', '', 'pill');
+      aiPill.append(iconEl('sparkles', 11), document.createTextNode('AI Pitch'));
+      signalCol.append(aiPill);
+    }
+    if (activeModules.has('ads_funnel') && lead.website) {
+      if (sig.hasAnalytics === false) signalCol.append(create('span', 'No Ad Pixels', 'pill warn'));
+      if (sig.hasBookingOrForm === false) signalCol.append(create('span', 'No Lead Form', 'pill wait'));
+    }
+    if (activeModules.has('social_brand') && !hasLinkedSocials(lead)) {
+      signalCol.append(create('span', 'No Socials', 'pill wait'));
+    }
+    if (activeModules.has('ecommerce_cro') && (lead.platform === 'Shopify' || lead.platform === 'WooCommerce') && !sig.hasReviewsApp) {
+      signalCol.append(create('span', 'No Review App', 'pill wait'));
     }
 
-    const mActs = create('div', '', 'mob-lead-actions');
-    mActs.onclick = e => e.stopPropagation();
-    mActs.append(
-      button('Open Dossier', () => openBusinessPage(lead), 'btn-soft'),
-      button('Agent Studio', event => sendToAgentStudio(lead, event.currentTarget), true),
-      button('Email', () => compose(lead))
+    // Column 3: Compact, non-overflowing action cluster
+    const actCol = create('div', '', 'lead-row-actions');
+    actCol.onclick = e => e.stopPropagation();
+
+    const primaryActs = create('div', '', 'lead-row-primary-acts');
+    primaryActs.append(
+      btnWithIcon('mail', 'Email', () => compose(lead), 'lead-act-btn', 14),
+      btnWithIcon('eye', 'View', () => openBusinessPage(lead), 'btn-soft lead-act-btn', 14)
     );
-    const mTags = buildLeadTagsBar(lead);
-    mCard.append(mHead, mPills, mTags, mActs);
-    mobCards.append(mCard);
+
+    const secondaryActs = create('div', '', 'lead-row-secondary-acts');
+    const studioBtn = btnWithIcon('sparkles', 'Studio', event => sendToAgentStudio(lead, event.currentTarget), 'secondary lead-act-btn-sm', 13);
+    studioBtn.title = 'Investigate in Agent Studio';
+
+    const makeIconBtn = (iconName, label, handler, extraClass = '') => {
+      const b = create('button', '', `lead-icon-btn ${extraClass}`.trim());
+      b.type = 'button';
+      b.title = label;
+      b.setAttribute('aria-label', `${label} ${lead.name}`);
+      b.append(iconEl(iconName, 14));
+      b.onclick = handler;
+      return b;
+    };
+
+    secondaryActs.append(
+      studioBtn,
+      makeIconBtn('search', 'Find similar leads', () => openSmartMatchModal(buildSimilarLeadQuery(lead))),
+      makeIconBtn('phone', 'Cold call', () => openColdCallCockpit(lead)),
+      makeIconBtn('pencil', 'Edit', () => editLead(lead)),
+      makeIconBtn('trash', 'Delete', () => deleteLead(lead), 'danger')
+    );
+
+    actCol.append(primaryActs, secondaryActs);
+    row.append(mainCol, signalCol, actCol);
+    listEl.append(row);
   }
-  table.append(thead, tbody);
-  wrap.append(table);
-  $('#lead-list').replaceChildren(wrap, mobCards);
+
+  $('#lead-list').replaceChildren(listEl);
 
   renderPagination(leadsPaginationEl, leadsPage, totalPages, filtered.length, newPage => {
     leadsPage = newPage;
@@ -14511,6 +14782,10 @@ if ($('#filter-opportunity')) {
 }
 $('#filter-platform').onchange = () => { leadsPage = 1; renderLeads(); };
 if ($('#filter-tag')) $('#filter-tag').onchange = () => { leadsPage = 1; renderLeads(); };
+if ($('#smart-match-btn')) {
+  $('#smart-match-btn').replaceChildren(iconEl('sparkles', 14), document.createTextNode('Smart Match'));
+  $('#smart-match-btn').onclick = () => openSmartMatchModal();
+}
 if ($('#manage-tags')) {
   $('#manage-tags').replaceChildren(iconEl('tag', 14), document.createTextNode('Manage Tags'));
   $('#manage-tags').onclick = () => openTagManagerModal();

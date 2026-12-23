@@ -61,6 +61,7 @@ import { createAgentRepository } from './agents/repository.mjs';
 import { computeAgentStudioMetrics } from './agents/metrics.mjs';
 import { SIMULATION_SCENARIOS, runPipelineSimulation, runAllPipelineSimulations } from './agents/simulation.mjs';
 import { crawlBusinessWebsite } from './agents/crawlee-site-crawler.mjs';
+import { rankLeadsBySemanticMatch } from './agents/semantic-match.mjs';
 import { resolveSenderIdentity, applySenderIdentityToText, applySenderIdentityToDraft } from './public/sender-identity.mjs';
 import { normalizeCustomTags, DEFAULT_STARTER_TAGS } from './public/tags.mjs';
 import { readFile, writeFile } from 'node:fs/promises';
@@ -10665,6 +10666,47 @@ export async function handleRequest(req, res) {
       const { website } = await readJson(req);
       if (typeof website !== 'string' || !website.trim()) fail(400, 'Provide a website URL to scan.');
       return json(await fetchWebsiteEmails(website.trim()));
+    }
+    if (req.method === 'POST' && path === '/api/leads/semantic-match') {
+      if (!session.userId) fail(401, 'Sign in to use Smart Search & Match.');
+      const userRecord = await findUserById(session.userId);
+      if (!userRecord || getUserAdminMeta(session.userId, userRecord.email).status === 'suspended') {
+        fail(403, 'Smart Search & Match is unavailable for this account.');
+      }
+      if (supabaseConfigured) await loadFromSupabase(session.userId);
+      const ws = getWorkspace(session.userId);
+      const body = await readJson(req, 6 * 1024 * 1024);
+      const customTags = Array.isArray(ws.settings?.customTags) ? ws.settings.customTags : DEFAULT_STARTER_TAGS;
+      const tagById = new Map(customTags.map(t => [t.id, t.name]));
+      const leadIds = Array.isArray(body.leadIds) && body.leadIds.length
+        ? new Set(body.leadIds.map(id => String(id)))
+        : null;
+      const candidateLeads = (ws.leads || [])
+        .filter(lead => !leadIds || leadIds.has(String(lead.id)))
+        .map(lead => ({
+          ...lead,
+          tagNames: Array.isArray(lead.tags) ? lead.tags.map(id => tagById.get(id)).filter(Boolean) : []
+        }));
+      try {
+        const result = await rankLeadsBySemanticMatch({
+          query: typeof body.query === 'string' ? body.query : '',
+          imageDataUrl: typeof body.imageDataUrl === 'string' ? body.imageDataUrl : '',
+          audioDataUrl: typeof body.audioDataUrl === 'string' ? body.audioDataUrl : '',
+          leads: candidateLeads,
+          topK: Number(body.topK) || 50
+        });
+        return json({ ok: true, ...result });
+      } catch (err) {
+        const statusCode = Number(err?.status) || 500;
+        const msg = String(err?.message || 'Semantic matching failed.');
+        if (/API_KEY_INVALID|PERMISSION_DENIED/i.test(msg)) {
+          fail(400, 'Gemini API key error. Check GEMINI_API_KEY in Settings > Secrets.');
+        }
+        if (/RESOURCE_EXHAUSTED|429/i.test(msg)) {
+          fail(429, 'Gemini embedding quota reached. Please wait a moment and try again.');
+        }
+        fail(statusCode, msg);
+      }
     }
     if (req.method === 'POST' && path === '/api/discover/inspect') {
       if (!session.userId) fail(401, 'Sign in to inspect websites.');

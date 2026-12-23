@@ -75,6 +75,14 @@ export async function connectGmailPopup() {
     cachedAccessToken = credential.accessToken;
     cachedEmail = result.user?.email || null;
     return { accessToken: cachedAccessToken, email: cachedEmail };
+  } catch (err) {
+    if (err?.code === 'auth/unauthorized-domain' || /unauthorized-domain|not authorized for OAuth/i.test(err?.message || '')) {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+      const friendly = new Error(`Domain "${host}" is not authorized for Google Sign-In. Add it in Firebase Console → Authentication → Settings → Authorized domains, then retry.`);
+      friendly.code = 'auth/unauthorized-domain';
+      throw friendly;
+    }
+    throw err;
   } finally {
     isSigningIn = false;
   }
