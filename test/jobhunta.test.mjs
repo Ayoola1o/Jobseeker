@@ -395,37 +395,37 @@ test('hashPassword and verifyPassword securely hash and verify user passwords', 
   assert.equal(verifyPassword('WrongPassword', hash), false);
 });
 
-test('USER_TIERS and getUserQuotaStatus enforce Basic through Diamond limits with doubled discovery & outreach quotas', () => {
+test('USER_TIERS and getUserQuotaStatus enforce Basic through Diamond limits with updated email quotas', () => {
   assert.equal(USER_TIERS.basic.dailySearchLimit, 10);
   assert.equal(USER_TIERS.basic.dailyResultLimit, 50);
-  assert.equal(USER_TIERS.basic.dailyEmailLimit, 20);
+  assert.equal(USER_TIERS.basic.dailyEmailLimit, 150);
   assert.equal(USER_TIERS.basic.level, 1);
 
   assert.equal(USER_TIERS.silver.dailySearchLimit, 40);
   assert.equal(USER_TIERS.silver.dailyResultLimit, 300);
-  assert.equal(USER_TIERS.silver.dailyEmailLimit, 100);
+  assert.equal(USER_TIERS.silver.dailyEmailLimit, 300);
   assert.equal(USER_TIERS.silver.level, 2);
 
   assert.equal(USER_TIERS.gold.dailySearchLimit, 150);
   assert.equal(USER_TIERS.gold.dailyResultLimit, 1000);
-  assert.equal(USER_TIERS.gold.dailyEmailLimit, 400);
+  assert.equal(USER_TIERS.gold.dailyEmailLimit, 500);
   assert.equal(USER_TIERS.gold.level, 3);
 
   assert.equal(USER_TIERS.premium.dailySearchLimit, 500);
   assert.equal(USER_TIERS.premium.dailyResultLimit, 4000);
-  assert.equal(USER_TIERS.premium.dailyEmailLimit, 2000);
+  assert.equal(USER_TIERS.premium.dailyEmailLimit, 700);
   assert.equal(USER_TIERS.premium.level, 4);
 
   assert.equal(USER_TIERS.diamond.dailySearchLimit, null);
   assert.equal(USER_TIERS.diamond.dailyResultLimit, null);
-  assert.equal(USER_TIERS.diamond.dailyEmailLimit, null);
+  assert.equal(USER_TIERS.diamond.dailyEmailLimit, 1000);
   assert.equal(USER_TIERS.diamond.level, 5);
 
   const diamondStatus = getUserQuotaStatus({ tier: 'diamond\r\n', searches_today: 999, emails_today: 500 });
   assert.equal(diamondStatus.tier, 'diamond');
   assert.equal(diamondStatus.level, 5);
   assert.equal(diamondStatus.dailySearchLimit, null);
-  assert.equal(diamondStatus.dailyEmailLimit, null);
+  assert.equal(diamondStatus.dailyEmailLimit, 1000);
 
   const philipStatus = getUserQuotaStatus({ email: 'philipibitade@gmail.com', tier: 'basic' });
   assert.equal(philipStatus.tier, 'diamond');
@@ -1986,3 +1986,62 @@ test('Custom tag management normalizes presets/hex colors, deduplicates names, c
   assert.equal(matchesTagFilter(sampleLeads[0], '__untagged__', normalized), false);
   assert.equal(matchesTagFilter(sampleLeads[2], '', normalized), true);
 });
+
+test('buildLeadTimeline merges emails sent, replies received, bounces, notes, and saved milestone chronologically', async () => {
+  const { buildLeadTimeline, normalizeLeadNotes } = await import('../public/timeline.mjs');
+  const lead = {
+    id: 'lead-1',
+    name: 'Acme Bakery',
+    industry: 'Bakery',
+    city: 'Lagos',
+    email: 'hello@acmebakery.example',
+    savedAt: 1000,
+    about: 'Great corner bakery with slow mobile checkout.',
+    replied: true,
+    threads: [
+      { id: 'thr-1', mailbox: 'me@example.com', subject: 'Quick website idea', to: 'hello@acmebakery.example', time: 2000 },
+      { id: 'thr-2', mailbox: 'me@example.com', subject: 'Follow-up note', to: 'hello@acmebakery.example', time: 5000 }
+    ],
+    notes: [
+      { id: 'n1', text: 'Called owner; asked to email Tuesday.', createdAt: 4000 },
+      { id: 'n1', text: 'Duplicate id ignored', createdAt: 4100 },
+      { id: 'n2', text: '   ', createdAt: 4200 }
+    ]
+  };
+  assert.equal(normalizeLeadNotes(lead.notes).length, 1);
+
+  const threadMessages = [
+    {
+      thread: lead.threads[0],
+      messages: [
+        { id: 'm1', sent: true, subject: 'Quick website idea', body: 'Hi team, noticed checkout lag.', time: 2100 },
+        { id: 'm2', sent: false, kind: 'reply', from: 'hello@acmebakery.example', body: 'Thanks, let us chat!', time: 3000 }
+      ]
+    },
+    {
+      thread: lead.threads[1],
+      messages: [
+        { id: 'm3', sent: false, kind: 'bounce', from: 'mailer-daemon@example.com', body: 'Mailbox unavailable.', time: 6000 }
+      ]
+    }
+  ];
+
+  const desc = buildLeadTimeline(lead, { threadMessages, sort: 'desc' });
+  // Expect: bounce (6000), thr-2 fallback sent (5000), structured note (4000), reply (3000), thr-1 sent msg m1 (2100, deduplicating thr-1 fallback), saved (1000), legacy about (1000)
+  assert.equal(desc.length, 7);
+  assert.equal(desc[0].type, 'email_bounced');
+  assert.equal(desc[1].type, 'email_sent');
+  assert.equal(desc[1].subtitle, 'Follow-up note');
+  assert.equal(desc[2].type, 'note');
+  assert.equal(desc[2].deletable, true);
+  assert.equal(desc[3].type, 'reply_received');
+  assert.equal(desc[4].type, 'email_sent');
+  assert.equal(desc[4].detail, 'Hi team, noticed checkout lag.');
+  assert.equal(desc.filter(e => e.type === 'email_sent' && e.subtitle === 'Quick website idea').length, 1);
+  assert.equal(desc.filter(e => e.type === 'reply_received').length, 1); // no duplicate fallback flag
+
+  const asc = buildLeadTimeline(lead, { threadMessages, sort: 'asc' });
+  assert.equal(asc[0].timestamp, 1000);
+  assert.equal(asc[asc.length - 1].type, 'email_bounced');
+});
+

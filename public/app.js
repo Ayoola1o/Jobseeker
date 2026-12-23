@@ -11,6 +11,7 @@ import {
   matchesTagFilter,
   buildTagSearchText
 } from './tags.mjs';
+import { buildLeadTimeline, normalizeLeadNotes } from './timeline.mjs';
 import { iconEl, iconSvg, planBadgeEl } from './icons.mjs';
 import { classifyRentedOrIntermediaryUrl, resolveCanonicalDomain } from './discovery.mjs';
 import {
@@ -2286,6 +2287,9 @@ const autoSentAttemptedRunIds = new Set();
 const autoSendCancelledIds = new Set();
 const autoSendDueByRunId = new Map();
 const autoSendTimerByRunId = new Map();
+const autoSendErrorByRunId = new Map();
+let dossierTimelineSort = 'desc';
+const dossierTimelineHydrating = new Set();
 
 function getAutoSendDelayMinutes() {
   const raw = settings?.agentConfig?.autoSendDelayMinutes;
@@ -5626,41 +5630,90 @@ async function renderAgentStudio() {
       });
 
       const acts = create('div', '', 'actions agent-run-actions');
-      if (run.status !== 'complete' && run.status !== 'cancelled') {
-        acts.append(button(hasRetryingTask ? 'Retry now' : 'Advance one step now', async ev => {
+      const hasFailedTask = tasks.some(task => task.status === 'failed' || task.status === 'cancelled' || task.status === 'skipped');
+      let performSendEmail = null;
+      const isDraftSent = draftRow?.status === 'sent';
+      if (run.status !== 'complete') {
+        const continueBtn = btnWithIcon('play', completedSteps > 0 ? 'Continue' : 'Start / Continue', async ev => {
           const btn = ev.currentTarget;
           if (btn) btn.disabled = true;
           try {
-            const res = await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: hasRetryingTask ? 'retry_now' : 'advance', forceRetry: true });
+            const res = await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'continue', runNow: true });
             status.textContent = res.outcome === 'completed'
               ? `${res.task?.task_key || 'Step'} completed.`
               : res.outcome === 'complete'
                 ? 'Investigation marked complete.'
-                : res.outcome === 'retrying'
-                  ? `${res.task?.task_key || 'Step'} failed and is scheduled to retry.`
-                  : `Step outcome: ${res.outcome}.`;
+                : res.outcome === 'deferred_daily_cap'
+                  ? `Daily run cap (${res.dailyRunLimit}) reached — queued to resume automatically.`
+                  : res.outcome === 'retrying'
+                    ? `${res.task?.task_key || 'Step'} failed and is scheduled to retry.`
+                    : res.outcome === 'queued'
+                      ? 'Investigation resumed and queued to continue from where it stopped.'
+                      : `Resumed · outcome: ${res.outcome}.`;
             await load();
+          } catch (error) {
+            status.textContent = error.message;
+            report(error.message || 'Could not continue investigation.', true);
+          } finally {
+            if (btn) btn.disabled = false;
           }
-          catch (error) { status.textContent = error.message; }
-          finally { if (btn) btn.disabled = false; }
-        }, 'btn-soft'));
+        }, 'agent-continue-btn', 14);
+        continueBtn.type = 'button';
+        acts.append(continueBtn);
       }
-      if (run.status === 'failed') {
-        acts.append(button('Retry failed steps', async ev => {
+      if (hasRetryingTask || hasFailedTask || run.status === 'failed' || run.status === 'cancelled') {
+        const retryBtn = btnWithIcon('rotateCcw', 'Retry', async ev => {
           const btn = ev.currentTarget;
           if (btn) btn.disabled = true;
-          try { await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'retry_failed' }); await load(); }
-          catch (error) { status.textContent = error.message; }
-          finally { if (btn) btn.disabled = false; }
-        }, 'btn-soft'));
+          try {
+            const retryPayload = (hasFailedTask || run.status === 'failed' || run.status === 'cancelled')
+              ? { action: 'retry_failed', runNow: true }
+              : { action: 'retry_now', forceRetry: true };
+            const res = await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, retryPayload);
+            status.textContent = res.outcome === 'completed'
+              ? `${res.task?.task_key || 'Step'} completed on retry.`
+              : res.outcome === 'complete'
+                ? 'Investigation marked complete.'
+                : res.outcome === 'retrying'
+                  ? `${res.task?.task_key || 'Step'} failed again and is scheduled to retry.`
+                  : res.outcome === 'queued'
+                    ? 'Failed step reset and queued for retry.'
+                    : `Retry outcome: ${res.outcome}.`;
+            await load();
+          } catch (error) {
+            status.textContent = error.message;
+            report(error.message || 'Could not retry investigation step.', true);
+          } finally {
+            if (btn) btn.disabled = false;
+          }
+        }, 'btn-soft agent-retry-btn', 14);
+        retryBtn.type = 'button';
+        acts.append(retryBtn);
+      }
+      if (!isDraftSent && (draftRow || matchedLead)) {
+        const manualSendBtn = btnWithIcon('send', 'Send email manually', async ev => {
+          if (draftRow && typeof performSendEmail === 'function') {
+            studioDetailTab = 'email';
+            syncDetailTabs();
+            await performSendEmail(ev.currentTarget);
+          } else if (matchedLead) {
+            compose(matchedLead);
+          } else {
+            report('No draft or recipient available to send manually.', true);
+          }
+        }, 'agent-send-primary', 14);
+        manualSendBtn.type = 'button';
+        acts.append(manualSendBtn);
       }
       if (run.status === 'queued' || run.status === 'running') {
-        acts.append(button('Cancel run', async ev => {
+        const cancelBtn = button('Cancel run', async ev => {
           const btn = ev.currentTarget;
           if (btn) btn.disabled = true;
           try { await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'cancel' }); await load(); }
           catch (error) { status.textContent = error.message; if (btn) btn.disabled = false; }
-        }, true));
+        }, true);
+        cancelBtn.type = 'button';
+        acts.append(cancelBtn);
       }
       processPanel.append(taskList);
       if (acts.childNodes.length) processPanel.append(acts);
@@ -5709,7 +5762,7 @@ async function renderAgentStudio() {
         const sendStatus = create('p', '', 'small');
         sendStatus.setAttribute('role', 'status');
 
-        const performSendEmail = async btn => {
+        performSendEmail = async btn => {
           const targetTo = toField.lastChild.value.trim();
           const targetSubj = subjectInput.lastChild.value.trim();
           const targetBody = bodyInput.lastChild.value.trim();
@@ -5752,6 +5805,7 @@ async function renderAgentStudio() {
               }
               persist();
             }
+            autoSendErrorByRunId.delete(run.id);
             sendStatus.textContent = `Sent to ${targetTo}.`;
             report(`Email sent to ${targetTo}!`);
             await load(false);
@@ -5806,19 +5860,24 @@ async function renderAgentStudio() {
           ? (autoSendDueByRunId.get(run.id) || 0)
           : 0;
         const pendingRemaining = pendingDueAt > Date.now() ? pendingDueAt - Date.now() : 0;
-        readyBanner = create('div', '', `agent-ready-banner${isSent ? ' is-sent' : ''}`);
+        const autoSendErr = !isSent ? (autoSendErrorByRunId.get(run.id) || '') : '';
+        readyBanner = create('div', '', `agent-ready-banner${isSent ? ' is-sent' : autoSendErr ? ' is-warn' : ''}`);
         const bannerCopy = create('div', '', 'agent-ready-copy');
         bannerCopy.append(
           create('strong', isSent
             ? 'Email sent via Gmail'
-            : pendingRemaining > 0
-              ? `Auto-send scheduled in ${fmtDuration(pendingRemaining)} → ${autoRecipient || 'recipient'}`
-              : (autoRecipient ? `Ready to send to ${autoRecipient}` : 'Draft ready — add recipient email to send')),
+            : autoSendErr
+              ? 'Email not sent automatically'
+              : pendingRemaining > 0
+                ? `Auto-send scheduled in ${fmtDuration(pendingRemaining)} → ${autoRecipient || 'recipient'}`
+                : (autoRecipient ? `Ready to send to ${autoRecipient}` : 'Draft ready — add recipient email to send')),
           create('small', isSent
             ? (draftRow.subject || 'Delivered outreach email.')
-            : pendingRemaining > 0
-              ? 'Grace period active — cancel to hold this email for manual review, or send now.'
-              : (draftRow.subject ? `Subject: ${draftRow.subject}` : 'Review and send directly from Agent Studio.'))
+            : autoSendErr
+              ? `${autoSendErr} Click "Send email manually" to send it now.`
+              : pendingRemaining > 0
+                ? 'Grace period active — cancel to hold this email for manual review, or send now.'
+                : (draftRow.subject ? `Subject: ${draftRow.subject}` : 'Review and send directly from Agent Studio.'))
         );
         const bannerActs = create('div', '', 'actions');
         if (pendingRemaining > 0) {
@@ -5843,7 +5902,7 @@ async function renderAgentStudio() {
         viewEmailBtn.type = 'button';
         bannerActs.append(viewEmailBtn);
         if (!isSent) {
-          const quickSendBtn = btnWithIcon('send', account.mailbox ? 'Send now' : 'Connect Gmail & Send', ev => {
+          const quickSendBtn = btnWithIcon('send', account.mailbox ? 'Send email manually' : 'Connect Gmail & Send', ev => {
             studioDetailTab = 'email';
             syncDetailTabs();
             performSendEmail(ev.currentTarget);
@@ -5915,6 +5974,7 @@ async function renderAgentStudio() {
               : '';
     if (blockedByGate) {
       autoSentAttemptedRunIds.add(run.id);
+      autoSendErrorByRunId.set(run.id, blockedByGate);
       status.textContent = blockedByGate;
       return;
     }
@@ -5966,10 +6026,12 @@ async function renderAgentStudio() {
         }
         persist();
       }
+      autoSendErrorByRunId.delete(run.id);
       status.textContent = `Auto-sent outreach email to ${recipient}.`;
       report(`Agent Studio auto-sent outreach to ${recipient}.`);
       await load(false);
     } catch (error) {
+      autoSendErrorByRunId.set(run.id, error.message || 'Auto-send failed.');
       status.textContent = `Auto-send blocked: ${error.message}`;
       report(`Auto-send failed: ${error.message}`, true);
     }
@@ -8027,13 +8089,19 @@ function renderBusinessPage() {
   scrollLeftBtn.append(iconEl('chevronLeft', 15));
 
   const tabsBar = create('div', '', 'dossier-tabs');
+  const leadThreadMessagesForTimeline = (lead.threads || []).map(conv => ({
+    thread: conv,
+    messages: messages.get(threadKey(conv)) || []
+  }));
+  const timelineCount = buildLeadTimeline(lead, { threadMessages: leadThreadMessagesForTimeline, sort: dossierTimelineSort }).length;
   const tabDefs = [
     ['overview', 'building', 'Overview'],
+    ['timeline', 'clock', `Timeline${timelineCount ? ` (${timelineCount})` : ''}`],
     ['audit', 'shieldCheck', `Website Audit${lead.auditReport ? ` (${lead.auditReport.overallScore}/100)` : ''}`],
     ['solution', 'layers', 'Solution Pack & Phases'],
     ['tech', 'code', 'Tech Stack'],
     ['socials', 'share2', 'Social Links'],
-    ['insights', 'clock', 'Insights & History'],
+    ['insights', 'barChart', 'Insights & History'],
     ['ai', 'sparkles', 'AI Analysis']
   ];
   let activeTabEl = null;
@@ -9040,6 +9108,145 @@ function renderBusinessPage() {
         aiCard.append(empty('sparkles', 'Ready to analyze ' + lead.name, 'Optionally list any issues you spotted or extra instructions above, then click "Generate AI Lead Brief & Email".'));
       }
       tabBody.append(aiCard);
+    } else if (dossierTab === 'timeline') {
+      // Auto-hydrate any uncached Gmail threads for this lead so replies appear in the timeline
+      const uncachedConvs = account.mailbox
+        ? (lead.threads || []).filter(conv => conv.mailbox === account.mailbox && !messages.has(threadKey(conv)) && !dossierTimelineHydrating.has(threadKey(conv)))
+        : [];
+      if (uncachedConvs.length) {
+        uncachedConvs.forEach(conv => dossierTimelineHydrating.add(threadKey(conv)));
+        Promise.allSettled(uncachedConvs.map(conv => syncThread(lead, conv))).then(() => {
+          uncachedConvs.forEach(conv => dossierTimelineHydrating.delete(threadKey(conv)));
+          if (location.hash === '#business' && activeBusinessId === lead.id && dossierTab === 'timeline') {
+            renderBusinessPage();
+          }
+        });
+      }
+
+      const timelineCard = create('article', '', 'surface dossier-card full dossier-timeline-card');
+      const tHead = create('div', '', 'dossier-timeline-head');
+      const tTitle = create('div', '', 'stack-xs');
+      tTitle.append(
+        create('h2', 'Activity & Touchpoint Timeline'),
+        create('p', 'Chronological history of emails sent, replies received, and notes added for this lead.', 'small')
+      );
+      const tControls = create('div', '', 'actions');
+      const sortBtn = button(dossierTimelineSort === 'desc' ? 'Order: Newest first' : 'Order: Oldest first', () => {
+        dossierTimelineSort = dossierTimelineSort === 'desc' ? 'asc' : 'desc';
+        renderBusinessPage();
+      }, 'btn-soft');
+      sortBtn.type = 'button';
+      tControls.append(sortBtn);
+      if (account.mailbox && (lead.threads || []).length) {
+        const syncBtn = btnWithIcon('refresh', 'Sync Replies', async ev => {
+          const btn = ev.currentTarget;
+          btn.disabled = true;
+          try {
+            const mine = (lead.threads || []).filter(conv => conv.mailbox === account.mailbox);
+            await Promise.allSettled(mine.map(conv => syncThread(lead, conv)));
+            renderBusinessPage();
+            report('Synced latest email replies for this lead.');
+          } catch (err) {
+            report(err.message || 'Could not sync replies.', true);
+          } finally {
+            btn.disabled = false;
+          }
+        }, 'btn-soft', 13);
+        syncBtn.type = 'button';
+        tControls.append(syncBtn);
+      }
+      tHead.append(tTitle, tControls);
+
+      // Inline Add Note composer
+      const noteForm = create('form', '', 'dossier-note-composer');
+      const noteInput = create('textarea');
+      noteInput.rows = 2;
+      noteInput.maxLength = 2000;
+      noteInput.placeholder = 'Log a call outcome, meeting takeaway, follow-up reminder, or internal note…';
+      noteInput.setAttribute('aria-label', 'Add lead note');
+      const noteFoot = create('div', '', 'dossier-note-composer-foot');
+      noteFoot.append(create('small', 'Saved notes appear immediately in chronological order below.', 'small'));
+      const addNoteBtn = btnWithIcon('plus', 'Add Note', null, 'agent-send-primary', 14);
+      addNoteBtn.type = 'submit';
+      noteFoot.append(addNoteBtn);
+      noteForm.append(noteInput, noteFoot);
+      noteForm.onsubmit = ev => {
+        ev.preventDefault();
+        const text = noteInput.value.trim();
+        if (!text) return;
+        lead.notes = [
+          ...normalizeLeadNotes(lead.notes),
+          { id: crypto.randomUUID(), text: text.slice(0, 2000), createdAt: Date.now() }
+        ];
+        persist();
+        report('Note added to lead timeline.');
+        renderBusinessPage();
+      };
+
+      const events = buildLeadTimeline(lead, {
+        threadMessages: (lead.threads || []).map(conv => ({ thread: conv, messages: messages.get(threadKey(conv)) || [] })),
+        sort: dossierTimelineSort
+      });
+
+      const listEl = create('ol', '', 'lead-timeline-list');
+      if (!events.length) {
+        listEl.append(create('p', 'No activity yet. Send an email or add your first note above to start tracking touchpoints.', 'small'));
+      } else {
+        const iconByType = {
+          email_sent: 'send',
+          reply_received: 'messageCircle',
+          email_bounced: 'alertTriangle',
+          note: 'fileText',
+          lead_saved: 'bookmark'
+        };
+        for (const evt of events) {
+          const item = create('li', '', `lead-timeline-item is-${evt.type}`);
+          const dot = create('span', '', 'lead-timeline-dot');
+          dot.setAttribute('aria-hidden', 'true');
+          dot.append(iconEl(iconByType[evt.type] || 'clock', 14));
+
+          const body = create('div', '', 'lead-timeline-body');
+          const rowTop = create('div', '', 'lead-timeline-top');
+          const titleWrap = create('div', '', 'lead-timeline-title-wrap');
+          titleWrap.append(create('strong', evt.title));
+          if (evt.subtitle) titleWrap.append(create('span', evt.subtitle, 'lead-timeline-sub'));
+          rowTop.append(titleWrap);
+          const timeText = evt.timestamp ? new Date(evt.timestamp).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : 'Timestamp unavailable';
+          rowTop.append(create('time', timeText, 'lead-timeline-time'));
+          body.append(rowTop);
+
+          if (evt.detail) {
+            body.append(create('p', evt.detail, 'lead-timeline-detail'));
+          }
+
+          const rowActs = create('div', '', 'lead-timeline-actions');
+          if (evt.thread && (evt.type === 'email_sent' || evt.type === 'reply_received' || evt.type === 'email_bounced')) {
+            const openBtn = btnWithIcon('mail', 'Open in Inbox', () => {
+              selectedInboxKey = threadKey(evt.thread);
+              location.hash = '#inbox';
+            }, 'btn-soft', 12);
+            openBtn.type = 'button';
+            rowActs.append(openBtn);
+          }
+          if (evt.deletable && evt.noteId) {
+            const delBtn = btnWithIcon('trash', 'Delete note', () => {
+              lead.notes = normalizeLeadNotes(lead.notes).filter(n => n.id !== evt.noteId);
+              persist();
+              report('Removed note from timeline.');
+              renderBusinessPage();
+            }, 'btn-soft lead-timeline-del', 12);
+            delBtn.type = 'button';
+            rowActs.append(delBtn);
+          }
+          if (rowActs.childNodes.length) body.append(rowActs);
+
+          item.append(dot, body);
+          listEl.append(item);
+        }
+      }
+
+      timelineCard.append(tHead, noteForm, listEl);
+      tabBody.append(timelineCard);
     }
     contentWrap.append(tabBody);
   }

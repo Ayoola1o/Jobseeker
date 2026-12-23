@@ -1895,6 +1895,7 @@ const files = {
   '/csv.mjs': ['csv.mjs', 'text/javascript; charset=utf-8'],
   '/sender-identity.mjs': ['sender-identity.mjs', 'text/javascript; charset=utf-8'],
   '/tags.mjs': ['tags.mjs', 'text/javascript; charset=utf-8'],
+  '/timeline.mjs': ['timeline.mjs', 'text/javascript; charset=utf-8'],
   '/business-import.csv': ['business-import.csv', 'text/csv; charset=utf-8'],
   '/favicon.svg': ['favicon.svg', 'image/svg+xml'],
   '/favicon.ico': ['logo.png', 'image/png'],
@@ -9690,14 +9691,18 @@ export async function handleRequest(req, res) {
         return json({ ok: true, run: updated });
       }
       if (input.action === 'retry_failed') {
-        if (run.status !== 'failed') fail(409, 'Only a failed investigation can be restarted.');
+        if (!['failed', 'cancelled', 'running', 'queued'].includes(run.status)) {
+          fail(409, 'Only an unfinished, failed, or cancelled investigation can be retried.');
+        }
         const tasks = await repository.listTasks(runId);
-        const retryable = tasks.filter(task => ['failed', 'skipped'].includes(task.status));
-        if (!retryable.some(task => task.status === 'failed')) fail(409, 'This investigation has no failed step to restart.');
+        const retryable = tasks.filter(task => ['failed', 'skipped', 'retrying', 'cancelled'].includes(task.status));
+        if (!retryable.length) fail(409, 'This investigation has no failed or stopped step to retry.');
         const retriedAt = new Date().toISOString();
         for (const task of retryable) {
+          const isFailedOrCancelled = ['failed', 'skipped', 'cancelled'].includes(task.status);
           await repository.updateTask(task.id, {
-            status: 'pending', attempts: 0, output: null, checkpoint: null,
+            status: 'pending',
+            ...(isFailedOrCancelled ? { attempts: 0, output: null, checkpoint: null } : {}),
             lease_until: null, last_error: null, available_at: retriedAt,
             updated_at: retriedAt, completed_at: null
           });
@@ -9706,8 +9711,64 @@ export async function handleRequest(req, res) {
           status: 'queued', cancellation_requested: false, completed_at: null,
           updated_at: retriedAt, progress: { total: tasks.length, completed: tasks.filter(task => task.status === 'complete').length, failed: 0 }
         });
-        await repository.appendActivity(runId, { type: 'run_restarted', message: 'Failed steps were reset and the investigation was queued again.', created_at: retriedAt });
-        return json({ ok: true, run: updated });
+        await repository.appendActivity(runId, { type: 'run_restarted', message: 'Failed or stopped steps were reset and queued for retry.', created_at: retriedAt });
+        if (input.runNow && resolveGeminiApiKey().configured) {
+          if (!updated.started_at) {
+            const config = normalizeAgentConfig(workspace.settings?.agentConfig);
+            const timeZone = normalizeResearchConfig(workspace.settings?.researchConfig).timeZone;
+            const runsToday = await countAgentRunsStartedToday(repository, timeZone);
+            if (runsToday >= config.dailyRunLimit) {
+              return json({ ok: true, run: updated, outcome: 'deferred_daily_cap', dailyRunLimit: config.dailyRunLimit });
+            }
+            await repository.updateRun(runId, { started_at: retriedAt, updated_at: retriedAt });
+          }
+          const result = await advanceAgentRunForUser(runId, session.userId, account, workspace, { forceDue: true });
+          return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome });
+        }
+        return json({ ok: true, run: updated, outcome: 'queued' });
+      }
+      if (input.action === 'continue') {
+        if (run.status === 'complete') fail(409, 'This investigation is already complete.');
+        const tasks = await repository.listTasks(runId);
+        const resumedAt = new Date().toISOString();
+        const resettable = tasks.filter(task => ['failed', 'skipped', 'cancelled'].includes(task.status));
+        for (const task of resettable) {
+          await repository.updateTask(task.id, {
+            status: 'pending', attempts: 0, output: null, checkpoint: null,
+            lease_until: null, last_error: null, available_at: resumedAt,
+            updated_at: resumedAt, completed_at: null
+          });
+        }
+        const retryingDue = tasks.filter(task => task.status === 'retrying');
+        for (const task of retryingDue) {
+          await repository.updateTask(task.id, {
+            available_at: resumedAt, lease_until: null, updated_at: resumedAt
+          });
+        }
+        const completedCount = tasks.filter(task => task.status === 'complete').length;
+        const updated = await repository.updateRun(runId, {
+          status: 'queued', cancellation_requested: false, completed_at: null,
+          updated_at: resumedAt, progress: { total: tasks.length, completed: completedCount, failed: 0 }
+        });
+        await repository.appendActivity(runId, {
+          type: 'run_continued',
+          message: `Investigation resumed from step ${Math.min(completedCount + 1, tasks.length || 1)}.`,
+          created_at: resumedAt
+        });
+        if (input.runNow !== false && resolveGeminiApiKey().configured) {
+          if (!updated.started_at) {
+            const config = normalizeAgentConfig(workspace.settings?.agentConfig);
+            const timeZone = normalizeResearchConfig(workspace.settings?.researchConfig).timeZone;
+            const runsToday = await countAgentRunsStartedToday(repository, timeZone);
+            if (runsToday >= config.dailyRunLimit) {
+              return json({ ok: true, run: updated, outcome: 'deferred_daily_cap', dailyRunLimit: config.dailyRunLimit });
+            }
+            await repository.updateRun(runId, { started_at: resumedAt, updated_at: resumedAt });
+          }
+          const result = await advanceAgentRunForUser(runId, session.userId, account, workspace, { forceDue: true });
+          return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome });
+        }
+        return json({ ok: true, run: updated, outcome: 'queued' });
       }
       if (input.action === 'save_draft') {
         const senderIdentity = resolveSenderIdentity({ settings: workspace.settings, account });
@@ -9754,7 +9815,7 @@ export async function handleRequest(req, res) {
         const result = await advanceAgentRunForUser(runId, session.userId, account, workspace, { forceDue });
         return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome });
       }
-      fail(400, 'Choose start, advance, retry_now, or cancel.');
+      fail(400, 'Choose start, advance, retry_now, retry_failed, continue, or cancel.');
     }
     if (path === '/api/research/jobs' && ['GET', 'POST'].includes(req.method)) {
       if (!session.userId) fail(401, 'Sign in to use the Research Queue.');
