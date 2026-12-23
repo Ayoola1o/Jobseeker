@@ -707,7 +707,8 @@ function createDefaultAdminState() {
     recentEvents: [],
     announcements: [],
     auditLog: [],
-    paystackLogs: []
+    paystackLogs: [],
+    apiUsageLogs: []
   };
 }
 
@@ -732,7 +733,36 @@ function getAdminState() {
   if (!Array.isArray(s.announcements)) s.announcements = [];
   if (!Array.isArray(s.auditLog)) s.auditLog = [];
   if (!Array.isArray(s.paystackLogs)) s.paystackLogs = [];
+  if (!Array.isArray(s.apiUsageLogs)) s.apiUsageLogs = [];
   return s;
+}
+
+export function trackApiUsage({
+  service = 'system',
+  endpoint = '',
+  method = 'GET',
+  status = 200,
+  latencyMs = 0,
+  tokens = 0,
+  source = 'internal',
+  message = ''
+} = {}) {
+  try {
+    const s = getAdminState();
+    s.apiUsageLogs.unshift({
+      id: randomUUID(),
+      time: new Date().toISOString(),
+      service: String(service || 'system'),
+      endpoint: String(endpoint || ''),
+      method: String(method || 'GET').toUpperCase(),
+      status: Number(status) || 200,
+      latencyMs: Number(latencyMs) || 0,
+      tokens: Number(tokens) || 0,
+      source: String(source || 'internal'),
+      message: String(message || '').slice(0, 200)
+    });
+    if (s.apiUsageLogs.length > 300) s.apiUsageLogs.length = 300;
+  } catch {}
 }
 
 export const PAID_TIER_KEYS = ['silver', 'gold', 'premium', 'diamond'];
@@ -2599,6 +2629,58 @@ export async function computeAdminOverview() {
     coAdmins: s.coAdmins,
     announcements: s.announcements,
     auditLog: s.auditLog.slice(0, 120),
+    apiUsageLogs: s.apiUsageLogs.slice(0, 150),
+    apiUsage: (() => {
+      const nowMs = Date.now();
+      const oneDayMs = 24 * 60 * 60 * 1000;
+      const oneWeekMs = 7 * oneDayMs;
+      const oneMonthMs = 30 * oneDayMs;
+
+      const geminiDaily = s.apiUsageLogs.filter(l => (l.service === 'gemini' || l.service === 'ai') && nowMs - Date.parse(l.time) <= oneDayMs).reduce((a, l) => a + (Number(l.tokens) || 0), 0);
+      const geminiWeekly = s.apiUsageLogs.filter(l => (l.service === 'gemini' || l.service === 'ai') && nowMs - Date.parse(l.time) <= oneWeekMs).reduce((a, l) => a + (Number(l.tokens) || 0), 0);
+      const geminiMonthly = s.apiUsageLogs.filter(l => (l.service === 'gemini' || l.service === 'ai') && nowMs - Date.parse(l.time) <= oneMonthMs).reduce((a, l) => a + (Number(l.tokens) || 0), 0);
+
+      const tavilyDaily = s.apiUsageLogs.filter(l => l.service === 'tavily' && nowMs - Date.parse(l.time) <= oneDayMs).length;
+      const tavilyWeekly = s.apiUsageLogs.filter(l => l.service === 'tavily' && nowMs - Date.parse(l.time) <= oneWeekMs).length;
+      const tavilyMonthly = s.apiUsageLogs.filter(l => l.service === 'tavily' && nowMs - Date.parse(l.time) <= oneMonthMs).length;
+
+      const serperDaily = s.apiUsageLogs.filter(l => l.service === 'serper' && nowMs - Date.parse(l.time) <= oneDayMs).length;
+      const serperWeekly = s.apiUsageLogs.filter(l => l.service === 'serper' && nowMs - Date.parse(l.time) <= oneWeekMs).length;
+      const serperMonthly = s.apiUsageLogs.filter(l => l.service === 'serper' && nowMs - Date.parse(l.time) <= oneMonthMs).length;
+
+      const limits = {
+        gemini: { daily: 1000000, weekly: 7000000, monthly: 30000000 },
+        tavily: { daily: 1000, weekly: 7000, monthly: 30000 },
+        serper: { daily: 2500, weekly: 17500, monthly: 75000 }
+      };
+
+      const activeAlerts = [];
+      if (geminiDaily / limits.gemini.daily >= 0.85) activeAlerts.push({ provider: 'Gemini AI', window: 'Daily', current: geminiDaily, limit: limits.gemini.daily, pct: Math.round(geminiDaily / limits.gemini.daily * 100) });
+      if (geminiWeekly / limits.gemini.weekly >= 0.85) activeAlerts.push({ provider: 'Gemini AI', window: 'Weekly', current: geminiWeekly, limit: limits.gemini.weekly, pct: Math.round(geminiWeekly / limits.gemini.weekly * 100) });
+      if (geminiMonthly / limits.gemini.monthly >= 0.85) activeAlerts.push({ provider: 'Gemini AI', window: 'Monthly', current: geminiMonthly, limit: limits.gemini.monthly, pct: Math.round(geminiMonthly / limits.gemini.monthly * 100) });
+
+      if (tavilyDaily / limits.tavily.daily >= 0.85) activeAlerts.push({ provider: 'Tavily Web Search', window: 'Daily', current: tavilyDaily, limit: limits.tavily.daily, pct: Math.round(tavilyDaily / limits.tavily.daily * 100) });
+      if (tavilyWeekly / limits.tavily.weekly >= 0.85) activeAlerts.push({ provider: 'Tavily Web Search', window: 'Weekly', current: tavilyWeekly, limit: limits.tavily.weekly, pct: Math.round(tavilyWeekly / limits.tavily.weekly * 100) });
+      if (tavilyMonthly / limits.tavily.monthly >= 0.85) activeAlerts.push({ provider: 'Tavily Web Search', window: 'Monthly', current: tavilyMonthly, limit: limits.tavily.monthly, pct: Math.round(tavilyMonthly / limits.tavily.monthly * 100) });
+
+      if (serperDaily / limits.serper.daily >= 0.85) activeAlerts.push({ provider: 'Serper Google Search', window: 'Daily', current: serperDaily, limit: limits.serper.daily, pct: Math.round(serperDaily / limits.serper.daily * 100) });
+      if (serperWeekly / limits.serper.weekly >= 0.85) activeAlerts.push({ provider: 'Serper Google Search', window: 'Weekly', current: serperWeekly, limit: limits.serper.weekly, pct: Math.round(serperWeekly / limits.serper.weekly * 100) });
+      if (serperMonthly / limits.serper.monthly >= 0.85) activeAlerts.push({ provider: 'Serper Google Search', window: 'Monthly', current: serperMonthly, limit: limits.serper.monthly, pct: Math.round(serperMonthly / limits.serper.monthly * 100) });
+
+      return {
+        totalCalls: s.apiUsageLogs.length,
+        geminiCalls: s.apiUsageLogs.filter(l => l.service === 'gemini' || l.service === 'ai').length,
+        searchCalls: s.apiUsageLogs.filter(l => l.service === 'serper' || l.service === 'search').length,
+        tavilyCallsToday: tavilyDaily,
+        serperCallsToday: serperDaily,
+        paystackCalls: s.apiUsageLogs.filter(l => l.service === 'paystack').length,
+        gmailCalls: s.apiUsageLogs.filter(l => l.service === 'gmail').length,
+        totalTokens: s.apiUsageLogs.reduce((acc, l) => acc + (Number(l.tokens) || 0), 0),
+        avgLatencyMs: s.apiUsageLogs.length ? Math.round(s.apiUsageLogs.reduce((acc, l) => acc + (Number(l.latencyMs) || 0), 0) / s.apiUsageLogs.length) : 18,
+        errorRatePct: s.apiUsageLogs.length ? Number(((s.apiUsageLogs.filter(l => l.status >= 400).length / s.apiUsageLogs.length) * 100).toFixed(1)) : 0,
+        activeAlerts
+      };
+    })(),
     users: usersList,
     systemHealth: {
       supabaseConfigured,
@@ -12720,6 +12802,11 @@ export async function handleRequest(req, res) {
       logAdminAudit(adminRecord.email, 'billing_config', '', body.resetTierOverrides ? 'Reset tier overrides to defaults' : 'Updated monetization checkout links, tier limits, or promo codes');
       await saveAdminState(true);
       return json({ ok: true, checkoutUrls: s.checkoutUrls, promoCodes: s.promoCodes, tierCatalog: Object.values(getEffectiveTierCatalog()) });
+    }
+    if (req.method === 'GET' && path === '/api/broadcasts/active') {
+      const s = getAdminState();
+      const activeAnns = (s.announcements || []).filter(a => a.active !== false);
+      return json({ announcements: activeAnns });
     }
     if (req.method === 'POST' && path === '/api/admin/broadcast') {
       const adminRecord = await requireAdmin(session);

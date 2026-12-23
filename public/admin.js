@@ -18,6 +18,8 @@ let promoQuery = '';
 let auditQuery = '';
 let auditActionFilter = '';
 let b2bQuery = '';
+let b2bStatusFilter = 'all';
+let telemetryMetric = 'searches';
 let subViewTab = 'all';
 let subQuery = '';
 let subPlanFilter = '';
@@ -357,6 +359,22 @@ function exportAuditCsv(logs = []) {
   );
 }
 
+function exportApiLogsCsv(logs = []) {
+  downloadCsv(
+    `jobhunta-api-logs-${new Date().toISOString().slice(0, 10)}.csv`,
+    ['Time', 'Service', 'Endpoint', 'Method', 'Status', 'LatencyMs', 'Tokens', 'Source', 'Message'],
+    logs.map(l => [l.time, l.service, l.endpoint, l.method, l.status, l.latencyMs, l.tokens, l.source, l.message || ''])
+  );
+}
+
+function exportBroadcastsCsv(announcements = []) {
+  downloadCsv(
+    `jobhunta-broadcasts-${new Date().toISOString().slice(0, 10)}.csv`,
+    ['ID', 'Title', 'TargetTier', 'Active', 'CreatedAt', 'Message'],
+    announcements.map(a => [a.id, a.title, a.targetTier || 'all', a.active !== false, a.createdAt, a.message || ''])
+  );
+}
+
 function exportPaystackLogsCsv(entries = []) {
   downloadCsv(
     `jobhunta-paystack-logs-${new Date().toISOString().slice(0, 10)}.csv`,
@@ -376,6 +394,23 @@ function exportPaystackLogsCsv(entries = []) {
       e.subscriptionCode || '',
       e.source || '',
       e.message || ''
+    ])
+  );
+}
+
+function exportB2bCsv(records = []) {
+  downloadCsv(
+    `jobhunta-b2b-index-${new Date().toISOString().slice(0, 10)}.csv`,
+    ['Name', 'Industry', 'City', 'Website', 'Email', 'EmailStatus', 'Platform', 'AuditScore'],
+    records.map(r => [
+      r.name || '',
+      r.industry || '',
+      r.city || '',
+      r.website || '',
+      r.email || '',
+      r.emailStatus || '',
+      r.platform || '',
+      r.auditScore ?? ''
     ])
   );
 }
@@ -888,6 +923,21 @@ function openPaystackLogDetailModal(entry) {
   dialog.showModal();
 }
 
+function buildQuotaAlertBanner(apiU = {}) {
+  const alerts = apiU.activeAlerts || [];
+  if (!alerts.length) return null;
+  const banner = el('div', '', 'admin-alert-strip');
+  banner.style.background = 'rgba(239, 68, 68, 0.08)';
+  banner.style.border = '1px solid rgba(239, 68, 68, 0.3)';
+  banner.style.color = '#b91c1c';
+  const list = alerts.map(a => `⚠️ ${a.provider} (${a.window}) at ${a.pct}% capacity (${a.current.toLocaleString()} / ${a.limit.toLocaleString()}) — Low-balance email sent`).join(' · ');
+  banner.replaceChildren(
+    el('strong', `API Quota Warning (>85%): ${list}`),
+    btn('Open System & API Logs →', () => { location.hash = '#system'; }, 'btn-danger btn-sm')
+  );
+  return banner;
+}
+
 /* ---------------- PAGE RENDERER ---------------- */
 function renderCurrentPage() {
   const main = $('#admin-main');
@@ -897,6 +947,7 @@ function renderCurrentPage() {
 
   if (activePage === 'overview') {
     const h = d.systemHealth || {};
+    const apiU = d.apiUsage || {};
     const head = el('div', '', 'page-head');
     const hLeft = el('div');
     hLeft.append(el('h1', 'Executive Overview & Pulse'), el('p', 'Real-time user growth, active subscriptions, platform usage, and revenue health.'));
@@ -915,6 +966,8 @@ function renderCurrentPage() {
     head.append(hLeft, ovActs);
 
     const nodes = [head];
+    const quotaBanner = buildQuotaAlertBanner(apiU);
+    if (quotaBanner) nodes.push(quotaBanner);
     if ((h.pendingPaystackCount || 0) > 0 || (k.failedBillingUsers || 0) > 0) {
       const alertStrip = el('div', '', 'admin-alert-strip');
       const parts = [];
@@ -2171,22 +2224,83 @@ function renderCurrentPage() {
 
   if (activePage === 'telemetry') {
     const h = d.systemHealth || {};
+    const series = d.dailySeries || [];
+    const verifiedRate = (k.b2bIndexCount || 0) > 0
+      ? Math.round(((k.b2bVerifiedCount || 0) / k.b2bIndexCount) * 100)
+      : 0;
+    const replyRate = (k.totalOutreachThreads || 0) > 0
+      ? ((k.repliedLeads || 0) / k.totalOutreachThreads * 100).toFixed(1)
+      : '0.0';
+
     const head = el('div', '', 'page-head');
     const hLeft = el('div');
-    hLeft.append(el('h1', 'Platform Usage, B2B Index & Engine Telemetry'), el('p', 'Shared B2B Contact Database growth, pipeline conversion funnel, research batches, and discovery provider health.'));
-    head.append(hLeft);
+    hLeft.append(
+      el('h1', 'Usage, Engine Telemetry & B2B Index'),
+      el('p', '14-day discovery & outreach volume, pipeline conversion funnel, omnichannel breakdowns, and verified B2B records.')
+    );
+    const tActs = el('div', '', 'actions');
+    const autoBtn = btn(autoRefreshEnabled ? 'Live Poll: On (30s)' : 'Auto-Refresh: Off', () => {
+      autoRefreshEnabled = !autoRefreshEnabled;
+      if (autoRefreshTimer) { clearInterval(autoRefreshTimer); autoRefreshTimer = null; }
+      if (autoRefreshEnabled) {
+        autoRefreshTimer = setInterval(() => {
+          if (currentAdmin && !document.hidden) loadOverview(false);
+        }, 30000);
+      }
+      renderCurrentPage();
+    }, autoRefreshEnabled ? 'btn-soft' : 'btn-secondary', 'refresh');
+    tActs.append(autoBtn, btn('Export B2B Index CSV', () => exportB2bCsv(d.b2bSample || []), 'btn-secondary', 'fileText'));
+    head.append(hLeft, tActs);
 
+    // 8-Card Executive Telemetry KPI Strip
     const intelKpis = el('div', '', 'kpi-grid-4');
     intelKpis.append(
-      makeKpiCard('Indexed B2B Companies', (k.b2bIndexCount || 0).toLocaleString(), 'Auto-indexed public company records', 'database'),
-      makeKpiCard('MX / Reply-Verified Emails', (k.b2bVerifiedCount || 0).toLocaleString(), 'Active deliverable business contacts', 'shieldCheck', 'blue'),
+      makeKpiCard('Searches Today', (k.searchesToday || 0).toLocaleString(), `${(k.resultsToday || 0).toLocaleString()} leads scraped today`, 'search'),
+      makeKpiCard('Outreach Sent Today', (k.emailsToday || 0).toLocaleString(), `${(k.totalOutreachThreads || 0).toLocaleString()} total threads tracked`, 'send', 'blue'),
+      makeKpiCard('Audits & Warm Replies', `${(k.auditedLeads || 0).toLocaleString()} Audits`, `${(k.repliedLeads || 0).toLocaleString()} interested (${replyRate}% reply rate)`, 'shieldCheck', 'amber'),
+      makeKpiCard('Active Users (DAU/WAU/MAU)', `${k.dau || 0} / ${k.wau || 0} / ${k.mau || 0}`, `${k.gmailConnectedUsers || 0} Gmail mailboxes linked`, 'zap', 'purple'),
+      makeKpiCard('Indexed B2B Companies', (k.b2bIndexCount || 0).toLocaleString(), 'Auto-indexed public business directory', 'database'),
+      makeKpiCard('MX / Reply-Verified Emails', (k.b2bVerifiedCount || 0).toLocaleString(), `${verifiedRate}% deliverable verification coverage`, 'checkCircle', 'blue'),
       makeKpiCard('Research Batches & Pixel', `${(k.researchBatchesTotal || 0).toLocaleString()} Batches`, `${(k.visitorPingsTotal || 0).toLocaleString()} visitor pixel reveals`, 'eye', 'amber'),
       makeKpiCard('Cold Calls Logged', (k.callsLoggedTotal || 0).toLocaleString(), 'Multichannel call outcomes tracked', 'phone', 'purple')
     );
 
-    const funnelAndProviders = el('div', '', 'grid-2');
-    const funnelCard = el('section', '', 'card stack');
-    funnelCard.append(el('h2', 'Lead-to-Reply Conversion Funnel'), el('p', 'Aggregate prospect conversion across all customer workspaces.', 'card-sub'));
+    // Executive Split Hero: 14-Day Telemetry Chart + Lead-to-Reply Funnel
+    const split = el('div', '', 'split-2');
+    const chartCard = el('section', '', 'card');
+    const cHead = el('div', '', 'card-head');
+    cHead.append(el('h2', '14-Day Engine Usage & Telemetry'));
+    const metricBtns = el('div', '', 'actions');
+    for (const [mKey, mLbl] of [
+      ['searches', 'Searches'],
+      ['results', 'Leads'],
+      ['emails', 'Emails'],
+      ['audits', 'Audits'],
+      ['signups', 'Signups']
+    ]) {
+      metricBtns.append(btn(mLbl, () => { telemetryMetric = mKey; renderCurrentPage(); }, telemetryMetric === mKey ? 'btn-primary btn-sm' : 'btn-secondary btn-sm'));
+    }
+    cHead.append(metricBtns);
+
+    const metricVals = series.map(pt => Number(pt[telemetryMetric]) || 0);
+    const metricTotal = metricVals.reduce((a, b) => a + b, 0);
+    const metricPeak = Math.max(0, ...metricVals);
+    const metricAvg = series.length ? Math.round((metricTotal / series.length) * 10) / 10 : 0;
+    const summaryStrip = el('div', '', 'chart-summary-strip tabular-num');
+    summaryStrip.append(
+      el('span', `14-day total: ${metricTotal.toLocaleString()}`),
+      el('span', `Daily avg: ${metricAvg.toLocaleString()}`),
+      el('span', `Peak day: ${metricPeak.toLocaleString()}`)
+    );
+    chartCard.append(cHead, buildTrendSvg(series, telemetryMetric), summaryStrip);
+
+    const funnelCard = el('section', '', 'card');
+    const funnelHead = el('div', '', 'card-head');
+    funnelHead.append(
+      el('h2', 'Lead-to-Reply Conversion Funnel'),
+      btn('All Accounts →', () => { location.hash = '#users'; }, 'btn-soft btn-sm')
+    );
+    funnelCard.append(funnelHead);
     funnelCard.append(makeBarList([
       { label: 'Total Saved Leads', count: k.totalLeads || 0, color: '#0f766e' },
       { label: 'Leads With Email', count: k.leadsWithEmail || 0, color: '#2563eb' },
@@ -2194,30 +2308,18 @@ function renderCurrentPage() {
       { label: 'Outreach Threads Sent', count: k.totalOutreachThreads || 0, color: '#d97706' },
       { label: 'Warm / Interested Replies', count: k.repliedLeads || 0, color: '#059669' }
     ]));
+    split.append(chartCard, funnelCard);
 
-    const provCard = el('section', '', 'card stack');
-    provCard.append(el('h2', 'Search, Audit & Delivery Providers'), el('p', 'Live backend engine readiness across discovery & billing pipelines.', 'card-sub'));
-    const pGrid = el('div', '', 'readiness-grid');
-    for (const [pName, ok, detail] of [
-      ['Serper Search API', h.serperConfigured, h.serperConfigured ? 'Configured' : 'Using public RSS/DDG fallback'],
-      ['Tavily Search API', h.tavilyConfigured, h.tavilyConfigured ? 'Configured' : 'Optional deep search fallback'],
-      ['Gemini AI Briefs', h.geminiConfigured, h.geminiConfigured ? 'Live AI scoring' : 'Deterministic smart fallback'],
-      ['Paystack Billing', h.paystackConfigured, h.paystackCurrencyPinned ? `Pinned ${h.paystackCurrency}` : 'Auto FX Multi-Currency']
-    ]) {
-      const box = el('div', '', 'readiness-item');
-      const txt = el('div');
-      txt.append(el('strong', pName), el('small', detail));
-      box.append(txt, el('span', ok ? 'Active' : 'Fallback', ok ? 'pill paid' : 'pill neutral'));
-      pGrid.append(box);
-    }
-    provCard.append(pGrid);
-    funnelAndProviders.append(funnelCard, provCard);
-
+    // Omnichannel Breakdown & Customer Personas
     const ch = d.channelBreakdown || {};
     const g1 = el('div', '', 'grid-2');
     const chCard = el('section', '', 'card stack');
-    chCard.append(el('h2', 'Leads Discovered by Omnichannel Engine'));
-    chCard.append(makeBarList([
+    const chHead = el('div', '', 'card-head');
+    chHead.append(
+      el('h2', 'Leads Discovered by Omnichannel Engine'),
+      el('span', `${((ch.mapsLocal || 0) + (ch.shopifyEcom || 0) + (ch.rentedDirectory || 0) + (ch.newDomainsLaunches || 0) + (ch.hiringRedditAds || 0)).toLocaleString()} categorized`, 'sub-meta-line tabular-num')
+    );
+    chCard.append(chHead, makeBarList([
       { label: 'Bing Maps, Google Maps & Local Web', count: ch.mapsLocal || 0, color: '#059669' },
       { label: 'Shopify, Klaviyo/ESPs & Etsy/Faire', count: ch.shopifyEcom || 0, color: '#2563eb' },
       { label: 'Link-in-Bio, Booking & Chamber Directories', count: ch.rentedDirectory || 0, color: '#d97706' },
@@ -2226,11 +2328,13 @@ function renderCurrentPage() {
     ]));
 
     const perCard = el('section', '', 'card stack');
-    perCard.append(el('h2', 'Customer Outreach Personas'));
+    const perHead = el('div', '', 'card-head');
+    perHead.append(el('h2', 'Customer Outreach Personas'), el('span', `${PERSONA_CATALOG.length} active personas`, 'sub-meta-line'));
     const pb = d.personaBreakdown || {};
-    perCard.append(makeBarList(PERSONA_CATALOG.map(p => ({ label: p.title, count: pb[p.id] || 0, color: '#0f766e' }))));
+    perCard.append(perHead, makeBarList(PERSONA_CATALOG.map(p => ({ label: p.title, count: pb[p.id] || 0, color: '#0f766e' }))));
     g1.append(chCard, perCard);
 
+    // Top Searched Markets + Provider Readiness
     const g2 = el('div', '', 'grid-2');
     const indCard = el('section', '', 'card stack');
     indCard.append(el('h2', 'Top Searched Industries'));
@@ -2245,49 +2349,233 @@ function renderCurrentPage() {
       : el('p', 'Target cities searched by customers will populate here automatically.', 'card-sub'));
     g2.append(indCard, cityCard);
 
-    const b2bCard = el('section', '', 'card stack');
-    const b2bHead = el('div', '', 'card-head');
-    b2bHead.append(el('h2', 'Shared B2B Index Inspector (Latest Records)'), el('span', `${(d.b2bSample || []).length} previewed`, 'pill neutral'));
-    const b2bTools = el('div', '', 'feed-toolbar');
+    const provCard = el('section', '', 'card stack');
+    provCard.style.marginBottom = '18px';
+    const provHead = el('div', '', 'card-head');
+    const provCopy = el('div');
+    provCopy.append(el('h2', 'Search, Audit & Delivery Providers'), el('p', 'Live backend engine readiness across discovery, AI briefs, and billing pipelines.', 'card-sub'));
+    provHead.append(provCopy, btn('System Health →', () => { location.hash = '#system'; }, 'btn-soft btn-sm'));
+    const pGrid = el('div', '', 'readiness-grid');
+    for (const [pName, ok, detail] of [
+      ['Serper Search API', h.serperConfigured, h.serperConfigured ? 'Configured & primary' : 'Public RSS/DDG fallback'],
+      ['Tavily Search API', h.tavilyConfigured, h.tavilyConfigured ? 'Configured & active' : 'Optional deep search fallback'],
+      ['Gemini AI Briefs', h.geminiConfigured, h.geminiConfigured ? 'Live AI personalization' : 'Deterministic smart fallback'],
+      ['Paystack Billing', h.paystackConfigured, h.paystackCurrencyPinned ? `Pinned ${h.paystackCurrency}` : 'Auto FX Multi-Currency']
+    ]) {
+      const box = el('div', '', 'readiness-item');
+      const txt = el('div');
+      txt.append(el('strong', pName), el('small', detail));
+      box.append(txt, el('span', ok ? 'Active' : 'Fallback', `status-label ${ok ? 'ok' : 'muted'}`));
+      pGrid.append(box);
+    }
+    provCard.append(provHead, pGrid);
+
+    // Structured Shared B2B Index Table (matching Executive/CRM table aesthetic)
+    const b2bFilterBar = el('div', '', 'filter-bar');
     const b2bSearch = el('input');
-    b2bSearch.placeholder = 'Filter indexed companies by name, city, industry, or email…';
+    b2bSearch.placeholder = 'Filter indexed B2B companies by name, city, industry, website, or email…';
     b2bSearch.value = b2bQuery;
     b2bSearch.oninput = e => { b2bQuery = e.target.value; renderCurrentPage(); };
-    b2bTools.append(b2bSearch);
-    const b2bFeed = el('div', '', 'feed-list');
+
+    const b2bStatSel = el('select');
+    b2bStatSel.append(
+      new Option('All Verification States', 'all'),
+      new Option('MX / Active Verified', 'verified'),
+      new Option('Unverified / Pending', 'unverified')
+    );
+    b2bStatSel.value = b2bStatusFilter;
+    b2bStatSel.onchange = e => { b2bStatusFilter = e.target.value; renderCurrentPage(); };
+    b2bFilterBar.append(b2bSearch, b2bStatSel);
+
     const bq = b2bQuery.trim().toLowerCase();
-    const bRows = (d.b2bSample || []).filter(c => !bq || `${c.name} ${c.industry} ${c.city} ${c.email || ''} ${c.website || ''}`.toLowerCase().includes(bq));
-    if (bRows.length) {
+    const allB2b = d.b2bSample || [];
+    const bRows = allB2b.filter(c => {
+      const isVerified = c.emailStatus === 'verified_active' || c.emailStatus === 'mx_valid';
+      if (b2bStatusFilter === 'verified' && !isVerified) return false;
+      if (b2bStatusFilter === 'unverified' && isVerified) return false;
+      if (bq && !`${c.name} ${c.industry} ${c.city} ${c.email || ''} ${c.website || ''} ${c.platform || ''}`.toLowerCase().includes(bq)) return false;
+      return true;
+    });
+
+    const b2bTableCard = el('section', '', 'table-card');
+    const b2bMetaBar = el('div', '', 'table-meta-bar');
+    b2bMetaBar.append(el('span', `Shared B2B Contact Index · Showing ${bRows.length} of ${allB2b.length} previewed (${(k.b2bIndexCount || 0).toLocaleString()} total indexed)`));
+    if (bq || b2bStatusFilter !== 'all') {
+      b2bMetaBar.append(btn('Clear Filters', () => {
+        b2bQuery = '';
+        b2bStatusFilter = 'all';
+        renderCurrentPage();
+      }, 'btn-secondary btn-sm'));
+    }
+    b2bTableCard.append(b2bMetaBar);
+
+    if (!bRows.length) {
+      const emptyBox = el('div', '', 'empty-state-box');
+      emptyBox.append(
+        el('strong', 'No indexed B2B records match your query'),
+        el('span', 'Run a business search in the customer workspace or clear filters to inspect indexed companies.'),
+        btn('Reset Index Filters', () => { b2bQuery = ''; b2bStatusFilter = 'all'; renderCurrentPage(); }, 'btn-soft')
+      );
+      b2bTableCard.append(emptyBox);
+    } else {
+      const tWrap = el('div', '', 'table-wrap');
+      const tbl = el('table', '', 'crm-table');
+      tbl.innerHTML = '<thead><tr><th>Company &amp; Domain</th><th>Industry &amp; Market</th><th>Contact Email</th><th>Platform &amp; Audit Score</th><th>Verification</th></tr></thead>';
+      const tb = el('tbody');
       for (const c of bRows) {
-        const r = el('div', '', 'feed-row');
-        r.append(
-          el('span', `${c.name} (${c.industry}${c.city ? ' · ' + c.city : ''}) — ${c.email || c.website || 'No domain'}`),
-          el('span', c.emailStatus || (c.auditScore !== null ? `Score ${c.auditScore}` : c.platform || 'Indexed'), c.emailStatus === 'verified_active' || c.emailStatus === 'mx_valid' ? 'pill paid' : 'pill neutral')
+        const tr = el('tr');
+        const tdName = el('td');
+        tdName.append(
+          el('strong', c.name || 'Unnamed Business'),
+          el('div', c.website || 'No website recorded', 'mono-ref sub-meta-line')
         );
-        b2bFeed.append(r);
+
+        const tdInd = el('td');
+        tdInd.append(
+          el('div', c.industry || 'General Business'),
+          el('div', c.city || 'Unspecified market', 'sub-meta-line')
+        );
+
+        const tdEmail = el('td', c.email || '—', 'mono-ref');
+
+        const tdPlat = el('td', '', 'tabular-num');
+        tdPlat.append(
+          el('div', c.platform || 'Custom / Website'),
+          el('div', c.auditScore !== null && c.auditScore !== undefined ? `Audit Score: ${c.auditScore}/100` : 'Audit pending', 'sub-meta-line')
+        );
+
+        const tdVer = el('td');
+        const isOk = c.emailStatus === 'verified_active' || c.emailStatus === 'mx_valid';
+        const stLbl = c.emailStatus === 'verified_active'
+          ? 'Verified Active'
+          : c.emailStatus === 'mx_valid'
+            ? 'MX Valid'
+            : (c.emailStatus || 'Indexed');
+        tdVer.append(el('span', stLbl, `status-label ${isOk ? 'ok' : 'muted'}`));
+
+        tr.append(tdName, tdInd, tdEmail, tdPlat, tdVer);
+        tb.append(tr);
+      }
+      tbl.append(tb);
+      tWrap.append(tbl);
+      b2bTableCard.append(tWrap);
+    }
+
+    main.replaceChildren(head, intelKpis, split, g1, g2, provCard, b2bFilterBar, b2bTableCard);
+    return;
+  }
+
+  if (activePage === 'broadcast') {
+    const head = el('div', '', 'page-head');
+    const hLeft = el('div');
+    hLeft.append(el('h1', 'Broadcast Center & Customer Announcements'), el('p', 'Create, publish, pause, or broadcast real-time announcements, feature updates, and promotional offers to customer notification bells.'));
+    head.append(hLeft, btn('Export Broadcasts CSV', () => exportBroadcastsCsv(d.announcements || []), 'btn-secondary', 'fileText'));
+
+    const kpis = el('div', '', 'kpi-grid-4');
+    const totalAnn = (d.announcements || []).length;
+    const activeAnn = (d.announcements || []).filter(a => a.active !== false).length;
+    kpis.append(
+      makeKpiCard('Total Broadcasts', totalAnn, 'Configured announcements', 'megaphone'),
+      makeKpiCard('Active Broadcasts', activeAnn, 'Currently visible in bells', 'bell', 'blue'),
+      makeKpiCard('Target Audience', 'All Tiers', 'Free, Silver, Gold, Premium, Diamond', 'users', 'purple'),
+      makeKpiCard('Delivery System', 'Real-Time Poll', 'Auto-synced across customer workspaces', 'zap', 'green')
+    );
+
+    const g = el('div', '', 'grid-2');
+    const annCard = el('section', '', 'card stack');
+    annCard.append(el('h2', 'Compose New Customer Broadcast'), el('p', 'Announcements appear instantly in customer notification bells with target tier filtering.', 'card-sub'));
+    const annForm = el('form', '', 'stack');
+    const aTitle = field('Broadcast Title', 'title', '', { placeholder: 'e.g. Flash Offer: Use LAUNCH7 for 7 Days of Gold!', required: 'true' });
+    const aMsg = field('Announcement Message', 'message', '', { placeholder: 'Detailed message body shown inside customer notification bells…', required: 'true' });
+    const aTW = el('label'); aTW.append(el('span', 'Target Audience Tier'));
+    const aT = el('select');
+    aT.append(
+      new Option('All Customers', 'all'),
+      new Option('Basic (Free) Only', 'basic'),
+      new Option('Silver Only', 'silver'),
+      new Option('Gold Only', 'gold'),
+      new Option('Premium Only', 'premium'),
+      new Option('Diamond Only', 'diamond')
+    );
+    aTW.append(aT);
+    const aBtn = btn('Publish Broadcast Announcement', null, 'btn-primary', 'megaphone'); aBtn.type = 'submit';
+    annForm.append(aTitle, aMsg, aTW, aBtn);
+    annForm.onsubmit = async e => {
+      e.preventDefault();
+      try {
+        await api('/api/admin/broadcast', {
+          addAnnouncement: {
+            title: aTitle.lastChild.value.trim(),
+            message: aMsg.lastChild.value.trim(),
+            targetTier: aT.value,
+            ctaHash: '#profile'
+          }
+        });
+        toast('Published customer broadcast successfully!');
+        loadOverview(false);
+      } catch (err) { toast(err.message, true); }
+    };
+    annCard.append(annForm);
+
+    const historyCard = el('section', '', 'card stack');
+    historyCard.append(el('h2', 'Active & Past Broadcast History'), el('p', 'Manage, pause, resume, or remove previously sent customer broadcasts.', 'card-sub'));
+    const aFeed = el('div', '', 'feed-list');
+    if ((d.announcements || []).length) {
+      for (const a of d.announcements || []) {
+        const r = el('div', '', 'feed-row');
+        const leftBox = el('div', '', 'actions');
+        leftBox.append(
+          el('span', a.active !== false ? 'Live' : 'Paused', a.active !== false ? 'pill paid' : 'pill neutral'),
+          el('span', `[${String(a.targetTier || 'all').toUpperCase()}] ${a.title} — ${a.message}`)
+        );
+        const rActs = el('div', '', 'actions');
+        rActs.append(
+          btn(a.active !== false ? 'Pause' : 'Resume', async () => {
+            await api('/api/admin/broadcast', { toggleAnnouncementId: a.id });
+            toast(`${a.active !== false ? 'Paused' : 'Resumed'} announcement.`);
+            loadOverview(false);
+          }, 'btn-secondary btn-sm'),
+          btn('Remove', () => {
+            openConfirmDialog({
+              title: 'Remove Announcement',
+              message: `Permanently delete broadcast "${a.title}"?`,
+              confirmLabel: 'Remove',
+              danger: true,
+              onConfirm: async () => {
+                await api('/api/admin/broadcast', { deleteAnnouncementId: a.id });
+                toast('Removed customer announcement.');
+                loadOverview(false);
+              }
+            });
+          }, 'btn-danger btn-sm')
+        );
+        r.append(leftBox, rActs);
+        aFeed.append(r);
       }
     } else {
-      b2bFeed.append(el('p', 'No indexed B2B records match your query yet.', 'card-sub'));
+      aFeed.append(el('p', 'No broadcasts have been published yet.', 'card-sub'));
     }
-    b2bCard.append(b2bHead, b2bTools, b2bFeed);
+    historyCard.append(aFeed);
+    g.append(annCard, historyCard);
 
-    main.replaceChildren(head, intelKpis, funnelAndProviders, g1, g2, b2bCard);
+    main.replaceChildren(head, kpis, g);
     return;
   }
 
   if (activePage === 'system') {
     const h = d.systemHealth || {};
+    const apiU = d.apiUsage || {};
     const head = el('div', '', 'page-head');
     const hLeft = el('div');
-    hLeft.append(el('h1', 'System Health, Customer Broadcasts & Audit Log'), el('p', 'Environment readiness checks, global customer bell announcements (pause/resume), co-admin permissions, and searchable security audit logs.'));
+    hLeft.append(el('h1', 'System Health, API Monitoring & Audit Log'), el('p', 'Real-time system API request metrics, token telemetry, environment readiness checks, co-admin permissions, and security audit logs.'));
     head.append(hLeft, btn('Export Audit CSV', () => exportAuditCsv(d.auditLog || []), 'btn-secondary', 'fileText'));
 
     const kpis = el('div', '', 'kpi-grid-4');
     kpis.append(
-      makeKpiCard('Supabase Postgres', h.supabaseConfigured ? (h.supabaseConnected ? `${h.supabaseLatencyMs}ms` : 'Offline') : 'Local JSON', `${h.dbCounts?.users || 0} users · ${h.dbCounts?.leads || 0} leads`, 'database'),
-      makeKpiCard('Paystack & Billing', h.paystackConfigured ? `Active (${h.paystackCurrency || 'Auto'})` : 'Not Set', h.webhookSecretConfigured ? 'Webhook HMAC Active' : 'No webhook secret set', 'crown', 'amber'),
-      makeKpiCard('Google Gmail & AI', h.gmailOAuthConfigured ? 'Gmail Linked' : 'No OAuth', h.geminiConfigured ? 'Gemini 2.5 Active' : 'Smart Fallback', 'sparkles', 'purple'),
-      makeKpiCard('Node Server Runtime', `${h.memoryRssMb || 0} MB RSS`, `Uptime: ${Math.floor((h.uptimeSeconds || 0) / 60)}m · Heap ${h.heapUsedMb || 0} MB`, 'zap', 'blue')
+      makeKpiCard('Total API Requests', apiU.totalCalls || 0, `${apiU.errorRatePct || 0}% error rate`, 'zap'),
+      makeKpiCard('Gemini AI Tokens', `${apiU.totalTokens || 0} tokens`, `${apiU.geminiCalls || 0} AI inference calls`, 'sparkles', 'purple'),
+      makeKpiCard('Avg API Latency', `${apiU.avgLatencyMs || 0}ms`, `Search: ${apiU.searchCalls || 0} · Paystack: ${apiU.paystackCalls || 0}`, 'activity', 'blue'),
+      makeKpiCard('Node Runtime', `${h.memoryRssMb || 0} MB RSS`, `Uptime: ${Math.floor((h.uptimeSeconds || 0) / 60)}m`, 'database', 'green')
     );
 
     const envCard = el('section', '', 'card stack');
@@ -2311,6 +2599,56 @@ function renderCurrentPage() {
       envGrid.append(box);
     }
     envCard.append(envGrid);
+
+    const quotaCard = el('section', '', 'card stack');
+    quotaCard.append(el('h2', 'Real-Time API Quota & Rate-Limit Monitoring'), el('p', 'Daily consumption quotas and rate-limit ceilings for Tavily, Serper, and Gemini AI APIs.', 'card-sub'));
+    const quotaGrid = el('div', '', 'grid-3');
+
+    const geminiTokens = apiU.totalTokens || 0;
+    const geminiLimit = 1000000;
+    const geminiPct = Math.min(100, Math.round((geminiTokens / geminiLimit) * 100));
+
+    const tavilyCalls = apiU.tavilyCallsToday || 0;
+    const tavilyLimit = 1000;
+    const tavilyPct = Math.min(100, Math.round((tavilyCalls / tavilyLimit) * 100));
+
+    const serperCalls = apiU.serperCallsToday || 0;
+    const serperLimit = 2500;
+    const serperPct = Math.min(100, Math.round((serperCalls / serperLimit) * 100));
+
+    for (const [name, current, limit, pct, defaultStatus, unit] of [
+      ['Gemini AI API', geminiTokens, geminiLimit, geminiPct, 'Healthy', 'tokens'],
+      ['Tavily Web Search', tavilyCalls, tavilyLimit, tavilyPct, 'Optimal', 'queries'],
+      ['Serper Google Search', serperCalls, serperLimit, serperPct, 'Active', 'queries']
+    ]) {
+      const box = el('div', '', 'card stack');
+      box.style.padding = '16px';
+      box.style.background = 'var(--surface-alt)';
+      box.style.transition = 'transform 200ms ease, box-shadow 200ms ease';
+      box.onmouseenter = () => { box.style.transform = 'translateY(-2px)'; box.style.boxShadow = '0 8px 24px rgba(15, 23, 42, 0.08)'; };
+      box.onmouseleave = () => { box.style.transform = 'none'; box.style.boxShadow = 'none'; };
+
+      const status = pct >= 85 ? 'Critical (>85%)' : pct >= 70 ? 'Warning (70%)' : defaultStatus;
+      const statusClass = pct >= 85 ? 'pill danger' : pct >= 70 ? 'pill amber' : 'pill paid';
+
+      const hRow = el('div', '', 'card-head');
+      hRow.append(el('strong', name), el('span', status, statusClass));
+      const barWrap = el('div', '', 'progress-wrap');
+      barWrap.style.height = '8px';
+      barWrap.style.background = 'rgba(15, 23, 42, 0.08)';
+      barWrap.style.borderRadius = '4px';
+      barWrap.style.overflow = 'hidden';
+      const barFill = el('div');
+      barFill.style.height = '100%';
+      barFill.style.width = `${Math.max(3, pct)}%`;
+      barFill.style.background = pct >= 85 ? '#ef4444' : pct >= 70 ? '#f59e0b' : 'var(--accent)';
+      barFill.style.transition = 'width 600ms cubic-bezier(0.34, 1.56, 0.64, 1), background-color 350ms ease';
+      barWrap.append(barFill);
+      const meta = el('small', `${current.toLocaleString()} / ${limit.toLocaleString()} ${unit} (${pct}%)`);
+      box.append(hRow, barWrap, meta);
+      quotaGrid.append(box);
+    }
+    quotaCard.append(quotaGrid);
 
     const g = el('div', '', 'grid-2');
 
@@ -2433,7 +2771,30 @@ function renderCurrentPage() {
     }
     logCard.append(logHead, logTools, logFeed);
 
-    main.replaceChildren(head, kpis, envCard, g, logCard);
+    const apiLogsCard = el('section', '', 'card stack');
+    const apiHead = el('div', '', 'card-head');
+    apiHead.append(el('h2', 'System API Usage & Performance Telemetry'), btn('Export API Logs CSV', () => exportApiLogsCsv(d.apiUsageLogs || []), 'btn-secondary', 'fileText'));
+    const apiFeed = el('div', '', 'feed-list');
+    const apiLogs = d.apiUsageLogs || [];
+    if (apiLogs.length) {
+      for (const l of apiLogs.slice(0, 30)) {
+        const r = el('div', '', 'feed-row');
+        r.append(
+          el('span', `[${l.service.toUpperCase()}] ${l.method} ${l.endpoint} — Status ${l.status} (${l.latencyMs}ms, ${l.tokens} tokens)`),
+          el('small', new Date(l.time).toLocaleTimeString())
+        );
+        apiFeed.append(r);
+      }
+    } else {
+      apiFeed.append(el('p', 'No system API calls logged yet. Execute searches, audits, or webhooks to populate telemetry.', 'card-sub'));
+    }
+    apiLogsCard.append(apiHead, apiFeed);
+
+    const quotaBanner = buildQuotaAlertBanner(apiU);
+    const sysNodes = [head];
+    if (quotaBanner) sysNodes.push(quotaBanner);
+    sysNodes.push(kpis, envCard, quotaCard, apiLogsCard, g, logCard);
+    main.replaceChildren(...sysNodes);
   }
 }
 

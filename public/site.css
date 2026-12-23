@@ -1810,23 +1810,47 @@ a {
 }
 
 .pricing-billing-toggle {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 4px;
   padding: 4px;
-  border-radius: 10px;
+  border-radius: 12px;
   border: 1px solid var(--line);
   background: var(--surface-alt);
+  isolation: isolate;
+}
+
+.billing-toggle-pill {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  bottom: 4px;
+  width: 88px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
+  z-index: 0;
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform, width;
+  transition:
+    transform 360ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    width 320ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    opacity 150ms ease;
 }
 
 .billing-toggle-btn {
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   gap: 8px;
   min-height: 40px;
   padding: 0 14px;
   border: 0;
-  border-radius: 7px;
+  border-radius: 8px;
   background: transparent;
   color: var(--ink-muted);
   font-family: var(--font-sans);
@@ -1834,17 +1858,20 @@ a {
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 180ms var(--ease), color 180ms var(--ease), box-shadow 180ms var(--ease);
+  transition: color 180ms var(--ease), transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
 .billing-toggle-btn:hover {
   color: var(--ink);
 }
 
+.billing-toggle-btn:active {
+  transform: scale(0.97);
+}
+
 .billing-toggle-btn.is-active {
-  background: var(--surface);
+  background: transparent;
   color: var(--ink);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
 }
 
 .billing-discount-badge {
@@ -1858,11 +1885,21 @@ a {
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.02em;
+  transition: background-color 220ms var(--ease), color 220ms var(--ease), transform 260ms cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
 .billing-toggle-btn.is-active .billing-discount-badge {
   background: var(--accent);
   color: #ffffff;
+  transform: scale(1.03);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .billing-toggle-pill,
+  .billing-toggle-btn,
+  .billing-discount-badge {
+    transition: none !important;
+  }
 }
 
 .pricing-cycle-note {
@@ -2062,5 +2099,149 @@ a {
     transform: none !important;
   }
 }
+
+.feature-comparison-dialog {
+  padding: 0;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  border-radius: 16px;
+  background: var(--surface);
+  color: var(--ink);
+  width: min(92vw, 1020px);
+  max-height: 85vh;
+  box-shadow: 0 24px 48px -12px rgba(15, 23, 42, 0.25);
+  animation: modalScaleUp 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.feature-comparison-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.55);
+  backdrop-filter: blur(4px);
+  animation: fadeIn 180ms ease forwards;
+}
+
+.comparison-dialog-inner {
+  display: flex;
+  flex-direction: column;
+  max-height: 85vh;
+  padding: 24px;
+}
+
+.comparison-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 20px;
+}
+
+.comparison-head h3 {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin: 0 0 4px;
+}
+
+.comparison-head p {
+  font-size: 13.5px;
+  color: var(--ink-subtle);
+  margin: 0;
+}
+
+.comparison-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+  padding-bottom: 12px;
+}
+
+.comparison-tab {
+  padding: 7px 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: var(--surface-alt);
+  color: var(--ink-muted);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 160ms var(--ease);
+}
+
+.comparison-tab:hover {
+  background: rgba(15, 23, 42, 0.06);
+  color: var(--ink);
+}
+
+.comparison-tab.is-active {
+  background: var(--accent);
+  color: #fff;
+  border-color: transparent;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.15);
+}
+
+.comparison-table-scroll {
+  flex: 1;
+  overflow: auto;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 12px;
+}
+
+.comparison-matrix-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+  text-align: left;
+}
+
+.comparison-matrix-table th,
+.comparison-matrix-table td {
+  padding: 12px 16px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.06);
+  white-space: nowrap;
+}
+
+.comparison-matrix-table th {
+  background: var(--surface-alt);
+  font-weight: 700;
+  color: var(--ink);
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+
+.comparison-matrix-table tr:hover td {
+  background: rgba(15, 23, 42, 0.02);
+}
+
+.comparison-matrix-table .col-featured {
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.comparison-foot {
+  margin-top: 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--ink-subtle);
+}
+
+.comparison-foot a {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: underline;
+}
+
+@keyframes modalScaleUp {
+  from { opacity: 0; transform: scale(0.95) translateY(10px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 
 

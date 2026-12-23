@@ -2339,7 +2339,7 @@ test('annual billing cycle applies 20% discount across quotes, webhooks, landing
   assert.ok(!/\bwindow\.confirm\b|\bconfirm\(/.test(adminJs));
   assert.ok(adminJs.includes('Live Poll: On (30s)'));
   assert.ok(adminJs.includes('Export Ledger CSV'));
-  assert.ok(adminJs.includes('Shared B2B Index Inspector'));
+  assert.ok(adminJs.includes('Shared B2B Contact Index'));
   assert.ok(adminJs.includes('Export Audit CSV'));
   assert.ok(adminJs.includes('/api/admin/billing/dismiss-pending'));
   assert.ok(adminJs.includes('/api/admin/billing/refresh-fx'));
@@ -2386,6 +2386,26 @@ test('dedicated Subscriptions & Paystack Transaction Log Viewer tab records logs
   assert.ok(adminJs.includes('Paystack Transaction, Webhook & Override Log Viewer'));
 });
 
+test('pricing billing toggle uses sliding spring pill and Usage & Telemetry matches executive view layout', async () => {
+  const { readFile: rf } = await import('node:fs/promises');
+  const [indexHtml, siteCss, adminJs, adminCss] = await Promise.all([
+    rf(new URL('../public/index.html', import.meta.url), 'utf8'),
+    rf(new URL('../public/site.css', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.js', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.css', import.meta.url), 'utf8')
+  ]);
 
+  assert.ok(indexHtml.includes('billing-toggle-pill'));
+  assert.ok(indexHtml.includes('syncTogglePill'));
+  assert.ok(siteCss.includes('.billing-toggle-pill'));
+  assert.ok(siteCss.includes('cubic-bezier(0.34, 1.56, 0.64, 1)'));
+  assert.ok(siteCss.includes('prefers-reduced-motion'));
 
-
+  assert.ok(adminJs.includes('Usage, Engine Telemetry & B2B Index'));
+  assert.ok(adminJs.includes('14-Day Engine Usage & Telemetry'));
+  assert.ok(adminJs.includes('Lead-to-Reply Conversion Funnel'));
+  assert.ok(adminJs.includes('telemetryMetric'));
+  assert.ok(adminJs.includes('exportB2bCsv'));
+  assert.ok(adminJs.includes('Shared B2B Contact Index'));
+  assert.ok(adminCss.includes('.chart-summary-strip'));
+});

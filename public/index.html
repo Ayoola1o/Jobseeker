@@ -240,12 +240,14 @@
 
         <div class="pricing-billing-bar">
           <div class="pricing-billing-toggle" role="group" aria-label="Billing frequency">
+            <span class="billing-toggle-pill" aria-hidden="true"></span>
             <button type="button" class="billing-toggle-btn is-active" data-billing-cycle="monthly" aria-pressed="true">Monthly</button>
             <button type="button" class="billing-toggle-btn" data-billing-cycle="annual" aria-pressed="false">
               <span>Annual</span>
               <span class="billing-discount-badge">Save 20%</span>
             </button>
           </div>
+          <button type="button" id="open-comparison-modal" class="btn btn-secondary btn-sm" aria-haspopup="dialog">Compare All Capabilities Side-by-Side</button>
           <p id="pricing-fx-note" class="pricing-fx-note" hidden></p>
         </div>
 
@@ -853,11 +855,23 @@
     (() => {
       const fxNote = document.getElementById('pricing-fx-note');
       const localNodes = document.querySelectorAll('[data-local-plan]');
+      const toggleGroup = document.querySelector('.pricing-billing-toggle');
+      const togglePill = toggleGroup ? toggleGroup.querySelector('.billing-toggle-pill') : null;
       const toggleButtons = document.querySelectorAll('[data-billing-cycle]');
       const planCards = document.querySelectorAll('[data-plan-card]');
       const tablePriceLabel = document.getElementById('pricing-table-price-label');
       let currentCycle = 'monthly';
       let fxSnapshot = null;
+
+      const syncTogglePill = () => {
+        if (!toggleGroup || !togglePill) return;
+        const activeBtn = toggleGroup.querySelector(`[data-billing-cycle="${currentCycle}"]`);
+        if (!activeBtn) return;
+        const x = activeBtn.offsetLeft - 4;
+        togglePill.style.width = `${activeBtn.offsetWidth}px`;
+        togglePill.style.transform = `translate3d(${Math.max(0, x)}px, 0, 0)`;
+        togglePill.style.opacity = '1';
+      };
 
       const fmtUsd = val => {
         const num = Math.round(Number(val) * 100) / 100;
@@ -871,6 +885,7 @@
           btn.classList.toggle('is-active', active);
           btn.setAttribute('aria-pressed', String(active));
         });
+        requestAnimationFrame(syncTogglePill);
 
         planCards.forEach(card => {
           const planKey = card.getAttribute('data-plan-card');
@@ -949,6 +964,11 @@
           renderPricingCycle();
         });
       });
+      window.addEventListener('resize', syncTogglePill);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(syncTogglePill).catch(() => {});
+      }
+      requestAnimationFrame(syncTogglePill);
 
       if (!localNodes.length) return;
       let tz = '';
@@ -966,6 +986,188 @@
         })
         .catch(() => {});
     })();
+
+    // Feature Comparison Modal & Tab Switcher
+    const compareModal = document.createElement('dialog');
+    compareModal.id = 'feature-comparison-modal';
+    compareModal.className = 'feature-comparison-dialog';
+    compareModal.innerHTML = `
+      <div class="comparison-dialog-inner">
+        <div class="comparison-head">
+          <div>
+            <h3>Side-by-Side Capability &amp; Quota Matrix</h3>
+            <p>Compare all features across Free, Silver, Gold, Premium, and Diamond tiers.</p>
+          </div>
+          <button type="button" id="close-comparison-modal" class="icon-btn" aria-label="Close comparison">
+            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+          </button>
+        </div>
+        <div class="comparison-tabs" role="tablist">
+          <button type="button" class="comparison-tab is-active" data-comp-cat="all" role="tab" aria-selected="true">All Capabilities</button>
+          <button type="button" class="comparison-tab" data-comp-cat="core" role="tab" aria-selected="false">Core Quotas</button>
+          <button type="button" class="comparison-tab" data-comp-cat="discovery" role="tab" aria-selected="false">Discovery &amp; Scrapers</button>
+          <button type="button" class="comparison-tab" data-comp-cat="ai" role="tab" aria-selected="false">AI Pitch &amp; Personas</button>
+          <button type="button" class="comparison-tab" data-comp-cat="outreach" role="tab" aria-selected="false">Gmail &amp; Outreach</button>
+          <button type="button" class="comparison-tab" data-comp-cat="export" role="tab" aria-selected="false">Export &amp; Integrations</button>
+        </div>
+        <div class="comparison-table-scroll" tabindex="0">
+          <table class="comparison-matrix-table">
+            <thead>
+              <tr>
+                <th>Capability / Feature</th>
+                <th>Free</th>
+                <th>Silver</th>
+                <th class="col-featured">Gold</th>
+                <th>Premium</th>
+                <th>Diamond</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr data-cat="core">
+                <td><strong>Monthly Price</strong></td>
+                <td>$0 / forever</td>
+                <td>$29 / mo</td>
+                <td class="col-featured">$79 / mo</td>
+                <td>$199 / mo</td>
+                <td>$499 / mo</td>
+              </tr>
+              <tr data-cat="core">
+                <td><strong>Daily Searches</strong></td>
+                <td>10 / day</td>
+                <td>40 / day</td>
+                <td class="col-featured">150 / day</td>
+                <td>500 / day</td>
+                <td>Unlimited</td>
+              </tr>
+              <tr data-cat="core">
+                <td><strong>Daily Leads Discovered</strong></td>
+                <td>50 / day</td>
+                <td>300 / day</td>
+                <td class="col-featured">1,000 / day</td>
+                <td>4,000 / day</td>
+                <td>Unlimited</td>
+              </tr>
+              <tr data-cat="core">
+                <td><strong>Daily Outreach Emails</strong></td>
+                <td>150 / day</td>
+                <td>300 / day</td>
+                <td class="col-featured">500 / day</td>
+                <td>700 / day</td>
+                <td>1,000 / day</td>
+              </tr>
+              <tr data-cat="discovery">
+                <td><strong>Search Page Depth</strong></td>
+                <td>Pages 1–8</td>
+                <td>Pages 1–11</td>
+                <td class="col-featured">Pages 1–15 + Dorks</td>
+                <td>Pages 1–19</td>
+                <td>Pages 1–25+ &amp; Suburbs</td>
+              </tr>
+              <tr data-cat="discovery">
+                <td><strong>E-commerce &amp; Platform Filters</strong></td>
+                <td>Basic (Shopify/Woo)</td>
+                <td>All 13+ Platforms</td>
+                <td class="col-featured">All + Custom Footprints</td>
+                <td>Advanced Tech Stack</td>
+                <td>Full Enterprise Discovery</td>
+              </tr>
+              <tr data-cat="ai">
+                <td><strong>AI Pitch Generation</strong></td>
+                <td>Standard Templates</td>
+                <td>Editable AI Pitches</td>
+                <td class="col-featured">4-Layer Audit Insights</td>
+                <td>Full Dossier Generator</td>
+                <td>White-Label Solution Packs</td>
+              </tr>
+              <tr data-cat="ai">
+                <td><strong>Smart Match &amp; Personas</strong></td>
+                <td>Basic Ranking</td>
+                <td>6 Core Personas</td>
+                <td class="col-featured">Advanced Persona Scoring</td>
+                <td>Multi-Angle Match</td>
+                <td>Custom Weighted Models</td>
+              </tr>
+              <tr data-cat="outreach">
+                <td><strong>Connected Gmail Outreach</strong></td>
+                <td>Single Inbox Test</td>
+                <td>Full Gmail Send/Reply</td>
+                <td class="col-featured">Full Gmail + Templates</td>
+                <td>Multi-Inbox Support</td>
+                <td>Enterprise Relay Integration</td>
+              </tr>
+              <tr data-cat="outreach">
+                <td><strong>Broadcast Batch Limit</strong></td>
+                <td>Up to 150</td>
+                <td>Up to 300</td>
+                <td class="col-featured">Up to 500</td>
+                <td>Up to 1,500</td>
+                <td>Unlimited Broadcasts</td>
+              </tr>
+              <tr data-cat="export">
+                <td><strong>CSV &amp; Data Export</strong></td>
+                <td>Basic CSV</td>
+                <td>Clean Root Domains</td>
+                <td class="col-featured">Full Dossier &amp; Logs</td>
+                <td>Advanced Pipeline Export</td>
+                <td>Automated Webhook &amp; API</td>
+              </tr>
+              <tr data-cat="export">
+                <td><strong>Paystack Checkout Support</strong></td>
+                <td>N/A (Free)</td>
+                <td>Instant Activation</td>
+                <td class="col-featured">Instant + Auto FX</td>
+                <td>Instant + Annual Save 20%</td>
+                <td>Priority Enterprise Support</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="comparison-foot">
+          <p>Need custom enterprise volume or dedicated migration? <a href="/app?mode=signup">Create your account or contact support</a>.</p>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(compareModal);
+
+    const openBtn = document.getElementById('open-comparison-modal');
+    const closeBtn = document.getElementById('close-comparison-modal');
+    if (openBtn) {
+      openBtn.addEventListener('click', () => {
+        if (typeof compareModal.showModal === 'function') compareModal.showModal();
+        else compareModal.setAttribute('open', 'true');
+      });
+    }
+    if (closeBtn) {
+      closeBtn.addEventListener('click', () => {
+        if (typeof compareModal.close === 'function') compareModal.close();
+        else compareModal.removeAttribute('open');
+      });
+    }
+    compareModal.addEventListener('click', e => {
+      const rect = compareModal.getBoundingClientRect();
+      if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+        if (typeof compareModal.close === 'function') compareModal.close();
+        else compareModal.removeAttribute('open');
+      }
+    });
+
+    const compTabs = compareModal.querySelectorAll('.comparison-tab');
+    const compRows = compareModal.querySelectorAll('.comparison-matrix-table tbody tr');
+    compTabs.forEach(tab => {
+      tab.addEventListener('click', () => {
+        compTabs.forEach(t => { t.classList.remove('is-active'); t.setAttribute('aria-selected', 'false'); });
+        tab.classList.add('is-active');
+        tab.setAttribute('aria-selected', 'true');
+        const cat = tab.getAttribute('data-comp-cat');
+        compRows.forEach(row => {
+          if (cat === 'all' || row.getAttribute('data-cat') === cat) {
+            row.style.display = '';
+          } else {
+            row.style.display = 'none';
+          }
+        });
+      });
+    });
   </script>
 </body>
 </html>
