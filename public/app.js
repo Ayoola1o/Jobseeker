@@ -388,6 +388,132 @@ function buildCheckoutHref(tierKey) {
   }
 }
 
+let preferredPaystackCurrency = '';
+let preferredBillingCycle = 'monthly';
+
+function getAnnualDiscountMultiplier() {
+  const pct = Number(account?.billing?.annualDiscountPct ?? 20);
+  return 1 - (Math.min(80, Math.max(0, pct)) / 100);
+}
+
+const FALLBACK_PAYSTACK_CURRENCIES = [
+  { code: 'NGN', symbol: '₦', label: 'Nigerian Naira', rate: 1600, decimals: 0 },
+  { code: 'GHS', symbol: 'GH₵', label: 'Ghanaian Cedi', rate: 15.5, decimals: 2 },
+  { code: 'KES', symbol: 'KSh', label: 'Kenyan Shilling', rate: 129, decimals: 0 },
+  { code: 'ZAR', symbol: 'R', label: 'South African Rand', rate: 18.2, decimals: 2 },
+  { code: 'EGP', symbol: 'E£', label: 'Egyptian Pound', rate: 50, decimals: 2 },
+  { code: 'XOF', symbol: 'CFA', label: 'West African CFA Franc', rate: 615, decimals: 0 },
+  { code: 'USD', symbol: '$', label: 'US Dollar', rate: 1, decimals: 2 }
+];
+
+function getBrowserCurrencyHints() {
+  let timezone = '';
+  try { timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch {}
+  const locale = navigator.language || '';
+  return { timezone, locale };
+}
+
+function getSupportedPaystackCurrencies() {
+  const srv = account?.billing?.supportedCurrencies;
+  return Array.isArray(srv) && srv.length ? srv : FALLBACK_PAYSTACK_CURRENCIES;
+}
+
+function getPaystackCurrencySpec(currency) {
+  const code = String(currency || 'USD').toUpperCase();
+  const list = getSupportedPaystackCurrencies();
+  return list.find(c => c.code === code) || FALLBACK_PAYSTACK_CURRENCIES.find(c => c.code === code) || FALLBACK_PAYSTACK_CURRENCIES[6];
+}
+
+function getLiveCurrencyRate(currency) {
+  const code = String(currency || 'USD').toUpperCase();
+  if (code === 'USD') return 1;
+  const fxVal = Number(account?.billing?.fxRates?.[code]);
+  if (Number.isFinite(fxVal) && fxVal > 0) return fxVal;
+  return Number(getPaystackCurrencySpec(code).rate || 1);
+}
+
+function isPaystackCheckoutAvailable() {
+  return Boolean(account?.billing?.paystackEnabled);
+}
+
+function getPaystackCheckoutCurrency() {
+  if (account?.billing?.paystackCurrencyPinned && account?.billing?.paystackCurrency) {
+    return String(account.billing.paystackCurrency).toUpperCase();
+  }
+  return preferredPaystackCurrency
+    || String(account?.billing?.detectedCurrency || account?.billing?.paystackCurrency || 'USD').toUpperCase();
+}
+
+function formatLocalConvertedPrice(usdAmount, currency) {
+  const spec = getPaystackCurrencySpec(currency);
+  const rate = getLiveCurrencyRate(spec.code);
+  const converted = usdAmount * rate;
+  const digits = spec.decimals === 0 ? 0 : 2;
+  const rounded = digits === 0 ? Math.round(converted) : Math.round(converted * 100) / 100;
+  const formatted = rounded.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  return `${spec.symbol}${formatted} ${spec.code}`;
+}
+
+function computePlanCycleUsd(tierObj, billingCycle = 'monthly') {
+  const monthlyUsd = Number(tierObj?.monthlyUsd || { basic: 0, silver: 29, gold: 79, premium: 199, diamond: 499 }[tierObj?.key] || 0);
+  const cycle = billingCycle === 'annual' ? 'annual' : 'monthly';
+  const mult = getAnnualDiscountMultiplier();
+  const effectiveMonthlyUsd = cycle === 'annual' ? Math.round(monthlyUsd * mult * 100) / 100 : monthlyUsd;
+  const billingUsd = cycle === 'annual' ? Math.round(monthlyUsd * 12 * mult * 100) / 100 : monthlyUsd;
+  return { cycle, monthlyUsd, effectiveMonthlyUsd, billingUsd };
+}
+
+function formatUsdCompact(num) {
+  const n = Math.round(Number(num) * 100) / 100;
+  return Number.isInteger(n) ? `$${n}` : `$${n.toFixed(2)}`;
+}
+
+function formatPlanCheckoutAmount(tierObj, currency, billingCycle = preferredBillingCycle) {
+  const { cycle, billingUsd } = computePlanCycleUsd(tierObj, billingCycle);
+  if (!billingUsd) return tierObj?.price || 'Free';
+  const suffix = cycle === 'annual' ? '/yr' : '/mo';
+  const code = String(currency || getPaystackCheckoutCurrency() || 'USD').toUpperCase();
+  if (code === 'USD') return `${formatUsdCompact(billingUsd)}${suffix} (USD)`;
+  return `${formatUsdCompact(billingUsd)}${suffix} (${formatLocalConvertedPrice(billingUsd, code)})`;
+}
+
+async function startPaystackCheckout(tierKey, triggerBtn = null, chosenCurrency = '', billingCycle = preferredBillingCycle) {
+  const prevText = triggerBtn?.textContent || '';
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = 'Connecting to Paystack…';
+  }
+  try {
+    const hints = getBrowserCurrencyHints();
+    const res = await api('/api/billing/paystack/initialize', {
+      tier: tierKey,
+      billingCycle: billingCycle === 'annual' ? 'annual' : 'monthly',
+      currency: chosenCurrency || getPaystackCheckoutCurrency(),
+      timezone: hints.timezone,
+      locale: hints.locale
+    });
+    if (res?.authorizationUrl && /^https?:\/\//i.test(res.authorizationUrl)) {
+      report('Redirecting to Paystack secure checkout…');
+      location.assign(res.authorizationUrl);
+      return true;
+    }
+    throw new Error('Paystack did not return a checkout URL.');
+  } catch (err) {
+    const fallbackHref = buildCheckoutHref(tierKey);
+    if (fallbackHref) {
+      location.assign(fallbackHref);
+      return true;
+    }
+    report(err?.message || 'Could not start Paystack checkout.', true);
+    return false;
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = prevText;
+    }
+  }
+}
+
 function showUpgradeModal(reqTierOrLevel, featureTitle, description = '') {
   const list = getDynamicTierList();
   const reqTier = typeof reqTierOrLevel === 'number'
@@ -417,13 +543,96 @@ function showUpgradeModal(reqTierOrLevel, featureTitle, description = '') {
   }
   card.append(ul);
 
+  const paystackReady = isPaystackCheckoutAvailable();
   const checkoutHref = buildCheckoutHref(reqTier.key);
+  let selectedCurr = getPaystackCheckoutCurrency();
+  let selectedCycle = preferredBillingCycle;
+  let currRow = null;
+  let currSelect = null;
+  let payBtn = null;
+
+  const cycleRow = create('div', '', 'actions');
+  cycleRow.style.alignItems = 'center';
+  cycleRow.style.flexWrap = 'wrap';
+  const cycleLbl = create('span', 'Billing Frequency:');
+  cycleLbl.style.fontSize = '13px';
+  cycleLbl.style.fontWeight = '600';
+  const btnMonthly = button('Monthly', () => setCycle('monthly'), selectedCycle === 'monthly' ? '' : 'btn-soft');
+  const btnAnnual = button('Annual (Save 20%)', () => setCycle('annual'), selectedCycle === 'annual' ? '' : 'btn-soft');
+  btnMonthly.style.minHeight = '36px';
+  btnAnnual.style.minHeight = '36px';
+  const cycleSummary = create('small', '', 'small');
+  cycleSummary.style.color = 'var(--muted)';
+  cycleRow.append(cycleLbl, btnMonthly, btnAnnual, cycleSummary);
+
+  function syncCycleUi() {
+    btnMonthly.className = selectedCycle === 'monthly' ? '' : 'btn-soft';
+    btnAnnual.className = selectedCycle === 'annual' ? '' : 'btn-soft';
+    const qInfo = computePlanCycleUsd(reqTier, selectedCycle);
+    cycleSummary.textContent = selectedCycle === 'annual'
+      ? `${formatUsdCompact(qInfo.effectiveMonthlyUsd)}/mo billed ${formatUsdCompact(qInfo.billingUsd)}/yr (20% off)`
+      : `${formatUsdCompact(qInfo.monthlyUsd)}/mo billed monthly`;
+    if (currSelect) {
+      const prevVal = currSelect.value || selectedCurr;
+      currSelect.replaceChildren(
+        ...getSupportedPaystackCurrencies().map(c => new Option(`${c.code} (${c.symbol}) — ${formatPlanCheckoutAmount(reqTier, c.code, selectedCycle)}`, c.code))
+      );
+      currSelect.value = prevVal;
+    }
+    if (payBtn) {
+      payBtn.textContent = `Pay with Paystack — ${formatPlanCheckoutAmount(reqTier, selectedCurr, selectedCycle)} →`;
+    }
+  }
+
+  function setCycle(nextCycle) {
+    selectedCycle = nextCycle === 'annual' ? 'annual' : 'monthly';
+    preferredBillingCycle = selectedCycle;
+    syncCycleUi();
+  }
+
+  if (paystackReady && !account?.billing?.paystackCurrencyPinned) {
+    currRow = create('div', '', 'actions');
+    currRow.style.alignItems = 'center';
+    currRow.style.flexWrap = 'wrap';
+    const currLabel = create('label', 'Paystack Currency:');
+    currLabel.style.fontSize = '13px';
+    currLabel.style.fontWeight = '600';
+    currSelect = create('select');
+    currSelect.style.width = 'auto';
+    currSelect.style.minWidth = '215px';
+    for (const c of getSupportedPaystackCurrencies()) {
+      currSelect.append(
+        new Option(`${c.code} (${c.symbol}) — ${formatPlanCheckoutAmount(reqTier, c.code, selectedCycle)}`, c.code)
+      );
+    }
+    currSelect.value = selectedCurr;
+    const detectedCurr = account?.billing?.detectedCurrency;
+    const fxNote = create(
+      'small',
+      detectedCurr
+        ? `Auto-detected ${detectedCurr}${account?.billing?.detectedCountry ? ` (${account.billing.detectedCountry})` : ''} · Live FX rate`
+        : 'Live USD exchange rate applied',
+      'small'
+    );
+    fxNote.style.color = 'var(--muted)';
+    currSelect.onchange = () => {
+      selectedCurr = currSelect.value;
+      preferredPaystackCurrency = selectedCurr;
+      if (payBtn) payBtn.textContent = `Pay with Paystack — ${formatPlanCheckoutAmount(reqTier, selectedCurr, selectedCycle)} →`;
+    };
+    currRow.append(currLabel, currSelect, fxNote);
+  }
+
   const acts = create('div', '', 'actions');
-  if (checkoutHref) {
+  if (paystackReady) {
+    payBtn = btnWithIcon('crown', `Pay with Paystack — ${formatPlanCheckoutAmount(reqTier, selectedCurr, selectedCycle)} →`, () => {
+      startPaystackCheckout(reqTier.key, payBtn, selectedCurr, selectedCycle);
+    });
+    acts.append(payBtn);
+  } else if (checkoutHref) {
     acts.append(
       btnWithIcon('crown', `Checkout ${reqTier.displayLabel} (${reqTier.price}) →`, () => {
-        window.open(checkoutHref, '_blank', 'noopener');
-        dialog.close();
+        location.assign(checkoutHref);
       })
     );
   }
@@ -431,10 +640,12 @@ function showUpgradeModal(reqTierOrLevel, featureTitle, description = '') {
     btnWithIcon('sparkles', 'Compare Plans / Redeem Code', () => {
       dialog.close();
       location.hash = '#profile';
-    }, checkoutHref ? 'btn-soft' : ''),
+    }, (paystackReady || checkoutHref) ? 'btn-soft' : ''),
     button('Maybe Later', () => dialog.close(), true)
   );
-  box.append(badgeRow, descP, card, acts);
+  syncCycleUi();
+  if (currRow) box.append(badgeRow, descP, card, cycleRow, currRow, acts);
+  else box.append(badgeRow, descP, card, cycleRow, acts);
   show(`Upgrade Required: ${featureTitle}`, box);
 }
 
@@ -11388,6 +11599,19 @@ function renderProfile() {
   };
   promoBar.append(promoCopy, promoForm);
 
+  const cycleBar = create('div', '', 'actions');
+  cycleBar.style.alignItems = 'center';
+  cycleBar.style.marginBottom = '12px';
+  const profMonthlyBtn = button('Monthly Billing', () => {
+    preferredBillingCycle = 'monthly';
+    renderProfile();
+  }, preferredBillingCycle === 'monthly' ? '' : 'btn-soft');
+  const profAnnualBtn = button('Annual Billing (Save 20%)', () => {
+    preferredBillingCycle = 'annual';
+    renderProfile();
+  }, preferredBillingCycle === 'annual' ? '' : 'btn-soft');
+  cycleBar.append(create('strong', 'Billing Frequency:'), profMonthlyBtn, profAnnualBtn);
+
   const cardsGrid = create('div', '', 'plan-cards-grid');
   for (const t of getDynamicTierList()) {
     const isCurrent = t.key === activeTier.key;
@@ -11397,10 +11621,23 @@ function renderProfile() {
     const medalRow = create('div', '', 'tier-card-medal-row');
     const titleBlock = create('div');
     const h3 = create('h3', t.displayLabel);
-    const priceTag = create('small', t.price, 'small');
+    const activeCurr = getPaystackCheckoutCurrency();
+    const qInfo = computePlanCycleUsd(t, preferredBillingCycle);
+    const priceLabel = qInfo.monthlyUsd === 0
+      ? t.price
+      : (qInfo.cycle === 'annual'
+          ? `${formatUsdCompact(qInfo.effectiveMonthlyUsd)}/mo (${formatUsdCompact(qInfo.billingUsd)}/yr)`
+          : `${formatUsdCompact(qInfo.monthlyUsd)}/mo`);
+    const priceTag = create('small', priceLabel, 'small');
     priceTag.style.fontWeight = '700';
     priceTag.style.color = 'var(--green)';
     titleBlock.append(h3, priceTag);
+    if (qInfo.billingUsd > 0 && activeCurr && activeCurr !== 'USD') {
+      const localSub = create('div', `≈ ${formatLocalConvertedPrice(qInfo.billingUsd, activeCurr)}/${qInfo.cycle === 'annual' ? 'yr' : 'mo'} (${account?.billing?.detectedCurrency === activeCurr ? 'Auto-detected' : 'Live rate'})`, 'small');
+      localSub.style.fontSize = '11.5px';
+      localSub.style.color = 'var(--muted)';
+      titleBlock.append(localSub);
+    }
     medalRow.append(planBadgeEl(t.key, 48), titleBlock);
     tc.append(medalRow, create('p', t.tagline, 'tier-tagline'));
 
@@ -11427,17 +11664,22 @@ function renderProfile() {
       curBtn.disabled = true;
       ctaWrap.append(curBtn);
     } else if (t.level > activeTier.level) {
-      if (checkoutHref) {
-        ctaWrap.append(btnWithIcon('crown', `Upgrade to ${t.label} →`, () => window.open(checkoutHref, '_blank', 'noopener')));
+      if (isPaystackCheckoutAvailable()) {
+        const payTierBtn = btnWithIcon('crown', `Pay with Paystack (${t.label}) →`, () => {
+          showUpgradeModal(t, `${t.displayLabel} Plan`, `Upgrade to ${t.displayLabel} (${priceLabel}) via Paystack card, bank transfer, or mobile money.`);
+        });
+        ctaWrap.append(payTierBtn);
+      } else if (checkoutHref) {
+        ctaWrap.append(btnWithIcon('crown', `Upgrade to ${t.label} →`, () => location.assign(checkoutHref)));
       } else {
-        ctaWrap.append(btnWithIcon('crown', `Upgrade to ${t.label}`, () => showUpgradeModal(t, `${t.displayLabel} Plan`, `Upgrade to ${t.displayLabel} (${t.price}) or enter a promo code above.`)));
+        ctaWrap.append(btnWithIcon('crown', `Upgrade to ${t.label}`, () => showUpgradeModal(t, `${t.displayLabel} Plan`, `Upgrade to ${t.displayLabel} (${priceLabel}) or enter a promo code above.`)));
       }
     }
 
     tc.append(statBox, feats, ctaWrap);
     cardsGrid.append(tc);
   }
-  plansSection.append(pHead, promoBar, cardsGrid);
+  plansSection.append(pHead, promoBar, cycleBar, cardsGrid);
 
   const personaSection = buildPersonaAndAddedToolsCard(() => renderProfile());
   container.replaceChildren(hero, kpiGrid, personaSection, infoGrid, midGrid, plansSection);
@@ -13373,34 +13615,6 @@ function syncDiscoverModeUi() {
   if (resultsPanel) resultsPanel.hidden = false;
 }
 
-function renderPlaybookStrip() {
-  const strip = $('#leadgen-playbook-strip');
-  if (!strip) return;
-  const cards = STARTER_LEADGEN_TIPS.map(tip => {
-    const c = create('article', '', 'playbook-card');
-    const body = create('div', '', 'stack');
-    body.style.gap = '4px';
-    body.append(create('h3', tip.title), create('p', tip.summary));
-    const act = button(tip.ctaLabel + ' →', () => {
-      if (tip.targetAction === 'sequences') {
-        campaignView = 'sequences';
-        location.hash = '#broadcast';
-      } else if (tip.targetAction === 'b2b_db') {
-        discoverMode = 'live';
-        syncDiscoverModeUi();
-        $('#industry-input')?.focus();
-      } else {
-        campaignView = 'playbook';
-        location.hash = '#broadcast';
-      }
-    }, 'btn-soft');
-    act.style.alignSelf = 'flex-start';
-    c.append(body, act);
-    return c;
-  });
-  strip.replaceChildren(...cards);
-}
-
 async function runB2bDatabaseSearch(filters = {}) {
   if (b2bLoading) return;
   b2bLoading = true;
@@ -13573,7 +13787,6 @@ function initDiscoverControls() {
       advToggle.setAttribute('aria-expanded', String(willOpen));
     };
   }
-  renderPlaybookStrip();
   syncDiscoverTierControls();
   syncDiscoverModeUi();
 }
@@ -15044,6 +15257,7 @@ $('#auth-form').onsubmit = async event => {
       return;
     }
     applyUserSession(data.user, data.leads, data.settings, data.mailbox);
+    await handlePostAuthBillingFlows();
   } catch (error) {
     errEl.textContent = error.message; errEl.hidden = false;
   } finally {
@@ -15058,7 +15272,264 @@ $('#logout-btn').onclick = async () => {
   showAuthScreen();
 };
 
-const oauthResult = new URLSearchParams(location.search).get('gmail');
+const initialUrlParams = new URLSearchParams(location.search);
+const rawReturnRef = (
+  initialUrlParams.get('paystack') === 'verify' ||
+  (!initialUrlParams.get('code') && (initialUrlParams.get('reference') || initialUrlParams.get('trxref')))
+)
+  ? (initialUrlParams.get('reference') || initialUrlParams.get('trxref') || '').trim()
+  : '';
+if (/^[A-Za-z0-9._-]{6,100}$/.test(rawReturnRef)) {
+  try { sessionStorage.setItem('jobhunta.pendingPaystackRef', rawReturnRef); } catch {}
+}
+let pendingPaystackRef = /^[A-Za-z0-9._-]{6,100}$/.test(rawReturnRef)
+  ? rawReturnRef
+  : (() => {
+      try {
+        const stored = (sessionStorage.getItem('jobhunta.pendingPaystackRef') || '').trim();
+        return /^[A-Za-z0-9._-]{6,100}$/.test(stored) ? stored : '';
+      } catch {
+        return '';
+      }
+    })();
+let pendingRequestedPlan = ['silver', 'gold', 'premium', 'diamond'].includes((initialUrlParams.get('plan') || '').trim().toLowerCase())
+  ? (initialUrlParams.get('plan') || '').trim().toLowerCase()
+  : '';
+const rawInitialCycle = (initialUrlParams.get('cycle') || '').trim().toLowerCase();
+if (rawInitialCycle === 'annual' || rawInitialCycle === 'monthly') {
+  preferredBillingCycle = rawInitialCycle;
+}
+
+async function showPaystackVerificationModal(ref) {
+  const wrap = create('div', '', 'paystack-verify-modal stack');
+  let redirectTimer = null;
+  let countdownInterval = null;
+  let cleanedUp = false;
+
+  const clearTimers = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (redirectTimer) { clearTimeout(redirectTimer); redirectTimer = null; }
+    if (countdownInterval) { clearInterval(countdownInterval); countdownInterval = null; }
+    dialog.removeEventListener('close', clearTimers);
+  };
+  dialog.addEventListener('close', clearTimers);
+
+  const navigateAway = targetHash => {
+    clearTimers();
+    if (dialog.open) dialog.close();
+    location.hash = targetHash;
+  };
+
+  const renderVerifyingState = () => {
+    const spinCard = create('div', '', 'verify-status-banner is-loading');
+    const spinner = create('div', '', 'verify-spinner');
+    spinner.setAttribute('aria-hidden', 'true');
+    const copy = create('div', '', 'stack');
+    copy.style.gap = '4px';
+    copy.append(
+      create('strong', 'Confirming your Paystack payment…'),
+      create('p', 'We are verifying your transaction with Paystack and unlocking your new daily quotas.', 'small')
+    );
+    spinCard.append(spinner, copy);
+
+    const refPill = create('span', `Transaction Ref: ${ref}`, 'pill neutral');
+    refPill.style.justifySelf = 'start';
+
+    wrap.replaceChildren(spinCard, refPill);
+    show('Paystack Payment Verification', wrap);
+  };
+
+  const renderSuccessState = res => {
+    try { sessionStorage.removeItem('jobhunta.pendingPaystackRef'); } catch {}
+    if (res?.user) {
+      currentUser = res.user;
+      account.user = res.user;
+      try {
+        localStorage.setItem('jobhunta.activeUser', JSON.stringify({
+          id: res.user.id,
+          name: res.user.name,
+          email: res.user.email,
+          tier: res.user.tier,
+          isAdmin: Boolean(res.user.isAdmin),
+          usage: res.user.usage,
+          createdAt: res.user.createdAt || null
+        }));
+      } catch {}
+      updateHeaderBadges();
+      syncDiscoverTierControls();
+      renderAccount();
+      renderProfile();
+      renderDashboard();
+    }
+
+    const upgraded = getActiveTier();
+    const quotas = res?.quotas || res?.user?.usage || {};
+    const tx = res?.transaction || {};
+
+    pushNotification({
+      icon: 'crown',
+      tone: 'green',
+      title: `Upgraded to ${upgraded.displayLabel}`,
+      sub: `Paystack reference ${ref} verified — quotas unlocked.`,
+      targetHash: '#profile'
+    });
+    report(`Payment verified! Your workspace is now on ${upgraded.displayLabel}.`);
+
+    const banner = create('div', '', 'verify-status-banner is-success');
+    const icoBox = create('div', '', 'verify-badge-ico');
+    icoBox.append(iconEl('checkCircle', 24));
+    const bCopy = create('div', '', 'stack');
+    bCopy.style.gap = '2px';
+    bCopy.append(
+      create('strong', res?.alreadyVerified ? 'Payment Confirmed via Paystack Webhook' : 'Payment Verified & Plan Active'),
+      create('span', `Your workspace has been upgraded to ${upgraded.displayLabel} and your daily limits are active immediately.`, 'small')
+    );
+    banner.append(icoBox, bCopy);
+
+    const receipt = create('div', '', 'verify-receipt-card');
+    const planHead = create('div', '', 'verify-plan-row');
+    planHead.append(planBadgeEl(upgraded.key, 48));
+    const planMeta = create('div');
+    planMeta.append(
+      create('strong', `${upgraded.displayLabel} (${upgraded.price})`),
+      create('div', `Reference: ${tx.reference || ref}${tx.currency ? ` · Settled in ${tx.currency}` : ''}`, 'small')
+    );
+    const activePill = create('span', '', 'pill');
+    activePill.append(iconEl('check', 12), document.createTextNode('Active'));
+    planHead.append(planMeta, activePill);
+
+    const quotaGrid = create('div', '', 'verify-quotas-grid');
+    const addQuotaItem = (label, value) => {
+      const box = create('div', '', 'verify-quota-cell');
+      box.append(create('small', label), create('strong', value));
+      quotaGrid.append(box);
+    };
+    const searchLim = quotas.dailySearchLimit === null ? 'Unlimited' : `${Number(quotas.dailySearchLimit || upgraded.dailySearchLimit || 0).toLocaleString()} / day`;
+    const leadLim = quotas.dailyResultLimit === null ? 'Unlimited' : `${Number(quotas.dailyResultLimit || upgraded.dailyResultLimit || 0).toLocaleString()} / day`;
+    const emailLim = quotas.dailyEmailLimit === null ? 'Unlimited' : `${Number(quotas.dailyEmailLimit || upgraded.dailyEmailLimit || 0).toLocaleString()} / day`;
+    const depthLim = `Pages 1–${quotas.maxSearchPages || upgraded.maxSearchPages || 8}`;
+    addQuotaItem('Daily Searches', searchLim);
+    addQuotaItem('Leads Discovered', leadLim);
+    addQuotaItem('Outreach Emails', emailLim);
+    addQuotaItem('Search Depth', depthLim);
+
+    receipt.append(planHead, quotaGrid);
+
+    const redirectRow = create('div', '', 'verify-redirect-bar');
+    let secs = 6;
+    const redirectTxt = create('span', `Redirecting to Find Businesses in ${secs}s…`, 'small');
+    const stayBtn = button('Stay on Profile', () => {
+      clearTimers();
+      redirectTxt.textContent = 'Auto-redirect cancelled — choose where to continue below.';
+      stayBtn.remove();
+    }, 'btn-soft');
+    stayBtn.style.padding = '4px 10px';
+    stayBtn.style.fontSize = '12px';
+    redirectRow.append(redirectTxt, stayBtn);
+
+    countdownInterval = setInterval(() => {
+      secs -= 1;
+      if (secs <= 0) {
+        clearInterval(countdownInterval);
+        countdownInterval = null;
+        return;
+      }
+      redirectTxt.textContent = `Redirecting to Find Businesses in ${secs}s…`;
+    }, 1000);
+
+    redirectTimer = setTimeout(() => {
+      navigateAway('#discover');
+    }, 6000);
+
+    const acts = create('div', '', 'actions');
+    acts.append(
+      btnWithIcon('search', 'Go to Find Businesses →', () => navigateAway('#discover')),
+      btnWithIcon('crown', 'View Plan & Quotas', () => navigateAway('#profile'), 'btn-soft')
+    );
+
+    wrap.replaceChildren(banner, receipt, redirectRow, acts);
+    show('Payment Successful — Plan Upgraded', wrap);
+  };
+
+  const renderErrorState = errMsg => {
+    const banner = create('div', '', 'verify-status-banner is-warn');
+    const icoBox = create('div', '', 'verify-badge-ico warn');
+    icoBox.append(iconEl('alertCircle', 24));
+    const bCopy = create('div', '', 'stack');
+    bCopy.style.gap = '2px';
+    bCopy.append(
+      create('strong', 'Payment Verification Incomplete'),
+      create('span', errMsg || 'Paystack has not finalized this charge yet. If you completed payment, click Retry Verification.', 'small')
+    );
+    banner.append(icoBox, bCopy);
+
+    const refPill = create('span', `Transaction Ref: ${ref}`, 'pill neutral');
+    refPill.style.justifySelf = 'start';
+
+    const acts = create('div', '', 'actions');
+    const retryBtn = btnWithIcon('refresh', 'Retry Verification', () => attemptVerification());
+    acts.append(
+      retryBtn,
+      button('Go to Billing Profile', () => {
+        try { sessionStorage.removeItem('jobhunta.pendingPaystackRef'); } catch {}
+        navigateAway('#profile');
+      }, 'btn-soft')
+    );
+
+    wrap.replaceChildren(banner, refPill, acts);
+    show('Paystack Verification Status', wrap);
+  };
+
+  const attemptVerification = async () => {
+    renderVerifyingState();
+    try {
+      const res = await api('/api/billing/paystack/verify', { reference: ref });
+      renderSuccessState(res);
+    } catch (err) {
+      report(err?.message || 'Could not verify Paystack payment.', true);
+      renderErrorState(err?.message);
+    }
+  };
+
+  await attemptVerification();
+}
+
+async function handlePostAuthBillingFlows() {
+  if (!currentUser) return;
+  if (pendingPaystackRef) {
+    const ref = pendingPaystackRef;
+    pendingPaystackRef = '';
+    const cleaned = new URLSearchParams(location.search);
+    cleaned.delete('paystack');
+    cleaned.delete('reference');
+    cleaned.delete('trxref');
+    const qs = cleaned.toString();
+    history.replaceState(null, '', location.pathname + (qs ? `?${qs}` : '') + (location.hash || '#profile'));
+    await showPaystackVerificationModal(ref);
+    return;
+  }
+  if (pendingRequestedPlan) {
+    const planKey = pendingRequestedPlan;
+    pendingRequestedPlan = '';
+    const cleaned = new URLSearchParams(location.search);
+    cleaned.delete('plan');
+    cleaned.delete('cycle');
+    const qs = cleaned.toString();
+    history.replaceState(null, '', location.pathname + (qs ? `?${qs}` : '') + '#profile');
+    location.hash = '#profile';
+    const targetTier = getDynamicTierList().find(t => t.key === planKey);
+    if (targetTier && targetTier.level > getUserTierLevel()) {
+      const qInfo = computePlanCycleUsd(targetTier, preferredBillingCycle);
+      const priceDesc = preferredBillingCycle === 'annual'
+        ? `${formatUsdCompact(qInfo.effectiveMonthlyUsd)}/mo billed ${formatUsdCompact(qInfo.billingUsd)}/yr (20% off)`
+        : `${formatUsdCompact(qInfo.monthlyUsd)}/mo`;
+      showUpgradeModal(targetTier, `${targetTier.displayLabel} Plan`, `Complete your ${targetTier.displayLabel} (${priceDesc}) upgrade securely with Paystack.`);
+    }
+  }
+}
+
+const oauthResult = initialUrlParams.get('gmail');
 if (oauthResult) {
   report(oauthResult === 'permissions' ? 'Allow both Gmail permissions and try again.' : 'Gmail could not be connected. Check your Google OAuth settings and try again.', true);
   history.replaceState(null, '', location.pathname + location.hash);
@@ -15087,14 +15558,23 @@ try {
   const timeoutMsg = isVercelHost
     ? 'Could not reach the server. Check your Vercel environment variables (especially SESSION_SECRET) and try again.'
     : 'Could not reach the server. Please wait a moment and reload the page.';
+  const hints = getBrowserCurrencyHints();
+  const statusQuery = new URLSearchParams();
+  if (hints.timezone) statusQuery.set('tz', hints.timezone);
+  if (hints.locale) statusQuery.set('locale', hints.locale);
+  const statusUrl = `/api/status${statusQuery.toString() ? `?${statusQuery.toString()}` : ''}`;
   account = await Promise.race([
-    api('/api/status'),
+    api(statusUrl),
     new Promise((_, reject) => setTimeout(() => reject(new Error(timeoutMsg)), 20000))
   ]);
   const datalist = $('#industries');
   datalist.replaceChildren(...account.industries.map(industry => new Option(industry, industry)));
-  if (account.user) applyUserSession(account.user, account.leads, account.settings, account.mailbox);
-  else showAuthScreen();
+  if (account.user) {
+    applyUserSession(account.user, account.leads, account.settings, account.mailbox);
+    await handlePostAuthBillingFlows();
+  } else {
+    showAuthScreen();
+  }
   setInterval(() => { if (currentUser && !document.hidden) refresh(); }, 30000);
 } catch (error) {
   if (!currentUser) {

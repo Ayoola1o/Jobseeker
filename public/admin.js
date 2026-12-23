@@ -11,6 +11,21 @@ let userQuery = '';
 let planFilter = '';
 let billingFilter = '';
 let statusFilter = '';
+let userSort = 'newest';
+let txFilter = 'all';
+let txQuery = '';
+let promoQuery = '';
+let auditQuery = '';
+let auditActionFilter = '';
+let b2bQuery = '';
+let subViewTab = 'all';
+let subQuery = '';
+let subPlanFilter = '';
+let subLifecycleFilter = '';
+let psLogQuery = '';
+let psLogKindFilter = 'all';
+let autoRefreshEnabled = false;
+let autoRefreshTimer = null;
 let activeDrawerUserId = null;
 
 function el(tag, text = '', className = '') {
@@ -88,14 +103,17 @@ async function loadOverview(showSpinnerToast = false) {
     overviewData = await api('/api/admin/overview');
     const k = overviewData.kpis || {};
     if ($('#nav-users-badge')) $('#nav-users-badge').textContent = String(k.totalUsers || 0);
+    if ($('#nav-subs-badge')) $('#nav-subs-badge').textContent = String((k.paidSubscribers || 0) + (k.compedOrTrialUsers || 0));
     if ($('#nav-mrr-badge')) $('#nav-mrr-badge').textContent = `$${(k.netPaidMrr || 0).toLocaleString()}`;
     const dbPill = $('#topbar-db-pill');
     if (dbPill) {
       const h = overviewData.systemHealth || {};
       const label = h.supabaseConfigured
-        ? (h.supabaseConnected ? `Supabase Live · ${h.supabaseLatencyMs}ms` : 'Supabase Offline')
-        : 'Local JSON Store';
-      dbPill.innerHTML = `<i class="dot"></i> ${label}`;
+        ? (h.supabaseConnected ? `Supabase · ${h.supabaseLatencyMs}ms` : 'Supabase Offline')
+        : 'Local Store';
+      const syncTime = new Date(overviewData.generatedAt || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const dot = el('i', '', 'dot');
+      dbPill.replaceChildren(dot, document.createTextNode(` ${label} · ${syncTime}`));
     }
     renderCurrentPage();
     if (activeDrawerUserId) {
@@ -165,7 +183,7 @@ $('#admin-logout-btn').onclick = async () => {
 };
 
 /* ---------------- NAVIGATION & TOPBAR ---------------- */
-const VALID_PAGES = ['overview', 'users', 'monetization', 'plans', 'telemetry', 'system'];
+const VALID_PAGES = ['overview', 'users', 'subscriptions', 'monetization', 'plans', 'telemetry', 'system'];
 
 function syncRoute() {
   document.body.classList.remove('nav-open');
@@ -300,23 +318,94 @@ function makeBarList(rows = []) {
   return wrap;
 }
 
-function exportUsersCsv(users = []) {
-  const cols = ['ID', 'Name', 'Email', 'Plan', 'BillingType', 'MonthlyUSD', 'Status', 'SearchesToday', 'LeadsToday', 'EmailsToday', 'SavedLeads', 'VerifiedEmails', 'AuditedLeads', 'OutreachSent', 'GmailMailbox', 'Persona', 'CreatedAt'];
+function downloadCsv(filename, cols, rows) {
   const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const csv = [
-    cols.join(','),
-    ...users.map(u => [
-      u.id, u.name, u.email, u.tier, u.billingType, u.monthlyUsd, u.status,
-      u.searchesToday, u.resultsToday, u.emailsToday, u.leadsCount, u.leadsWithEmail,
-      u.auditedCount, u.outreachSentCount, u.gmailConnected ? u.gmailMailbox : '', u.persona, u.createdAt || ''
-    ].map(esc).join(','))
-  ].join('\r\n');
+  const csv = [cols.join(','), ...rows.map(r => r.map(esc).join(','))].join('\r\n');
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `jobhunta-crm-accounts-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.download = filename;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+}
+
+function exportUsersCsv(users = []) {
+  downloadCsv(
+    `jobhunta-crm-accounts-${new Date().toISOString().slice(0, 10)}.csv`,
+    ['ID', 'Name', 'Email', 'Plan', 'BillingType', 'BillingCycle', 'MonthlyUSD', 'Status', 'SubscriptionStatus', 'SearchesToday', 'LeadsToday', 'EmailsToday', 'SavedLeads', 'VerifiedEmails', 'AuditedLeads', 'OutreachSent', 'GmailMailbox', 'Persona', 'CreatedAt'],
+    users.map(u => [
+      u.id, u.name, u.email, u.tier, u.billingType, u.billingCycle || 'monthly', u.monthlyUsd, u.status, u.subscriptionStatus || '',
+      u.searchesToday, u.resultsToday, u.emailsToday, u.leadsCount, u.leadsWithEmail,
+      u.auditedCount, u.outreachSentCount, u.gmailConnected ? u.gmailMailbox : '', u.persona, u.createdAt || ''
+    ])
+  );
+}
+
+function exportTransactionsCsv(txs = []) {
+  downloadCsv(
+    `jobhunta-transactions-${new Date().toISOString().slice(0, 10)}.csv`,
+    ['ID', 'Time', 'Kind', 'Email', 'Tier', 'BillingCycle', 'AmountUSD', 'Currency', 'Provider', 'Reference'],
+    txs.map(t => [t.id, t.time, t.kind, t.email, t.tier, t.billingCycle || 'monthly', t.amountUsd, t.currency || 'USD', t.provider, t.reference || ''])
+  );
+}
+
+function exportAuditCsv(logs = []) {
+  downloadCsv(
+    `jobhunta-audit-log-${new Date().toISOString().slice(0, 10)}.csv`,
+    ['Time', 'Action', 'Actor', 'Target', 'Details'],
+    logs.map(l => [l.time, l.action, l.actorEmail, l.targetEmail || '', l.details || ''])
+  );
+}
+
+function exportPaystackLogsCsv(entries = []) {
+  downloadCsv(
+    `jobhunta-paystack-logs-${new Date().toISOString().slice(0, 10)}.csv`,
+    ['Time', 'Kind', 'Event', 'Status', 'Reference', 'Email', 'Tier', 'BillingCycle', 'AmountUSD', 'Currency', 'CustomerCode', 'SubscriptionCode', 'Source', 'Message'],
+    entries.map(e => [
+      e.time || '',
+      e.kind || '',
+      e.event || '',
+      e.status || '',
+      e.reference || '',
+      e.email || '',
+      e.tier || '',
+      e.billingCycle || 'monthly',
+      e.amountUsd ?? 0,
+      e.currency || 'USD',
+      e.customerCode || '',
+      e.subscriptionCode || '',
+      e.source || '',
+      e.message || ''
+    ])
+  );
+}
+
+function openConfirmDialog({ title = 'Confirm Action', message = '', confirmLabel = 'Confirm', danger = false, onConfirm }) {
+  const dlg = $('#admin-dialog');
+  if (!dlg) return;
+  $('#dialog-title').textContent = title;
+  const wrap = el('div', '', 'stack');
+  const msgP = el('p', message);
+  msgP.style.margin = '0';
+  msgP.style.color = 'var(--muted)';
+  const acts = el('div', '', 'actions');
+  acts.style.justifyContent = 'flex-end';
+  const cancelBtn = btn('Cancel', () => dlg.close(), 'btn-secondary');
+  const okBtn = btn(confirmLabel, async () => {
+    okBtn.disabled = true;
+    try {
+      await onConfirm();
+      dlg.close();
+    } catch (err) {
+      toast(err?.message || 'Action failed.', true);
+    } finally {
+      okBtn.disabled = false;
+    }
+  }, danger ? 'btn-danger' : 'btn-primary');
+  acts.append(cancelBtn, okBtn);
+  wrap.append(msgP, acts);
+  $('#dialog-body').replaceChildren(wrap);
+  dlg.showModal();
 }
 
 /* ---------------- SLIDE-OVER CRM ACCOUNT DRAWER ---------------- */
@@ -330,7 +419,9 @@ function closeDrawer() {
 $('#drawer-close').onclick = closeDrawer;
 $('#drawer-backdrop').onclick = closeDrawer;
 
-function openCrmDrawer(u) {
+function openCrmDrawer(rawUser) {
+  const u = (overviewData?.users || []).find(item => item.id === rawUser?.id) || rawUser;
+  if (!u) return;
   activeDrawerUserId = u.id;
   $('#drawer-title').textContent = u.name || u.email.split('@')[0];
   $('#drawer-subtitle').textContent = `${u.email} · ID: ${String(u.id).slice(0, 12)}…`;
@@ -341,11 +432,12 @@ function openCrmDrawer(u) {
   for (const [lbl, used, lim] of [
     ['Searches Today', u.searchesToday, u.dailySearchLimit],
     ['Leads Scraped Today', u.resultsToday, u.dailyResultLimit],
-    ['Outreach Emails Today', u.emailsToday, u.dailyEmailLimit]
+    ['Outreach Emails Today', u.emailsToday, u.dailyEmailLimit],
+    ['Omnichannel Searches Today', u.advancedSearchesToday || 0, u.dailyAdvancedSearchLimit]
   ]) {
     const line = el('div', '', 'meter-line');
     const top = el('div', '', 'meter-top');
-    const pct = lim === null ? 100 : Math.min(100, Math.round((used / Math.max(1, lim)) * 100));
+    const pct = lim === null ? 100 : (lim === 0 ? 0 : Math.min(100, Math.round((used / Math.max(1, lim)) * 100)));
     top.append(el('span', lbl), el('strong', lim === null ? `${used} / Unlimited` : `${used} / ${lim} (${pct}%)`));
     const bar = el('div', '', 'meter-bar');
     const fill = el('i');
@@ -359,6 +451,40 @@ function openCrmDrawer(u) {
   pipeNote.style.fontSize = '12px';
   pipeNote.style.color = 'var(--muted)';
   meterBox.append(pipeNote);
+
+  const psCard = el('div', '', 'drawer-section-card');
+  psCard.append(el('h3', 'Paystack & Subscription Lifecycle'));
+  const kv = el('div', '', 'kv-grid');
+  for (const [kLbl, kVal] of [
+    ['Subscription State', u.subscriptionStatus || (u.billingType === 'paid' ? 'active' : u.billingType)],
+    ['Billing Cycle', u.billingCycle === 'annual' ? 'Annual (20% off)' : 'Monthly'],
+    ['Last Payment Ref', u.lastPaymentRef || '—'],
+    ['Paystack Sub Code', u.paystackSubscriptionCode || '—'],
+    ['Customer Code', u.paystackCustomerCode || '—'],
+    ['Last Verified', u.lastVerifiedAt ? new Date(u.lastVerifiedAt).toLocaleDateString() : '—'],
+    ['Manual Override By', u.manualOverrideBy ? `${u.manualOverrideBy} (${u.manualOverrideAt ? new Date(u.manualOverrideAt).toLocaleDateString() : ''})` : 'None'],
+    ['Override Reason', u.overrideReason || '—']
+  ]) {
+    const cell = el('div', '', 'kv-item');
+    cell.append(el('small', kLbl), el('strong', String(kVal)));
+    kv.append(cell);
+  }
+  psCard.append(kv);
+
+  const userTxs = (overviewData?.transactions || []).filter(t => t.userId === u.id || (t.email && t.email.toLowerCase() === String(u.email || '').toLowerCase())).slice(0, 5);
+  if (userTxs.length) {
+    const txBox = el('div', '', 'drawer-section-card');
+    txBox.append(el('h3', `Recent Customer Transactions (${userTxs.length})`));
+    for (const tx of userTxs) {
+      const row = el('div', '', 'feed-row');
+      row.append(
+        el('span', `${tx.kind === 'refund' ? 'REFUND' : 'PAID'} $${tx.amountUsd} (${tx.billingCycle || 'monthly'}) · ${tx.provider}`),
+        el('small', new Date(tx.time).toLocaleDateString())
+      );
+      txBox.append(row);
+    }
+    psCard.append(txBox);
+  }
 
   const form = el('form', '', 'stack');
   const nameF = field('Customer Full Name', 'name', u.name || '');
@@ -389,12 +515,38 @@ function openCrmDrawer(u) {
   billWrap.append(billSel);
   g1.append(tierWrap, billWrap);
 
-  const g2 = el('div', '', 'grid-2');
-  g2.style.marginBottom = '0';
+  const gCycle = el('div', '', 'grid-3');
+  const cycleWrap = el('label', '');
+  cycleWrap.append(el('span', 'Billing Cycle'));
+  const cycleSel = el('select');
+  cycleSel.append(new Option('Monthly', 'monthly'), new Option('Annual (20% Off)', 'annual'));
+  cycleSel.value = u.billingCycle === 'annual' ? 'annual' : 'monthly';
+  cycleWrap.append(cycleSel);
   const trialDaysLeft = u.trialEndsAt ? Math.max(1, Math.ceil((Date.parse(u.trialEndsAt) - Date.now()) / 86400000)) : 7;
-  const trialF = field('Trial Days (if Timed Trial)', 'trialDays', trialDaysLeft, { type: 'number', min: 0, max: 365 });
-  const priceF = field('Monthly USD Paid ($)', 'monthlyPricePaid', u.monthlyUsd ?? 0, { type: 'number', min: 0, max: 9999 });
-  g2.append(trialF, priceF);
+  const trialF = field('Trial Days', 'trialDays', trialDaysLeft, { type: 'number', min: 0, max: 365 });
+  const priceF = field('MRR Paid ($/mo)', 'monthlyPricePaid', u.monthlyUsd ?? 0, { type: 'number', min: 0, max: 9999, step: '0.01' });
+  gCycle.append(cycleWrap, trialF, priceF);
+
+  const gSub = el('div', '', 'grid-2');
+  gSub.style.marginBottom = '0';
+  const subStWrap = el('label', '');
+  subStWrap.append(el('span', 'Subscription State'));
+  const subStSel = el('select');
+  for (const [v, l] of [
+    ['active', 'Active'],
+    ['trialing', 'Trialing'],
+    ['manual_override', 'Manual Override'],
+    ['past_due', 'Past Due'],
+    ['payment_failed', 'Payment Failed'],
+    ['not_renewing', 'Not Renewing'],
+    ['disabled', 'Disabled']
+  ]) {
+    subStSel.append(new Option(l, v));
+  }
+  subStSel.value = u.subscriptionStatus || (u.billingType === 'trial' ? 'trialing' : 'active');
+  subStWrap.append(subStSel);
+  const reasonF = field('Override Reason (Logged)', 'overrideReason', u.overrideReason || '', { placeholder: 'e.g. Manual bank verification' });
+  gSub.append(subStWrap, reasonF);
 
   const g3 = el('div', '', 'grid-3');
   const bS = field('+Bonus Searches', 'bonusSearches', u.bonusSearches || 0, { type: 'number', min: 0 });
@@ -429,18 +581,23 @@ function openCrmDrawer(u) {
 
   acts.append(saveBtn, resetBtn, cancelBtn);
   if (String(u.email).toLowerCase() !== 'admin@jobhunta.com') {
-    acts.append(btn('Delete', async () => {
-      if (!confirm(`Permanently delete ${u.email} and all their workspace data?`)) return;
-      try {
-        await api('/api/admin/delete-user', { userId: u.id });
-        toast(`Deleted ${u.email}.`);
-        closeDrawer();
-        loadOverview(false);
-      } catch (err) { toast(err.message, true); }
+    acts.append(btn('Delete', () => {
+      openConfirmDialog({
+        title: 'Delete Customer Account',
+        message: `Permanently delete ${u.email} and all their workspace data and saved leads? This cannot be undone.`,
+        confirmLabel: 'Delete Permanently',
+        danger: true,
+        onConfirm: async () => {
+          await api('/api/admin/delete-user', { userId: u.id });
+          toast(`Deleted ${u.email}.`);
+          closeDrawer();
+          loadOverview(false);
+        }
+      });
     }, 'btn-danger'));
   }
 
-  form.append(nameF, g1, g2, g3, g4, notesF, acts);
+  form.append(nameF, g1, gCycle, gSub, g3, g4, notesF, acts);
   form.onsubmit = async e => {
     e.preventDefault();
     saveBtn.disabled = true;
@@ -450,6 +607,9 @@ function openCrmDrawer(u) {
         name: nameF.lastChild.value.trim(),
         tier: tierSel.value,
         billingType: billSel.value,
+        billingCycle: cycleSel.value,
+        subscriptionStatus: subStSel.value,
+        overrideReason: reasonF.lastChild.value.trim(),
         trialDays: Number(trialF.lastChild.value) || 0,
         monthlyPricePaid: Number(priceF.lastChild.value) || 0,
         bonusSearches: Number(bS.lastChild.value) || 0,
@@ -469,7 +629,7 @@ function openCrmDrawer(u) {
     }
   };
 
-  body.replaceChildren(meterBox, form);
+  body.replaceChildren(meterBox, psCard, form);
   $('#drawer-backdrop').hidden = false;
   $('#crm-drawer').hidden = false;
 }
@@ -539,6 +699,195 @@ function openCreateUserModal() {
   dialog.showModal();
 }
 
+function openManualOverrideModal(preselectedUser = null) {
+  const users = overviewData?.users || [];
+  if (!users.length) {
+    toast('No customer accounts available to override.', true);
+    return;
+  }
+  const initialUser = preselectedUser || users[0];
+  $('#dialog-title').textContent = preselectedUser
+    ? `Manual Plan Override · ${initialUser.email}`
+    : 'Manual Plan & Subscription Override';
+
+  const form = el('form', '', 'stack');
+  const uWrap = el('label');
+  uWrap.append(el('span', 'Customer Account'));
+  const uSel = el('select');
+  for (const usr of users) {
+    uSel.append(new Option(`${usr.name || usr.email} (${usr.email}) — ${usr.tierLabel}`, usr.id));
+  }
+  uSel.value = initialUser.id;
+  uWrap.append(uSel);
+
+  const gPlan = el('div', '', 'grid-2');
+  gPlan.style.marginBottom = '0';
+  const tWrap = el('label'); tWrap.append(el('span', 'Target Plan Tier'));
+  const tSel = el('select');
+  for (const t of overviewData?.tierCatalog || []) {
+    tSel.append(new Option(`${t.displayLabel} · ${t.price}`, t.key));
+  }
+  tWrap.append(tSel);
+
+  const bWrap = el('label'); bWrap.append(el('span', 'Billing Type'));
+  const bSel = el('select');
+  for (const [v, l] of [['paid', 'Paid Subscriber'], ['comped', 'Comped / Partner VIP'], ['trial', 'Timed Trial'], ['free', 'Free Plan']]) {
+    bSel.append(new Option(l, v));
+  }
+  bWrap.append(bSel);
+  gPlan.append(tWrap, bWrap);
+
+  const gSub = el('div', '', 'grid-3');
+  const cyWrap = el('label'); cyWrap.append(el('span', 'Billing Cycle'));
+  const cySel = el('select');
+  cySel.append(new Option('Monthly', 'monthly'), new Option('Annual (20% Off)', 'annual'));
+  cyWrap.append(cySel);
+
+  const stWrap = el('label'); stWrap.append(el('span', 'Subscription State'));
+  const stSel = el('select');
+  for (const [v, l] of [
+    ['active', 'Active'],
+    ['manual_override', 'Manual Override'],
+    ['trialing', 'Trialing'],
+    ['past_due', 'Past Due'],
+    ['payment_failed', 'Payment Failed'],
+    ['not_renewing', 'Not Renewing'],
+    ['disabled', 'Disabled']
+  ]) {
+    stSel.append(new Option(l, v));
+  }
+  stWrap.append(stSel);
+
+  const mrrF = field('MRR Paid ($/mo)', 'monthlyPricePaid', initialUser.monthlyUsd ?? 0, { type: 'number', min: 0, max: 9999, step: '0.01' });
+  gSub.append(cyWrap, stWrap, mrrF);
+
+  const gExtra = el('div', '', 'grid-3');
+  const bSearch = field('+Bonus Searches', 'bonusSearches', initialUser.bonusSearches || 0, { type: 'number', min: 0 });
+  const bLead = field('+Bonus Leads', 'bonusResults', initialUser.bonusResults || 0, { type: 'number', min: 0 });
+  const trialF = field('Trial Days (if Trial)', 'trialDays', 14, { type: 'number', min: 0, max: 365 });
+  gExtra.append(bSearch, bLead, trialF);
+
+  const gCodes = el('div', '', 'grid-2');
+  gCodes.style.marginBottom = '0';
+  const cusCodeF = field('Paystack Customer Code (Optional)', 'paystackCustomerCode', initialUser.paystackCustomerCode || '', { placeholder: 'CUS_...' });
+  const subCodeF = field('Paystack Sub Code (Optional)', 'paystackSubscriptionCode', initialUser.paystackSubscriptionCode || '', { placeholder: 'SUB_...' });
+  gCodes.append(cusCodeF, subCodeF);
+
+  const reasonF = field('Override Audit Reason', 'overrideReason', initialUser.overrideReason || '', { placeholder: 'e.g. Verified Paystack bank transfer / Enterprise partner SLA', required: 'true' });
+
+  const populateForUser = uid => {
+    const usr = users.find(x => x.id === uid) || initialUser;
+    tSel.value = usr.tier || 'basic';
+    bSel.value = usr.billingType || 'free';
+    cySel.value = usr.billingCycle === 'annual' ? 'annual' : 'monthly';
+    stSel.value = usr.subscriptionStatus || (usr.billingType === 'paid' ? 'active' : 'manual_override');
+    mrrF.lastChild.value = usr.monthlyUsd ?? 0;
+    bSearch.lastChild.value = usr.bonusSearches || 0;
+    bLead.lastChild.value = usr.bonusResults || 0;
+    cusCodeF.lastChild.value = usr.paystackCustomerCode || '';
+    subCodeF.lastChild.value = usr.paystackSubscriptionCode || '';
+    reasonF.lastChild.value = usr.overrideReason || '';
+  };
+  populateForUser(initialUser.id);
+  uSel.onchange = () => populateForUser(uSel.value);
+
+  const acts = el('div', '', 'actions');
+  acts.style.justifyContent = 'flex-end';
+  const cancelBtn = btn('Cancel', () => dialog.close(), 'btn-secondary');
+  const submitBtn = btn('Apply Manual Override', null, 'btn-primary', 'shieldCheck');
+  submitBtn.type = 'submit';
+  acts.append(cancelBtn, submitBtn);
+
+  form.append(uWrap, gPlan, gSub, gExtra, gCodes, reasonF, acts);
+  form.onsubmit = async e => {
+    e.preventDefault();
+    submitBtn.disabled = true;
+    try {
+      const target = users.find(x => x.id === uSel.value) || initialUser;
+      await api('/api/admin/user-update', {
+        userId: target.id,
+        tier: tSel.value,
+        billingType: bSel.value,
+        billingCycle: cySel.value,
+        subscriptionStatus: stSel.value,
+        monthlyPricePaid: Number(mrrF.lastChild.value) || 0,
+        bonusSearches: Number(bSearch.lastChild.value) || 0,
+        bonusResults: Number(bLead.lastChild.value) || 0,
+        trialDays: Number(trialF.lastChild.value) || 0,
+        paystackCustomerCode: cusCodeF.lastChild.value.trim(),
+        paystackSubscriptionCode: subCodeF.lastChild.value.trim(),
+        overrideReason: reasonF.lastChild.value.trim()
+      });
+      dialog.close();
+      toast(`Applied manual subscription override for ${target.email}.`);
+      loadOverview(false);
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      submitBtn.disabled = false;
+    }
+  };
+
+  $('#dialog-body').replaceChildren(form);
+  dialog.showModal();
+}
+
+function openPaystackLogDetailModal(entry) {
+  if (!entry) return;
+  $('#dialog-title').textContent = `Paystack Log · ${entry.event || entry.kind || 'Transaction'}`;
+  const wrap = el('div', '', 'stack');
+  const card = el('div', '', 'drawer-section-card');
+  const kv = el('div', '', 'kv-grid');
+  for (const [kLbl, kVal] of [
+    ['Timestamp', entry.time ? new Date(entry.time).toLocaleString() : '—'],
+    ['Status', String(entry.status || '—').toUpperCase()],
+    ['Event Type', entry.event || entry.kind || '—'],
+    ['Source / Actor', entry.source || '—'],
+    ['Customer Email', entry.email || '—'],
+    ['Plan & Cycle', `${String(entry.tier || '—').toUpperCase()} (${entry.billingCycle || 'monthly'})`],
+    ['Amount (USD)', `$${Number(entry.amountUsd || 0).toLocaleString()}`],
+    ['Currency & Minor', `${entry.currency || 'USD'}${entry.amountMinor ? ` (${entry.amountMinor} minor)` : ''}`],
+    ['Reference', entry.reference || '—'],
+    ['FX Rate', entry.exchangeRate ? String(entry.exchangeRate) : '—'],
+    ['Paystack Customer Code', entry.customerCode || '—'],
+    ['Paystack Sub Code', entry.subscriptionCode || '—']
+  ]) {
+    const cell = el('div', '', 'kv-item');
+    cell.append(el('small', kLbl), el('strong', String(kVal)));
+    kv.append(cell);
+  }
+  card.append(kv);
+
+  const msgBox = el('div', '', 'drawer-section-card');
+  msgBox.append(el('h3', 'Event Details'), el('div', entry.message || 'No additional notes recorded.', 'sub-meta-line'));
+
+  const acts = el('div', '', 'actions');
+  acts.style.justifyContent = 'flex-end';
+  if (entry.reference && entry.reference !== 'MANUAL_OVERRIDE' && /^[A-Za-z0-9._-]{6,100}$/.test(entry.reference)) {
+    const vBtn = btn('Verify Live with Paystack', async () => {
+      vBtn.disabled = true;
+      try {
+        const res = await api('/api/admin/billing/verify-paystack', { reference: entry.reference });
+        dialog.close();
+        toast(res.alreadyVerified
+          ? `Reference ${entry.reference} already verified (${String(res.tier || '').toUpperCase()}).`
+          : `Verified ${entry.reference} -> ${String(res.tier || '').toUpperCase()}!`);
+        loadOverview(false);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        vBtn.disabled = false;
+      }
+    }, 'btn-soft', 'shieldCheck');
+    acts.append(vBtn);
+  }
+  acts.append(btn('Close', () => dialog.close(), 'btn-secondary'));
+
+  wrap.append(card, msgBox, acts);
+  $('#dialog-body').replaceChildren(wrap);
+  dialog.showModal();
+}
+
 /* ---------------- PAGE RENDERER ---------------- */
 function renderCurrentPage() {
   const main = $('#admin-main');
@@ -547,16 +896,42 @@ function renderCurrentPage() {
   const k = d.kpis || {};
 
   if (activePage === 'overview') {
+    const h = d.systemHealth || {};
     const head = el('div', '', 'page-head');
     const hLeft = el('div');
     hLeft.append(el('h1', 'Executive Overview & Pulse'), el('p', 'Real-time user growth, active subscriptions, platform usage, and revenue health.'));
-    head.append(hLeft, btn('Export CRM CSV', () => exportUsersCsv(d.users || []), 'btn-secondary', 'fileText'));
+    const ovActs = el('div', '', 'actions');
+    const autoBtn = btn(autoRefreshEnabled ? 'Live Poll: On (30s)' : 'Auto-Refresh: Off', () => {
+      autoRefreshEnabled = !autoRefreshEnabled;
+      if (autoRefreshTimer) { clearInterval(autoRefreshTimer); autoRefreshTimer = null; }
+      if (autoRefreshEnabled) {
+        autoRefreshTimer = setInterval(() => {
+          if (currentAdmin && !document.hidden) loadOverview(false);
+        }, 30000);
+      }
+      renderCurrentPage();
+    }, autoRefreshEnabled ? 'btn-soft' : 'btn-secondary', 'refresh');
+    ovActs.append(autoBtn, btn('Export CRM CSV', () => exportUsersCsv(d.users || []), 'btn-secondary', 'fileText'));
+    head.append(hLeft, ovActs);
+
+    const nodes = [head];
+    if ((h.pendingPaystackCount || 0) > 0 || (k.failedBillingUsers || 0) > 0) {
+      const alertStrip = el('div', '', 'admin-alert-strip');
+      const parts = [];
+      if (h.pendingPaystackCount > 0) parts.push(`${h.pendingPaystackCount} pending Paystack checkout(s) awaiting callback or reconciliation`);
+      if (k.failedBillingUsers > 0) parts.push(`${k.failedBillingUsers} subscriber account(s) flagged with payment_failed / not_renewing`);
+      alertStrip.append(
+        el('strong', `Billing Attention: ${parts.join(' · ')}`),
+        btn('Open Billing & Reconciliation →', () => { location.hash = '#monetization'; }, 'btn-soft btn-sm')
+      );
+      nodes.push(alertStrip);
+    }
 
     const kpis = el('div', '', 'kpi-grid-4');
     kpis.append(
       makeKpiCard('Total Accounts', k.totalUsers || 0, `+${k.newUsersToday || 0} today · +${k.newUsers7d || 0} in 7d`, 'users'),
       makeKpiCard('Active Users (DAU/WAU/MAU)', `${k.dau || 0} / ${k.wau || 0} / ${k.mau || 0}`, `${k.gmailConnectedUsers || 0} Gmail mailboxes linked`, 'zap', 'blue'),
-      makeKpiCard('Net Paid MRR', `$${(k.netPaidMrr || 0).toLocaleString()}`, `Projected ARR: $${(k.projectedArr || 0).toLocaleString()}/yr`, 'crown', 'amber'),
+      makeKpiCard('Net Paid MRR', `$${(k.netPaidMrr || 0).toLocaleString()}`, `ARR: $${(k.projectedArr || 0).toLocaleString()} · ${k.annualSubscribers || 0} Annual`, 'crown', 'amber'),
       makeKpiCard('Paid Subscribers', `${k.paidSubscribers || 0}`, `${k.conversionRate || 0}% conversion · ${k.compedOrTrialUsers || 0} Trial/VIP`, 'trendingUp', 'purple'),
       makeKpiCard('Searches Today', k.searchesToday || 0, `${k.resultsToday || 0} leads scraped today`, 'search'),
       makeKpiCard('Total Saved Leads', (k.totalLeads || 0).toLocaleString(), `${k.leadsWithEmail || 0} verified emails`, 'database', 'blue'),
@@ -570,17 +945,19 @@ function renderCurrentPage() {
     cHead.append(el('h2', '14-Day Platform Activity & Revenue'));
     const pills = el('div', '', 'actions');
     for (const [mKey, mLbl] of [['searches', 'Searches'], ['results', 'Leads'], ['emails', 'Emails'], ['signups', 'Signups'], ['revenueUsd', 'Revenue $']]) {
-      const b = btn(mLbl, () => { chartMetric = mKey; renderCurrentPage(); }, chartMetric === mKey ? 'btn-primary' : 'btn-secondary');
-      b.style.padding = '5px 10px';
-      b.style.fontSize = '12px';
+      const b = btn(mLbl, () => { chartMetric = mKey; renderCurrentPage(); }, chartMetric === mKey ? 'btn-primary btn-sm' : 'btn-secondary btn-sm');
       pills.append(b);
     }
     cHead.append(pills);
     chartCard.append(cHead, buildTrendSvg(d.dailySeries || [], chartMetric));
 
     const planCard = el('section', '', 'card');
-    planCard.append(el('div', '', 'card-head'));
-    planCard.firstChild.append(el('h2', 'Accounts by Subscription Tier'));
+    const planHead = el('div', '', 'card-head');
+    planHead.append(
+      el('h2', 'Accounts by Subscription Tier'),
+      btn('Edit Plans →', () => { location.hash = '#plans'; }, 'btn-soft btn-sm')
+    );
+    planCard.append(planHead);
     const td = d.tierDistribution || {};
     planCard.append(makeBarList([
       { label: 'Basic (Free)', count: td.basic || 0, color: '#94a3b8' },
@@ -594,13 +971,16 @@ function renderCurrentPage() {
     const bottomGrid = el('div', '', 'grid-2');
     const upCard = el('section', '', 'card');
     const upHead = el('div', '', 'card-head');
-    upHead.append(el('h2', 'Hot Upsell Candidates (>=80% Quota Today)'));
+    upHead.append(
+      el('h2', 'Hot Upsell Candidates (>=80% Quota Today)'),
+      btn('All Accounts →', () => { statusFilter = 'quota'; location.hash = '#users'; }, 'btn-soft btn-sm')
+    );
     upCard.append(upHead);
     const upFeed = el('div', '', 'feed-list');
     if ((d.quotaHitUsers || []).length) {
       for (const qu of d.quotaHitUsers) {
         const r = el('div', '', 'feed-row');
-        r.append(el('span', `${qu.name || qu.email} (${qu.tierLabel}) — ${qu.maxQuotaPct}% used`), btn('Inspect', () => openCrmDrawer(qu), 'btn-soft'));
+        r.append(el('span', `${qu.name || qu.email} (${qu.tierLabel}) — ${qu.maxQuotaPct}% used`), btn('Inspect', () => openCrmDrawer(qu), 'btn-soft btn-sm'));
         upFeed.append(r);
       }
     } else {
@@ -610,7 +990,10 @@ function renderCurrentPage() {
 
     const evCard = el('section', '', 'card');
     const evHead = el('div', '', 'card-head');
-    evHead.append(el('h2', 'Live Platform Activity Stream'));
+    evHead.append(
+      el('h2', 'Live Platform Activity Stream'),
+      btn('Telemetry →', () => { location.hash = '#telemetry'; }, 'btn-soft btn-sm')
+    );
     evCard.append(evHead);
     const evFeed = el('div', '', 'feed-list');
     if ((d.recentEvents || []).length) {
@@ -625,24 +1008,26 @@ function renderCurrentPage() {
     evCard.append(evFeed);
     bottomGrid.append(upCard, evCard);
 
-    main.replaceChildren(head, kpis, split, bottomGrid);
+    nodes.push(kpis, split, bottomGrid);
+    main.replaceChildren(...nodes);
     return;
   }
 
   if (activePage === 'users') {
+    const allUsers = d.users || [];
     const head = el('div', '', 'page-head');
     const hLeft = el('div');
-    hLeft.append(el('h1', 'Accounts & Customer CRM'), el('p', 'Click any account to inspect usage meters, change plans, grant trials, reset quotas, or add CRM notes.'));
+    hLeft.append(el('h1', 'Accounts & Customer CRM'), el('p', 'Click any account to inspect usage meters, Paystack subscriptions, grant trials, reset quotas, or add CRM notes.'));
     const hActs = el('div', '', 'actions');
     hActs.append(
-      btn('Export CSV', () => exportUsersCsv(d.users || []), 'btn-secondary', 'fileText'),
+      btn('Export CSV', () => exportUsersCsv(allUsers), 'btn-secondary', 'fileText'),
       btn('Create Account', openCreateUserModal, 'btn-primary', 'plus')
     );
     head.append(hLeft, hActs);
 
     const fBar = el('div', '', 'filter-bar');
     const qIn = el('input');
-    qIn.placeholder = 'Filter by name, email, or account ID…';
+    qIn.placeholder = 'Filter by name, email, notes, or account ID…';
     qIn.value = userQuery;
     qIn.oninput = e => { userQuery = e.target.value; renderCurrentPage(); };
 
@@ -653,30 +1038,82 @@ function renderCurrentPage() {
     pSel.onchange = e => { planFilter = e.target.value; renderCurrentPage(); };
 
     const bSel = el('select');
-    bSel.append(new Option('All Billing', ''), new Option('Paid Subscribers', 'paid'), new Option('Timed Trials', 'trial'), new Option('Comped VIP', 'comped'), new Option('Free Plan', 'free'));
+    bSel.append(new Option('All Billing', ''), new Option('Paid Subscribers', 'paid'), new Option('Annual Plans', 'annual'), new Option('Timed Trials', 'trial'), new Option('Comped VIP', 'comped'), new Option('Free Plan', 'free'));
     bSel.value = billingFilter;
     bSel.onchange = e => { billingFilter = e.target.value; renderCurrentPage(); };
 
     const sSel = el('select');
-    sSel.append(new Option('All States', ''), new Option('Active Only', 'active'), new Option('Suspended', 'suspended'), new Option('Near Quota (>=80%)', 'quota'), new Option('Gmail Connected', 'gmail'));
+    sSel.append(new Option('All States', ''), new Option('Active Only', 'active'), new Option('Suspended', 'suspended'), new Option('Near Quota (>=80%)', 'quota'), new Option('Gmail Connected', 'gmail'), new Option('Billing Issue', 'billing_issue'));
     sSel.value = statusFilter;
     sSel.onchange = e => { statusFilter = e.target.value; renderCurrentPage(); };
 
-    fBar.append(qIn, pSel, bSel, sSel);
+    const sortSel = el('select');
+    sortSel.append(
+      new Option('Sort: Newest Created', 'newest'),
+      new Option('Sort: Last Active', 'active'),
+      new Option('Sort: Highest Quota %', 'quota'),
+      new Option('Sort: Highest Tier', 'tier'),
+      new Option('Sort: Most Leads', 'leads')
+    );
+    sortSel.value = userSort;
+    sortSel.onchange = e => { userSort = e.target.value; renderCurrentPage(); };
+
+    fBar.append(qIn, pSel, bSel, sSel, sortSel);
 
     const q = userQuery.trim().toLowerCase();
-    const rows = (d.users || []).filter(u => {
-      if (q && !`${u.name} ${u.email} ${u.id} ${u.notes || ''}`.toLowerCase().includes(q)) return false;
+    const rows = allUsers.filter(u => {
+      if (q && !`${u.name} ${u.email} ${u.id} ${u.notes || ''} ${u.lastPaymentRef || ''}`.toLowerCase().includes(q)) return false;
       if (planFilter && u.tier !== planFilter) return false;
-      if (billingFilter && u.billingType !== billingFilter) return false;
+      if (billingFilter === 'annual' && (u.billingType !== 'paid' || u.billingCycle !== 'annual')) return false;
+      else if (billingFilter && billingFilter !== 'annual' && u.billingType !== billingFilter) return false;
       if (statusFilter === 'active' && u.status !== 'active') return false;
       if (statusFilter === 'suspended' && u.status !== 'suspended') return false;
       if (statusFilter === 'quota' && (u.maxQuotaPct || 0) < 80) return false;
       if (statusFilter === 'gmail' && !u.gmailConnected) return false;
+      if (statusFilter === 'billing_issue' && !['payment_failed', 'disabled', 'not_renewing'].includes(u.subscriptionStatus || '')) return false;
       return true;
     });
 
+    rows.sort((a, b) => {
+      if (userSort === 'active') return Date.parse(b.lastActiveAt || 0) - Date.parse(a.lastActiveAt || 0);
+      if (userSort === 'quota') return (b.maxQuotaPct || 0) - (a.maxQuotaPct || 0);
+      if (userSort === 'tier') return (b.tierLevel || 0) - (a.tierLevel || 0) || (b.monthlyUsd || 0) - (a.monthlyUsd || 0);
+      if (userSort === 'leads') return (b.leadsCount || 0) - (a.leadsCount || 0);
+      return Date.parse(b.createdAt || 0) - Date.parse(a.createdAt || 0);
+    });
+
+    const hasFilters = Boolean(q || planFilter || billingFilter || statusFilter);
     const tCard = el('div', '', 'table-card');
+    const metaBar = el('div', '', 'table-meta-bar');
+    metaBar.append(el('span', `Showing ${rows.length} of ${allUsers.length} account(s)`));
+    if (hasFilters) {
+      metaBar.append(btn('Clear Filters', () => {
+        userQuery = '';
+        planFilter = '';
+        billingFilter = '';
+        statusFilter = '';
+        if ($('#topbar-user-search')) $('#topbar-user-search').value = '';
+        renderCurrentPage();
+      }, 'btn-secondary btn-sm'));
+    }
+    tCard.append(metaBar);
+
+    if (!rows.length) {
+      const emptyBox = el('div', '', 'empty-state-box');
+      emptyBox.append(
+        el('strong', 'No matching customer accounts found'),
+        el('span', 'Adjust your search query or status filters to view accounts.'),
+        btn('Reset Filters', () => {
+          userQuery = ''; planFilter = ''; billingFilter = ''; statusFilter = '';
+          if ($('#topbar-user-search')) $('#topbar-user-search').value = '';
+          renderCurrentPage();
+        }, 'btn-soft')
+      );
+      tCard.append(emptyBox);
+      main.replaceChildren(head, fBar, tCard);
+      return;
+    }
+
     const tWrap = el('div', '', 'table-wrap');
     const tbl = el('table', '', 'crm-table');
     tbl.innerHTML = '<thead><tr><th>Customer Account</th><th>Plan &amp; Billing</th><th>Today Quotas</th><th>CRM Pipeline</th><th>Last Active</th><th>Controls</th></tr></thead>';
@@ -695,6 +1132,7 @@ function renderCurrentPage() {
       const tags = el('div', '', 'actions'); tags.style.marginTop = '3px';
       if (u.isAdmin) tags.append(el('span', 'Super Admin', 'pill'));
       if (u.status === 'suspended') tags.append(el('span', 'Suspended', 'pill suspended'));
+      if (['payment_failed', 'disabled'].includes(u.subscriptionStatus || '')) tags.append(el('span', u.subscriptionStatus, 'pill suspended'));
       if (u.gmailConnected) tags.append(el('span', 'Gmail Linked', 'pill neutral'));
       uTxt.append(em, tags);
       uCell.append(uTxt);
@@ -704,7 +1142,12 @@ function renderCurrentPage() {
       const pTop = el('div', '', 'actions');
       pTop.append(planBadgeEl(u.tier, 22), el('strong', u.tierLabel));
       const bCls = u.billingType === 'paid' ? 'pill paid' : u.billingType === 'trial' ? 'pill trial' : u.billingType === 'comped' ? 'pill comped' : 'pill neutral';
-      const bTxt = u.billingType === 'paid' ? `Paid ($${u.monthlyUsd}/mo)` : u.billingType === 'trial' ? `Trial${u.trialEndsAt ? ' → ' + u.trialEndsAt.slice(0, 10) : ''}` : u.billingType === 'comped' ? 'Comped VIP' : 'Free';
+      const cycleSuffix = u.billingType === 'paid' ? (u.billingCycle === 'annual' ? ' · Annual' : ' · Monthly') : '';
+      const bTxt = u.billingType === 'paid'
+        ? `Paid ($${u.monthlyUsd}/mo${cycleSuffix})`
+        : u.billingType === 'trial'
+          ? `Trial${u.trialEndsAt ? ' → ' + u.trialEndsAt.slice(0, 10) : ''}`
+          : u.billingType === 'comped' ? 'Comped VIP' : 'Free';
       const bWrap = el('div'); bWrap.style.marginTop = '4px'; bWrap.append(el('span', bTxt, bCls));
       tdP.append(pTop, bWrap);
 
@@ -729,15 +1172,34 @@ function renderCurrentPage() {
       const ctl = el('div', '', 'actions');
       ctl.onclick = e => e.stopPropagation();
       ctl.append(
-        btn('Manage CRM', () => openCrmDrawer(u), 'btn-soft'),
+        btn('CRM', () => openCrmDrawer(u), 'btn-soft btn-sm'),
         btn('Reset 0', async () => {
           try {
             await api('/api/admin/reset-quota', { userId: u.id });
             toast(`Reset quotas for ${u.email}.`);
             loadOverview(false);
           } catch (err) { toast(err.message, true); }
-        }, 'btn-secondary')
+        }, 'btn-secondary btn-sm')
       );
+      if (String(u.email).toLowerCase() !== 'admin@jobhunta.com') {
+        const isSusp = u.status === 'suspended';
+        ctl.append(btn(isSusp ? 'Activate' : 'Suspend', () => {
+          const nextState = isSusp ? 'active' : 'suspended';
+          openConfirmDialog({
+            title: isSusp ? 'Reactivate Account' : 'Suspend Customer Account',
+            message: isSusp
+              ? `Restore workspace access for ${u.email}?`
+              : `Suspend ${u.email}? They will be blocked from searches and outbound campaigns until reactivated.`,
+            confirmLabel: isSusp ? 'Activate' : 'Suspend Account',
+            danger: !isSusp,
+            onConfirm: async () => {
+              await api('/api/admin/user-update', { userId: u.id, status: nextState });
+              toast(`${isSusp ? 'Reactivated' : 'Suspended'} ${u.email}.`);
+              loadOverview(false);
+            }
+          });
+        }, isSusp ? 'btn-soft btn-sm' : 'btn-danger btn-sm'));
+      }
       tdCtl.append(ctl);
 
       tr.append(tdU, tdP, tdQ, tdPipe, tdAct, tdCtl);
@@ -751,39 +1213,623 @@ function renderCurrentPage() {
     return;
   }
 
-  if (activePage === 'monetization') {
+  if (activePage === 'subscriptions') {
+    const h = d.systemHealth || {};
+    const allUsers = d.users || [];
+    const overrideCount = allUsers.filter(u => Boolean(u.manualOverrideAt || u.manualOverrideBy)).length;
+    const paidUsers = allUsers.filter(u => u.billingType === 'paid');
+    const verifiedTxs = (d.transactions || []).filter(t => t.kind === 'payment');
+
+    // Merge Paystack event logs, historical transactions, and live pending checkouts into one unified log timeline
+    const rawLogs = Array.isArray(d.paystackLogs) ? d.paystackLogs : [];
+    const logRefKeys = new Set(rawLogs.map(l => `${l.reference}:${l.kind}:${l.status}`));
+    const mergedLogs = [...rawLogs];
+
+    for (const p of d.pendingPaystackRefs || []) {
+      const k1 = `${p.reference}:checkout_init:pending`;
+      if (!logRefKeys.has(k1)) {
+        mergedLogs.push({
+          id: `pending_${p.reference}`,
+          time: p.createdAt || d.generatedAt,
+          kind: 'checkout_init',
+          event: 'transaction.initialize',
+          status: 'pending',
+          reference: p.reference,
+          email: p.email,
+          tier: p.tier,
+          billingCycle: p.billingCycle || 'monthly',
+          amountUsd: p.amountUsd || 0,
+          amountMinor: p.amountMinor || null,
+          currency: p.currency || 'USD',
+          exchangeRate: p.exchangeRate || null,
+          source: 'pending_queue',
+          message: `Awaiting Paystack callback or webhook verification (${p.currency})`
+        });
+      }
+    }
+    for (const tx of d.transactions || []) {
+      const hasMatchingLog = rawLogs.some(l => l.reference && l.reference === tx.reference && (
+        (tx.kind === 'refund' && l.status === 'refunded') ||
+        (tx.kind === 'payment' && l.status === 'success')
+      ));
+      if (!hasMatchingLog) {
+        mergedLogs.push({
+          id: `tx_${tx.id}`,
+          time: tx.time,
+          kind: tx.kind === 'refund' ? 'manual_refund' : (String(tx.provider || '').toLowerCase().includes('paystack') ? 'checkout_verify' : 'manual_payment'),
+          event: tx.kind === 'refund' ? 'refund.processed' : 'charge.success',
+          status: tx.kind === 'refund' ? 'refunded' : 'success',
+          reference: tx.reference || '',
+          email: tx.email || '',
+          userId: tx.userId || null,
+          tier: tx.tier || '',
+          billingCycle: tx.billingCycle || 'monthly',
+          amountUsd: tx.amountUsd || 0,
+          currency: tx.currency || 'USD',
+          source: tx.provider || 'Ledger',
+          message: `${tx.provider || 'Billing'} ${tx.kind}: $${tx.amountUsd} (${String(tx.tier || '').toUpperCase()})`
+        });
+      }
+    }
+    mergedLogs.sort((a, b) => Date.parse(b.time || 0) - Date.parse(a.time || 0));
+
     const head = el('div', '', 'page-head');
     const hLeft = el('div');
-    hLeft.append(el('h1', 'Subscriptions, Monetization & Billing'), el('p', 'MRR analytics, self-serve Paystack/Stripe checkout URLs, promo codes, upgrade intents, and payment ledger.'));
-    head.append(hLeft);
+    hLeft.append(
+      el('h1', 'Subscriptions & Paystack Transaction Logs'),
+      el('p', 'Verify active subscription plans, inspect Paystack checkout/webhook logs, reconcile references, and apply audited manual overrides.')
+    );
+    const hActs = el('div', '', 'actions');
+    hActs.append(
+      btn('Export Paystack Logs CSV', () => exportPaystackLogsCsv(mergedLogs), 'btn-secondary', 'fileText'),
+      btn('Manual Plan Override', () => openManualOverrideModal(), 'btn-primary', 'shieldCheck')
+    );
+    head.append(hLeft, hActs);
 
     const kpis = el('div', '', 'kpi-grid-4');
     kpis.append(
-      makeKpiCard('Net Paid MRR', `$${(k.netPaidMrr || 0).toLocaleString()}`, `Gross Plan Value: $${(k.grossPlanValueMrr || 0).toLocaleString()}/mo`, 'crown', 'amber'),
+      makeKpiCard(
+        'Active Paid Plans',
+        String(paidUsers.length),
+        `${k.annualSubscribers || 0} Annual (20% off) · ${Math.max(0, paidUsers.length - (k.annualSubscribers || 0))} Monthly`,
+        'crown',
+        'amber'
+      ),
+      makeKpiCard(
+        'Trials, VIP & Manual Overrides',
+        `${k.compedOrTrialUsers || 0} / ${overrideCount}`,
+        `${overrideCount} account(s) with audited admin overrides`,
+        'shieldCheck',
+        'purple'
+      ),
+      makeKpiCard(
+        'Paystack Logs & Payments',
+        `${mergedLogs.length}`,
+        `${verifiedTxs.length} verified payment(s) · $${(k.netPaidMrr || 0).toLocaleString()} MRR`,
+        'database',
+        'blue'
+      ),
+      makeKpiCard(
+        'Pending & Billing Alerts',
+        String((h.pendingPaystackCount || 0) + (k.failedBillingUsers || 0)),
+        `${h.pendingPaystackCount || 0} pending refs · ${k.failedBillingUsers || 0} failed/not renewing`,
+        'alertTriangle'
+      )
+    );
+
+    const seg = el('div', '', 'segmented-tabs');
+    for (const [tabKey, tabLbl] of [
+      ['all', 'All Subscriptions & Logs'],
+      ['active_plans', `Active Plans & Overrides (${allUsers.length})`],
+      ['paystack_logs', `Paystack Log Viewer (${mergedLogs.length})`]
+    ]) {
+      const tb = btn(tabLbl, () => { subViewTab = tabKey; renderCurrentPage(); }, subViewTab === tabKey ? 'active' : '');
+      seg.append(tb);
+    }
+
+    const pageNodes = [head, kpis, seg];
+
+    // -------- SECTION A: ACTIVE SUBSCRIPTIONS & MANUAL OVERRIDES VERIFICATION --------
+    if (subViewTab === 'all' || subViewTab === 'active_plans') {
+      const subSection = el('section', '', 'stack');
+      subSection.style.marginBottom = '22px';
+
+      const subFilterBar = el('div', '', 'filter-bar');
+      const sqIn = el('input');
+      sqIn.placeholder = 'Search subscribers by email, name, Paystack ref, CUS_ / SUB_ code, or override reason…';
+      sqIn.value = subQuery;
+      sqIn.oninput = e => { subQuery = e.target.value; renderCurrentPage(); };
+
+      const spSel = el('select');
+      spSel.append(new Option('All Tiers', ''));
+      for (const t of d.tierCatalog || []) spSel.append(new Option(t.displayLabel, t.key));
+      spSel.value = subPlanFilter;
+      spSel.onchange = e => { subPlanFilter = e.target.value; renderCurrentPage(); };
+
+      const slSel = el('select');
+      slSel.append(
+        new Option('All Subscription States', ''),
+        new Option('Paid Subscribers', 'paid'),
+        new Option('Annual Billing (20% Off)', 'annual'),
+        new Option('Manual Overrides Only', 'override'),
+        new Option('Timed Trials', 'trial'),
+        new Option('Comped VIP', 'comped'),
+        new Option('Billing Alerts (Failed/Disabled)', 'issue'),
+        new Option('Free Tier', 'free')
+      );
+      slSel.value = subLifecycleFilter;
+      slSel.onchange = e => { subLifecycleFilter = e.target.value; renderCurrentPage(); };
+      subFilterBar.append(sqIn, spSel, slSel);
+
+      const sq = subQuery.trim().toLowerCase();
+      const subRows = allUsers.filter(u => {
+        if (sq && !`${u.name} ${u.email} ${u.lastPaymentRef || ''} ${u.paystackCustomerCode || ''} ${u.paystackSubscriptionCode || ''} ${u.overrideReason || ''} ${u.manualOverrideBy || ''}`.toLowerCase().includes(sq)) {
+          return false;
+        }
+        if (subPlanFilter && u.tier !== subPlanFilter) return false;
+        if (subLifecycleFilter === 'paid' && u.billingType !== 'paid') return false;
+        if (subLifecycleFilter === 'annual' && (u.billingType !== 'paid' || u.billingCycle !== 'annual')) return false;
+        if (subLifecycleFilter === 'override' && !u.manualOverrideAt && !u.manualOverrideBy) return false;
+        if (subLifecycleFilter === 'trial' && u.billingType !== 'trial') return false;
+        if (subLifecycleFilter === 'comped' && u.billingType !== 'comped') return false;
+        if (subLifecycleFilter === 'free' && u.billingType !== 'free') return false;
+        if (subLifecycleFilter === 'issue' && !['payment_failed', 'past_due', 'disabled', 'not_renewing'].includes(u.subscriptionStatus || '')) return false;
+        return true;
+      });
+
+      // Default sort: paid / overridden / issue accounts first, then newest
+      subRows.sort((a, b) => {
+        const rank = u => (u.billingType === 'paid' ? 4 : u.manualOverrideAt ? 3 : u.billingType === 'trial' ? 2 : u.billingType === 'comped' ? 1 : 0);
+        return rank(b) - rank(a) || (b.tierLevel || 0) - (a.tierLevel || 0);
+      });
+
+      const subCard = el('div', '', 'table-card');
+      const subMeta = el('div', '', 'table-meta-bar');
+      subMeta.append(el('span', `Active Plan Verification · Showing ${subRows.length} of ${allUsers.length} accounts`));
+      if (sq || subPlanFilter || subLifecycleFilter) {
+        subMeta.append(btn('Clear Filters', () => {
+          subQuery = '';
+          subPlanFilter = '';
+          subLifecycleFilter = '';
+          renderCurrentPage();
+        }, 'btn-secondary btn-sm'));
+      }
+      subCard.append(subMeta);
+
+      if (!subRows.length) {
+        const empty = el('div', '', 'empty-state-box');
+        empty.append(
+          el('strong', 'No matching subscriptions found'),
+          el('span', 'Adjust your subscriber search or lifecycle filter to verify plans.'),
+          btn('Reset Subscription Filters', () => {
+            subQuery = '';
+            subPlanFilter = '';
+            subLifecycleFilter = '';
+            renderCurrentPage();
+          }, 'btn-soft')
+        );
+        subCard.append(empty);
+      } else {
+        const wrap = el('div', '', 'table-wrap');
+        const tbl = el('table', '', 'crm-table');
+        tbl.innerHTML = '<thead><tr><th>Account</th><th>Verified Plan &amp; Billing</th><th>Paystack Lifecycle &amp; Codes</th><th>Manual Override / Verification</th><th>Controls</th></tr></thead>';
+        const tb = el('tbody');
+
+        for (const u of subRows) {
+          const tr = el('tr');
+          const tdAcc = el('td');
+          tdAcc.append(
+            el('strong', u.name || u.email.split('@')[0]),
+            el('div', `${u.email}${u.status === 'suspended' ? ' · Suspended' : ''}`, 'sub-meta-line')
+          );
+
+          const tdPlan = el('td');
+          const pRow = el('div', '', 'actions');
+          pRow.append(planBadgeEl(u.tier, 22), el('strong', u.tierLabel));
+          const cad = u.billingType === 'paid'
+            ? `Paid · ${u.billingCycle === 'annual' ? 'Annual (20% off)' : 'Monthly'} · $${u.monthlyUsd}/mo`
+            : u.billingType === 'trial'
+              ? `Trial${u.trialEndsAt ? ' until ' + u.trialEndsAt.slice(0, 10) : ''}`
+              : u.billingType === 'comped' ? 'Comped VIP' : 'Free Plan';
+          tdPlan.append(pRow, el('div', cad, 'sub-meta-line tabular-num'));
+
+          const tdPs = el('td');
+          const stText = u.subscriptionStatus || (u.billingType === 'paid' ? 'active' : u.billingType);
+          const stTone = ['payment_failed', 'disabled', 'past_due'].includes(stText)
+            ? 'err'
+            : stText === 'not_renewing'
+              ? 'warn'
+              : stText === 'manual_override'
+                ? 'info'
+                : (stText === 'active' || stText === 'trialing') ? 'ok' : 'muted';
+          const stEl = el('span', `State: ${stText}`, `status-label ${stTone}`);
+          const codeParts = [];
+          if (u.paystackCustomerCode) codeParts.push(`Cus: ${u.paystackCustomerCode}`);
+          if (u.paystackSubscriptionCode) codeParts.push(`Sub: ${u.paystackSubscriptionCode}`);
+          if (u.lastPaymentRef) codeParts.push(`Ref: ${u.lastPaymentRef}`);
+          tdPs.append(stEl);
+          if (codeParts.length) {
+            tdPs.append(el('div', codeParts.join(' · '), 'mono-ref sub-meta-line'));
+          } else {
+            tdPs.append(el('div', 'No Paystack codes linked', 'sub-meta-line'));
+          }
+
+          const tdOv = el('td');
+          if (u.manualOverrideAt || u.manualOverrideBy) {
+            tdOv.append(
+              el('span', 'Manual Override', 'status-label info'),
+              el('div', `${u.manualOverrideBy || 'Admin'}${u.manualOverrideAt ? ' · ' + new Date(u.manualOverrideAt).toLocaleDateString() : ''}`, 'sub-meta-line'),
+              u.overrideReason ? el('div', u.overrideReason, 'sub-meta-line') : document.createTextNode('')
+            );
+          } else if (u.lastVerifiedAt) {
+            tdOv.append(
+              el('span', 'Paystack Verified', 'status-label ok'),
+              el('div', `Verified ${new Date(u.lastVerifiedAt).toLocaleDateString()}`, 'sub-meta-line')
+            );
+          } else {
+            tdOv.append(
+              el('span', 'Standard', 'status-label muted'),
+              el('div', u.bonusSearches || u.bonusResults || u.bonusEmails ? `Bonus quotas: +${u.bonusSearches}S / +${u.bonusResults}L / +${u.bonusEmails}E` : 'No overrides', 'sub-meta-line')
+            );
+          }
+
+          const tdAct = el('td');
+          const actBox = el('div', '', 'actions');
+          actBox.append(
+            btn('Override', () => openManualOverrideModal(u), 'btn-soft btn-sm'),
+            btn('CRM', () => openCrmDrawer(u), 'btn-secondary btn-sm')
+          );
+          if (u.lastPaymentRef && /^[A-Za-z0-9._-]{6,100}$/.test(u.lastPaymentRef)) {
+            actBox.append(btn('Verify Ref', async () => {
+              try {
+                const res = await api('/api/admin/billing/verify-paystack', { reference: u.lastPaymentRef });
+                toast(res.alreadyVerified
+                  ? `Confirmed ${u.lastPaymentRef} is verified (${String(res.tier || '').toUpperCase()}).`
+                  : `Verified ${u.lastPaymentRef} -> ${String(res.tier || '').toUpperCase()}.`);
+                loadOverview(false);
+              } catch (err) { toast(err.message, true); }
+            }, 'btn-secondary btn-sm'));
+          }
+          tdAct.append(actBox);
+
+          tr.append(tdAcc, tdPlan, tdPs, tdOv, tdAct);
+          tb.append(tr);
+        }
+        tbl.append(tb);
+        wrap.append(tbl);
+        subCard.append(wrap);
+      }
+
+      subSection.append(subFilterBar, subCard);
+      pageNodes.push(subSection);
+    }
+
+    // -------- SECTION B: PAYSTACK TRANSACTION & EVENT LOG VIEWER --------
+    if (subViewTab === 'all' || subViewTab === 'paystack_logs') {
+      const logCard = el('section', '', 'card stack');
+      const logHead = el('div', '', 'card-head');
+      const lTitle = el('div');
+      lTitle.append(
+        el('h2', 'Paystack Transaction, Webhook & Override Log Viewer'),
+        el('p', 'Inspect every Paystack checkout initialization, callback verification, webhook event, refund, and manual admin override.', 'card-sub')
+      );
+      const refreshFxBtn = btn('Refresh Live FX', async () => {
+        refreshFxBtn.disabled = true;
+        try {
+          await api('/api/admin/billing/refresh-fx', {});
+          toast('Refreshed live USD FX rates.');
+          loadOverview(false);
+        } catch (err) { toast(err.message, true); }
+        finally { refreshFxBtn.disabled = false; }
+      }, 'btn-soft btn-sm', 'refresh');
+      logHead.append(lTitle, refreshFxBtn);
+
+      const verifyBar = el('form', '', 'inline-verify-form');
+      const vRefIn = el('input');
+      vRefIn.placeholder = 'Verify Paystack reference live (paste trxref / jh_... reference)…';
+      vRefIn.maxLength = 100;
+      vRefIn.required = true;
+      const vRefBtn = btn('Verify Reference', null, 'btn-primary', 'shieldCheck');
+      vRefBtn.type = 'submit';
+      verifyBar.append(vRefIn, vRefBtn);
+      verifyBar.onsubmit = async e => {
+        e.preventDefault();
+        const ref = vRefIn.value.trim();
+        if (!ref) return;
+        vRefBtn.disabled = true;
+        try {
+          const res = await api('/api/admin/billing/verify-paystack', { reference: ref });
+          toast(res.alreadyVerified
+            ? `Reference ${ref} already verified (${String(res.tier || '').toUpperCase()}).`
+            : `Verified ${ref}! Account upgraded to ${String(res.tier || '').toUpperCase()}.`);
+          vRefIn.value = '';
+          loadOverview(false);
+        } catch (err) { toast(err.message, true); }
+        finally { vRefBtn.disabled = false; }
+      };
+
+      const lTools = el('div', '', 'feed-toolbar');
+      const lSearch = el('input');
+      lSearch.placeholder = 'Search logs by Paystack ref, email, CUS_/SUB_ code, event, or message…';
+      lSearch.value = psLogQuery;
+      lSearch.oninput = e => { psLogQuery = e.target.value; renderCurrentPage(); };
+
+      const lKind = el('select');
+      lKind.append(
+        new Option('All Log Events', 'all'),
+        new Option('Verified Payments', 'verified'),
+        new Option('Pending Checkouts', 'pending'),
+        new Option('Webhook Events', 'webhook'),
+        new Option('Manual Overrides', 'override'),
+        new Option('Refunds & Failed', 'refund_failed')
+      );
+      lKind.value = psLogKindFilter;
+      lKind.onchange = e => { psLogKindFilter = e.target.value; renderCurrentPage(); };
+      lTools.append(lSearch, lKind);
+
+      const pq = psLogQuery.trim().toLowerCase();
+      const filteredLogs = mergedLogs.filter(item => {
+        if (psLogKindFilter === 'verified' && !['checkout_verify', 'admin_verify', 'webhook_charge', 'manual_payment'].includes(item.kind)) return false;
+        if (psLogKindFilter === 'pending' && item.status !== 'pending' && item.kind !== 'checkout_init') return false;
+        if (psLogKindFilter === 'webhook' && !String(item.kind || '').startsWith('webhook')) return false;
+        if (psLogKindFilter === 'override' && item.kind !== 'manual_override') return false;
+        if (psLogKindFilter === 'refund_failed' && !['refunded', 'payment_failed', 'disabled', 'past_due'].includes(item.status)) return false;
+        if (pq && !`${item.reference} ${item.email} ${item.event} ${item.customerCode || ''} ${item.subscriptionCode || ''} ${item.source} ${item.message}`.toLowerCase().includes(pq)) return false;
+        return true;
+      });
+
+      const logWrap = el('div', '', 'table-wrap');
+      if (!filteredLogs.length) {
+        const empty = el('div', '', 'empty-state-box');
+        empty.append(
+          el('strong', 'No Paystack transaction logs match your filter'),
+          el('span', 'Start a checkout, receive a webhook, or apply a manual plan override to see live audit entries here.'),
+          btn('Reset Log Filters', () => { psLogQuery = ''; psLogKindFilter = 'all'; renderCurrentPage(); }, 'btn-soft')
+        );
+        logWrap.append(empty);
+      } else {
+        const tbl = el('table', '', 'crm-table');
+        tbl.innerHTML = '<thead><tr><th>Timestamp</th><th>Event &amp; Source</th><th>Customer &amp; Codes</th><th>Plan &amp; Amount</th><th>Reference &amp; Status</th><th>Inspect</th></tr></thead>';
+        const tb = el('tbody');
+
+        for (const entry of filteredLogs.slice(0, 80)) {
+          const tr = el('tr');
+          const tdT = el('td', entry.time ? new Date(entry.time).toLocaleString() : '—', 'tabular-num');
+          tdT.style.whiteSpace = 'nowrap';
+          tdT.style.fontSize = '12px';
+
+          const tdEv = el('td');
+          tdEv.append(
+            el('strong', entry.event || entry.kind || 'event'),
+            el('div', `${entry.source || 'system'}${entry.message ? ' · ' + entry.message : ''}`, 'sub-meta-line')
+          );
+
+          const tdCust = el('td');
+          tdCust.append(el('div', entry.email || '—'));
+          if (entry.customerCode || entry.subscriptionCode) {
+            tdCust.append(el('div', `${entry.customerCode || ''}${entry.customerCode && entry.subscriptionCode ? ' · ' : ''}${entry.subscriptionCode || ''}`, 'mono-ref sub-meta-line'));
+          }
+
+          const tdAmt = el('td', '', 'tabular-num');
+          tdAmt.append(
+            el('strong', `$${Number(entry.amountUsd || 0).toLocaleString()} ${entry.currency || 'USD'}`),
+            el('div', `${String(entry.tier || '—').toUpperCase()} · ${entry.billingCycle || 'monthly'}`, 'sub-meta-line')
+          );
+
+          const tdRef = el('td');
+          const sTone = entry.status === 'success'
+            ? 'ok'
+            : entry.status === 'pending'
+              ? 'warn'
+              : ['refunded', 'payment_failed', 'disabled', 'past_due'].includes(entry.status)
+                ? 'err'
+                : 'info';
+          tdRef.append(
+            el('span', `Status: ${String(entry.status || 'logged').toUpperCase()}`, `status-label ${sTone}`),
+            el('div', entry.reference || '—', 'mono-ref sub-meta-line')
+          );
+
+          const tdAct = el('td');
+          const acts = el('div', '', 'actions');
+          acts.append(btn('Details', () => openPaystackLogDetailModal(entry), 'btn-secondary btn-sm'));
+          const matchedUsr = allUsers.find(u => u.id === entry.userId || (entry.email && u.email.toLowerCase() === entry.email.toLowerCase()));
+          if (matchedUsr) {
+            acts.append(btn('Override', () => openManualOverrideModal(matchedUsr), 'btn-soft btn-sm'));
+          }
+          if (entry.status === 'pending' && entry.reference && /^[A-Za-z0-9._-]{6,100}$/.test(entry.reference)) {
+            acts.append(btn('Verify', async () => {
+              try {
+                const res = await api('/api/admin/billing/verify-paystack', { reference: entry.reference });
+                toast(`Verified ${entry.reference} -> ${String(res.tier || '').toUpperCase()}.`);
+                loadOverview(false);
+              } catch (err) { toast(err.message, true); }
+            }, 'btn-primary btn-sm'));
+          }
+          tdAct.append(acts);
+
+          tr.append(tdT, tdEv, tdCust, tdAmt, tdRef, tdAct);
+          tb.append(tr);
+        }
+        tbl.append(tb);
+        logWrap.append(tbl);
+      }
+
+      logCard.append(logHead, verifyBar, lTools, logWrap);
+      pageNodes.push(logCard);
+    }
+
+    main.replaceChildren(...pageNodes);
+    return;
+  }
+
+  if (activePage === 'monetization') {
+    const h = d.systemHealth || {};
+    const head = el('div', '', 'page-head');
+    const hLeft = el('div');
+    hLeft.append(el('h1', 'Subscriptions, Monetization & Billing'), el('p', 'MRR analytics, Paystack payment gateway & reconciliation, annual discount (20%), promo codes, and ledger.'));
+    head.append(hLeft, btn('Export Ledger CSV', () => exportTransactionsCsv(d.transactions || []), 'btn-secondary', 'fileText'));
+
+    const kpis = el('div', '', 'kpi-grid-4');
+    kpis.append(
+      makeKpiCard('Net Paid MRR', `$${(k.netPaidMrr || 0).toLocaleString()}`, `Gross Value: $${(k.grossPlanValueMrr || 0).toLocaleString()}/mo · ${k.annualSubscribers || 0} Annual`, 'crown', 'amber'),
       makeKpiCard('Projected ARR', `$${(k.projectedArr || 0).toLocaleString()}`, `${k.paidSubscribers || 0} active paid subscribers`, 'trendingUp'),
       makeKpiCard('ARPU', `$${k.arpu || 0}`, `${k.conversionRate || 0}% free-to-paid conversion`, 'barChart', 'blue'),
       makeKpiCard('Ledger Revenue', `$${(k.totalRevenueRecorded || 0).toLocaleString()}`, `${(d.transactions || []).length} recorded transactions`, 'database', 'purple')
     );
 
+    const psCard = el('section', '', 'card stack');
+    psCard.style.marginBottom = '18px';
+    const psHead = el('div', '', 'card-head');
+    const psTitle = el('div');
+    psTitle.append(
+      el('h2', 'Paystack Payment Gateway & Reconciliation'),
+      el('p', `Live Paystack API status, multi-currency FX rates (${d.annualDiscountPct || 20}% annual discount active), webhook verification, and one-click reconciliation.`, 'card-sub')
+    );
+    const psHeaderActs = el('div', '', 'actions');
+    const refreshFxBtn = btn('Refresh Live FX', async () => {
+      refreshFxBtn.disabled = true;
+      try {
+        await api('/api/admin/billing/refresh-fx', {});
+        toast('Refreshed live USD exchange rates from FX provider!');
+        loadOverview(false);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        refreshFxBtn.disabled = false;
+      }
+    }, 'btn-soft btn-sm', 'refresh');
+    const psStatusPill = el('span', h.paystackConfigured ? 'Paystack API Active' : 'Secret Key Missing', h.paystackConfigured ? 'pill paid' : 'pill trial');
+    psHeaderActs.append(refreshFxBtn, psStatusPill);
+    psHead.append(psTitle, psHeaderActs);
+
+    const psStats = el('div', '', 'gateway-status-grid');
+    const addPsStat = (label, value, sub) => {
+      const box = el('div', '', 'gateway-stat-box');
+      box.append(el('small', label), el('strong', value), el('span', sub));
+      psStats.append(box);
+    };
+    addPsStat(
+      'Paystack API Key',
+      h.paystackConfigured ? 'Configured' : 'Not Set',
+      h.paystackConfigured ? 'Server-side PAYSTACK_SECRET_KEY active' : 'Set PAYSTACK_SECRET_KEY in environment'
+    );
+    const fxRates = h.fxRates || {};
+    const fxSummary = ['NGN', 'GHS', 'KES', 'ZAR'].map(code => `${code} ${Number(fxRates[code] || 0).toLocaleString()}`).join(' · ');
+    addPsStat(
+      'Checkout Currency',
+      h.paystackCurrencyPinned ? `${h.paystackCurrency} (Pinned)` : 'Auto-Detected per User',
+      fxSummary ? `Live FX ($1): ${fxSummary}` : `Rate: $1 USD = ₦${(h.paystackNgnRate || 1600).toLocaleString()} NGN`
+    );
+    addPsStat(
+      'Webhook Security',
+      h.webhookSecretConfigured ? 'HMAC-SHA512 Active' : 'Open (Add Secret)',
+      'Verifies x-paystack-signature on /api/webhooks/paystack'
+    );
+    addPsStat(
+      'Pending Checkouts',
+      String(h.pendingPaystackCount || 0),
+      h.fxUpdatedAt ? `FX synced ${new Date(h.fxUpdatedAt).toLocaleTimeString()}` : 'Unverified Paystack checkout sessions'
+    );
+
+    const verifyForm = el('form', '', 'inline-verify-form');
+    const refInput = el('input');
+    refInput.placeholder = 'Paste Paystack transaction reference (e.g. jh_gold_... or trxref) to verify & upgrade…';
+    refInput.maxLength = 100;
+    refInput.required = true;
+    const verifyBtn = btn('Verify Paystack Reference', null, 'btn-primary', 'shieldCheck');
+    verifyBtn.type = 'submit';
+    verifyForm.append(refInput, verifyBtn);
+    verifyForm.onsubmit = async e => {
+      e.preventDefault();
+      const reference = refInput.value.trim();
+      if (!reference) return;
+      verifyBtn.disabled = true;
+      try {
+        const res = await api('/api/admin/billing/verify-paystack', { reference });
+        if (res.alreadyVerified) {
+          toast(`Reference ${reference} was already verified (${String(res.tier || '').toUpperCase()}).`);
+        } else {
+          toast(`Paystack reference ${reference} verified! Upgraded ${res.transaction?.email || 'customer'} to ${String(res.tier || '').toUpperCase()}.`);
+        }
+        refInput.value = '';
+        loadOverview(false);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        verifyBtn.disabled = false;
+      }
+    };
+
+    psCard.append(psHead, psStats, verifyForm);
+    if ((d.pendingPaystackRefs || []).length) {
+      const pWrap = el('div', '', 'stack');
+      pWrap.style.gap = '8px';
+      const pBar = el('div', '', 'card-head');
+      pBar.style.marginBottom = '2px';
+      pBar.append(
+        el('small', 'Pending Paystack Checkouts (click Verify Now or Dismiss stale sessions):', 'card-sub'),
+        btn('Dismiss All Pending', () => {
+          openConfirmDialog({
+            title: 'Clear All Pending Checkouts',
+            message: `Dismiss all ${d.pendingPaystackRefs.length} pending Paystack checkout references? Completed webhooks or manual reference verification will still work.`,
+            confirmLabel: 'Dismiss All',
+            danger: true,
+            onConfirm: async () => {
+              await api('/api/admin/billing/dismiss-pending', { clearAll: true });
+              toast('Cleared pending Paystack checkout queue.');
+              loadOverview(false);
+            }
+          });
+        }, 'btn-secondary btn-sm')
+      );
+      const pendingList = el('div', '', 'feed-list');
+      for (const pRef of d.pendingPaystackRefs) {
+        const r = el('div', '', 'feed-row');
+        const rowActs = el('div', '', 'actions');
+        rowActs.append(
+          btn('Verify Now', async () => {
+            try {
+              const res = await api('/api/admin/billing/verify-paystack', { reference: pRef.reference });
+              toast(`Verified ${pRef.reference} -> ${String(res.tier || '').toUpperCase()}`);
+              loadOverview(false);
+            } catch (err) {
+              toast(err.message, true);
+            }
+          }, 'btn-soft btn-sm'),
+          btn('Dismiss', async () => {
+            try {
+              await api('/api/admin/billing/dismiss-pending', { reference: pRef.reference });
+              toast(`Dismissed pending reference ${pRef.reference}.`);
+              loadOverview(false);
+            } catch (err) { toast(err.message, true); }
+          }, 'btn-secondary btn-sm')
+        );
+        r.append(
+          el('span', `${pRef.email || 'Unknown user'} · ${String(pRef.tier || '').toUpperCase()} (${pRef.billingCycle || 'monthly'}) · $${pRef.amountUsd || 0} / ${pRef.currency} · Ref: ${pRef.reference}`),
+          rowActs
+        );
+        pendingList.append(r);
+      }
+      pWrap.append(pBar, pendingList);
+      psCard.append(pWrap);
+    }
+
     const checkoutCard = el('section', '', 'card stack');
     checkoutCard.style.marginBottom = '18px';
-    checkoutCard.append(
-      el('div', '', 'card-head'),
+    const chHead = el('div', '', 'card-head');
+    const chCopy = el('div');
+    chCopy.append(
+      el('h2', 'Fallback Checkout URLs & Webhook Endpoint'),
+      el('p', 'When PAYSTACK_SECRET_KEY is configured, upgrades initialize directly via Paystack API. Optional links below act as fallback URLs.', 'card-sub')
     );
-    checkoutCard.firstChild.append(
-      el('div', '')
-    );
-    checkoutCard.firstChild.firstChild.append(
-      el('h2', 'Payment Gateway Checkout URLs (Paystack / Stripe / Flutterwave / LemonSqueezy)'),
-      el('p', 'Customers clicking "Upgrade" open your checkout link with their email pre-filled. Webhooks auto-upgrade their plan.', 'card-sub')
-    );
-    const webhookUrl = `${location.origin}/api/webhooks/billing`;
+    chHead.append(chCopy);
+    const webhookUrl = `${location.origin}/api/webhooks/paystack`;
     const whBanner = el('div', '', 'webhook-banner');
     whBanner.append(
-      el('span', `Webhook Endpoint (Stripe & Paystack): ${webhookUrl}`),
+      el('span', `Paystack Webhook URL: ${webhookUrl} (also accepts /api/webhooks/billing)`),
       btn('Copy Webhook URL', async () => {
-        try { await navigator.clipboard.writeText(webhookUrl); toast('Copied Billing Webhook URL!'); } catch { }
-      }, 'btn-soft', 'copy')
+        try { await navigator.clipboard.writeText(webhookUrl); toast('Copied Paystack Webhook URL!'); } catch { }
+      }, 'btn-soft btn-sm', 'copy')
     );
     const urlGrid = el('div', '', 'grid-2');
     urlGrid.style.marginBottom = '0';
@@ -808,13 +1854,13 @@ function renderCurrentPage() {
       } catch (err) { toast(err.message, true); }
     }, 'btn-primary', 'check');
     const urlFoot = el('div', '', 'actions'); urlFoot.append(saveUrlsBtn);
-    checkoutCard.append(whBanner, urlGrid, urlFoot);
+    checkoutCard.append(chHead, whBanner, urlGrid, urlFoot);
 
     const mid = el('div', '', 'grid-2');
 
     // Promo Codes
     const promoCard = el('section', '', 'card stack');
-    promoCard.append(el('h2', 'Promo & Trial Codes'), el('p', 'Customers redeem these codes on their Profile page for instant upgrades.', 'card-sub'));
+    promoCard.append(el('h2', 'Promo & Trial Codes'), el('p', 'Create, pause, or track redemptions on customer promo codes.', 'card-sub'));
     const pForm = el('form', '', 'grid-2');
     pForm.style.marginBottom = '0';
     const pCode = field('Promo Code', 'code', '', { placeholder: 'e.g. LAUNCH7', required: 'true' });
@@ -842,23 +1888,56 @@ function renderCurrentPage() {
         loadOverview(false);
       } catch (err) { toast(err.message, true); }
     };
+
+    const pSearchBar = el('div', '', 'feed-toolbar');
+    const pSearchIn = el('input');
+    pSearchIn.placeholder = 'Search promo codes…';
+    pSearchIn.value = promoQuery;
+    pSearchIn.oninput = e => { promoQuery = e.target.value; renderCurrentPage(); };
+    pSearchBar.append(pSearchIn);
+
     const pFeed = el('div', '', 'feed-list');
-    for (const pr of d.promoCodes || []) {
-      const r = el('div', '', 'feed-row');
-      r.append(
-        el('span', `${pr.code} → ${pr.tier.toUpperCase()} (${pr.durationDays ? pr.durationDays + 'd trial' : 'Permanent'}) · ${pr.usesCount || 0}/${pr.maxUses} used`),
-        btn('Delete', async () => {
-          await api('/api/admin/billing/config', { deletePromoCode: pr.code });
-          loadOverview(false);
-        }, 'btn-danger')
-      );
-      pFeed.append(r);
+    const filteredPromos = (d.promoCodes || []).filter(pr => !promoQuery.trim() || `${pr.code} ${pr.tier}`.toLowerCase().includes(promoQuery.trim().toLowerCase()));
+    if (filteredPromos.length) {
+      for (const pr of filteredPromos) {
+        const r = el('div', '', 'feed-row');
+        const leftBox = el('div', '', 'actions');
+        leftBox.append(
+          el('span', pr.active !== false ? 'Active' : 'Paused', pr.active !== false ? 'pill paid' : 'pill neutral'),
+          el('span', `${pr.code} → ${pr.tier.toUpperCase()} (${pr.durationDays ? pr.durationDays + 'd trial' : 'Permanent'}) · ${pr.usesCount || 0}/${pr.maxUses} used`)
+        );
+        const rActs = el('div', '', 'actions');
+        rActs.append(
+          btn(pr.active !== false ? 'Pause' : 'Resume', async () => {
+            await api('/api/admin/billing/config', { togglePromoCode: pr.code });
+            toast(`${pr.active !== false ? 'Paused' : 'Activated'} promo code ${pr.code}.`);
+            loadOverview(false);
+          }, 'btn-secondary btn-sm'),
+          btn('Delete', () => {
+            openConfirmDialog({
+              title: 'Delete Promo Code',
+              message: `Delete promo code ${pr.code}?`,
+              confirmLabel: 'Delete',
+              danger: true,
+              onConfirm: async () => {
+                await api('/api/admin/billing/config', { deletePromoCode: pr.code });
+                toast(`Deleted promo code ${pr.code}.`);
+                loadOverview(false);
+              }
+            });
+          }, 'btn-danger btn-sm')
+        );
+        r.append(leftBox, rActs);
+        pFeed.append(r);
+      }
+    } else {
+      pFeed.append(el('p', 'No promo codes match this filter.', 'card-sub'));
     }
-    promoCard.append(pForm, pFeed);
+    promoCard.append(pForm, pSearchBar, pFeed);
 
     // Manual Payment / Refund Ledger
     const txCard = el('section', '', 'card stack');
-    txCard.append(el('h2', 'Record Payment / Refund Ledger'), el('p', 'Log offline/bank/card payments and auto-upgrade the customer.', 'card-sub'));
+    txCard.append(el('h2', 'Payment & Refund Ledger'), el('p', 'Paystack verified charges appear automatically. Log manual transfers, filter ledger history, or record refunds.', 'card-sub'));
     const txForm = el('form', '', 'grid-2');
     txForm.style.marginBottom = '0';
     const txEm = field('Customer Email', 'email', '', { type: 'email', placeholder: 'customer@domain.com', required: 'true' });
@@ -867,13 +1946,18 @@ function renderCurrentPage() {
     for (const [tk, usd] of [['silver', 29], ['gold', 79], ['premium', 199], ['diamond', 499]]) txT.append(new Option(`${tk.toUpperCase()} ($${usd})`, tk));
     txT.value = 'gold';
     txTW.append(txT);
-    const txAmt = field('Amount USD ($)', 'amount', 79, { type: 'number', min: 0 });
+    const txAmt = field('Amount USD ($)', 'amount', 79, { type: 'number', min: 0, step: '0.01' });
     txT.onchange = () => { txAmt.lastChild.value = ({ silver: 29, gold: 79, premium: 199, diamond: 499 })[txT.value] || 79; };
     const txKW = el('label'); txKW.append(el('span', 'Type'));
-    const txK = el('select'); txK.append(new Option('Payment (Auto-Upgrade)', 'payment'), new Option('Refund', 'refund'));
+    const txK = el('select'); txK.append(new Option('Payment (Auto-Upgrade)', 'payment'), new Option('Refund (Downgrade Option)', 'refund'));
     txKW.append(txK);
+    const txPW = el('label'); txPW.append(el('span', 'Provider'));
+    const txP = el('select');
+    txP.append(new Option('Paystack (Manual)', 'Paystack (Manual)'), new Option('Bank Transfer', 'Bank Transfer'), new Option('Stripe', 'Stripe'), new Option('Admin cPanel', 'Admin cPanel'));
+    txPW.append(txP);
+    const txRef = field('Reference (Optional)', 'reference', '', { placeholder: 'e.g. PSK_123456' });
     const txBtn = btn('Record Transaction', null, 'btn-primary', 'check'); txBtn.type = 'submit';
-    txForm.append(txEm, txTW, txAmt, txKW, txBtn);
+    txForm.append(txEm, txTW, txAmt, txKW, txPW, txRef, txBtn);
     txForm.onsubmit = async e => {
       e.preventDefault();
       try {
@@ -882,27 +1966,85 @@ function renderCurrentPage() {
           tier: txT.value,
           amountUsd: Number(txAmt.lastChild.value) || 0,
           kind: txK.value,
-          provider: 'Admin cPanel'
+          autoDowngrade: txK.value === 'refund',
+          provider: txP.value,
+          reference: txRef.lastChild.value.trim() || undefined
         });
         toast('Recorded transaction & updated customer account!');
         loadOverview(false);
       } catch (err) { toast(err.message, true); }
     };
+
+    const txTools = el('div', '', 'feed-toolbar');
+    const txSearchIn = el('input');
+    txSearchIn.placeholder = 'Search ledger by email, ref, or provider…';
+    txSearchIn.value = txQuery;
+    txSearchIn.oninput = e => { txQuery = e.target.value; renderCurrentPage(); };
+    const txKindSel = el('select');
+    txKindSel.append(new Option('All Entries', 'all'), new Option('Payments Only', 'payment'), new Option('Refunds Only', 'refund'));
+    txKindSel.value = txFilter;
+    txKindSel.onchange = e => { txFilter = e.target.value; renderCurrentPage(); };
+    txTools.append(txSearchIn, txKindSel);
+
     const txFeed = el('div', '', 'feed-list');
-    for (const tx of (d.transactions || []).slice(0, 15)) {
-      const r = el('div', '', 'feed-row');
-      r.append(
-        el('span', `${tx.kind === 'refund' ? 'REFUND' : 'PAID'} $${tx.amountUsd} · ${tx.email} (${tx.tier.toUpperCase()} · ${tx.provider})`),
-        el('small', new Date(tx.time).toLocaleDateString())
-      );
-      txFeed.append(r);
+    const tq = txQuery.trim().toLowerCase();
+    const filteredTx = (d.transactions || []).filter(tx => {
+      if (txFilter !== 'all' && tx.kind !== txFilter) return false;
+      if (tq && !`${tx.email} ${tx.reference || ''} ${tx.provider || ''} ${tx.tier || ''}`.toLowerCase().includes(tq)) return false;
+      return true;
+    });
+    if (filteredTx.length) {
+      for (const tx of filteredTx.slice(0, 40)) {
+        const r = el('div', '', 'feed-row');
+        const refTxt = tx.reference ? ` · Ref: ${tx.reference}` : '';
+        const cycleTxt = tx.billingCycle === 'annual' ? ' · Annual' : '';
+        const rightBox = el('div', '', 'actions');
+        rightBox.append(el('small', new Date(tx.time).toLocaleDateString()));
+        if (tx.kind !== 'refund') {
+          rightBox.append(btn('Refund', () => {
+            txEm.lastChild.value = tx.email || '';
+            txT.value = tx.tier || 'gold';
+            txAmt.lastChild.value = tx.amountUsd || 0;
+            txK.value = 'refund';
+            txP.value = tx.provider || 'Paystack (Manual)';
+            txRef.lastChild.value = tx.reference ? `REFUND-${tx.reference}` : '';
+            txEm.lastChild.focus();
+            toast('Prefilled refund form above — review & click Record Transaction.');
+          }, 'btn-secondary btn-sm'));
+        }
+        r.append(
+          el('span', `${tx.kind === 'refund' ? 'REFUND' : 'PAID'} $${tx.amountUsd} (${tx.currency || 'USD'}${cycleTxt}) · ${tx.email} (${String(tx.tier || '').toUpperCase()} · ${tx.provider}${refTxt})`),
+          rightBox
+        );
+        txFeed.append(r);
+      }
+    } else {
+      txFeed.append(el('p', 'No ledger entries match the current filter.', 'card-sub'));
     }
-    txCard.append(txForm, txFeed);
+    txCard.append(txForm, txTools, txFeed);
     mid.append(promoCard, txCard);
 
     // Upgrade Intents Queue
     const intCard = el('section', '', 'card stack');
-    intCard.append(el('h2', 'Customer Upgrade Intent Queue (Paywall Triggers)'), el('p', 'Accounts that clicked locked features — follow up or grant a short trial to close them.', 'card-sub'));
+    const intHead = el('div', '', 'card-head');
+    const intCopy = el('div');
+    intCopy.append(el('h2', 'Customer Upgrade Intent Queue (Paywall & Checkout Triggers)'), el('p', 'Accounts that clicked locked features or started Paystack checkout.', 'card-sub'));
+    intHead.append(intCopy);
+    if ((d.upgradeIntents || []).length) {
+      intHead.append(btn('Clear Queue', () => {
+        openConfirmDialog({
+          title: 'Clear Upgrade Intent Queue',
+          message: `Clear all ${d.upgradeIntents.length} upgrade intent entries from the queue?`,
+          confirmLabel: 'Clear Queue',
+          danger: true,
+          onConfirm: async () => {
+            await api('/api/admin/billing/clear-intents', {});
+            toast('Cleared upgrade intent queue.');
+            loadOverview(false);
+          }
+        });
+      }, 'btn-secondary btn-sm'));
+    }
     const intFeed = el('div', '', 'feed-list');
     if ((d.upgradeIntents || []).length) {
       for (const it of d.upgradeIntents) {
@@ -910,49 +2052,78 @@ function renderCurrentPage() {
         const r = el('div', '', 'feed-row');
         r.append(
           el('span', `${it.name || it.email} (${it.currentTier.toUpperCase()} → ${it.targetTier.toUpperCase()}) clicked "${it.featureTitle}"`),
-          matched ? btn('Open in CRM', () => openCrmDrawer(matched), 'btn-soft') : el('small', new Date(it.time).toLocaleString())
+          matched ? btn('Open in CRM', () => openCrmDrawer(matched), 'btn-soft btn-sm') : el('small', new Date(it.time).toLocaleString())
         );
         intFeed.append(r);
       }
     } else {
-      intFeed.append(el('p', 'Paywall upgrade clicks from customer accounts appear here automatically.', 'card-sub'));
+      intFeed.append(el('p', 'Paywall upgrade clicks and Paystack checkout starts appear here automatically.', 'card-sub'));
     }
-    intCard.append(intFeed);
+    intCard.append(intHead, intFeed);
 
-    main.replaceChildren(head, kpis, checkoutCard, mid, intCard);
+    main.replaceChildren(head, kpis, psCard, checkoutCard, mid, intCard);
     return;
   }
 
   if (activePage === 'plans') {
+    const discPct = d.annualDiscountPct || 20;
     const head = el('div', '', 'page-head');
     const hLeft = el('div');
-    hLeft.append(el('h1', 'Plans, Pricing & Daily Quotas Configurator'), el('p', 'Live-edit monthly pricing and daily discovery/outreach limits across all 5 tiers without redeploying code. Leave a limit blank for Unlimited.'));
-    head.append(hLeft);
+    hLeft.append(el('h1', 'Plans, Pricing & Daily Quotas Configurator'), el('p', `Live-edit monthly USD pricing (annual ${discPct}% off Paystack billing auto-scales), omnichannel limits, broadcast batch caps, and daily quotas. Leave a limit blank for Unlimited.`));
+    head.append(hLeft, btn('Reset to Defaults', () => {
+      openConfirmDialog({
+        title: 'Reset All Tier Overrides',
+        message: 'Restore all 5 subscription plans (pricing, search/lead/email quotas, omnichannel runs, and broadcast limits) to factory defaults?',
+        confirmLabel: 'Reset Defaults',
+        danger: true,
+        onConfirm: async () => {
+          await api('/api/admin/billing/config', { resetTierOverrides: true });
+          toast('Restored default tier pricing & quotas.');
+          loadOverview(false);
+        }
+      });
+    }, 'btn-secondary'));
 
     const card = el('section', '', 'card stack');
     const wrap = el('div', '', 'table-wrap');
     const tbl = el('table', '', 'crm-table');
-    tbl.innerHTML = '<thead><tr><th>Subscription Tier</th><th>Monthly USD ($)</th><th>Searches / Day</th><th>Leads / Day</th><th>Outreach Emails / Day</th><th>Max Search Pages</th></tr></thead>';
+    tbl.innerHTML = `<thead><tr><th>Subscription Tier</th><th>Monthly USD ($)</th><th>Annual (${discPct}% Off)</th><th>Searches / Day</th><th>Leads / Day</th><th>Emails / Day</th><th>Omnichannel / Day</th><th>Broadcast Cap</th><th>Search Pages</th></tr></thead>`;
     const tb = el('tbody');
     const inputs = {};
 
     for (const t of d.tierCatalog || []) {
       const tr = el('tr');
-      const mk = (v, ph = 'Unlimited') => {
+      const mk = (v, ph = 'Unlimited', width = '104px') => {
         const inp = el('input');
         inp.type = 'number';
         inp.value = v === null || v === undefined ? '' : String(v);
         inp.placeholder = ph;
-        inp.style.width = '120px';
+        inp.style.width = width;
         return inp;
       };
       inputs[t.key] = {
-        monthlyUsd: mk(t.monthlyUsd ?? 0, '0'),
-        dailySearchLimit: mk(t.dailySearchLimit),
-        dailyResultLimit: mk(t.dailyResultLimit),
-        dailyEmailLimit: mk(t.dailyEmailLimit),
-        maxSearchPages: mk(t.maxSearchPages, '8')
+        monthlyUsd: mk(t.monthlyUsd ?? 0, '0', '96px'),
+        dailySearchLimit: mk(t.dailySearchLimit, 'Unlimited', '104px'),
+        dailyResultLimit: mk(t.dailyResultLimit, 'Unlimited', '104px'),
+        dailyEmailLimit: mk(t.dailyEmailLimit, 'Unlimited', '104px'),
+        dailyAdvancedSearchLimit: mk(t.dailyAdvancedSearchLimit, 'Unlimited', '104px'),
+        maxBroadcastRecipients: mk(t.features?.maxBroadcastRecipients ?? 150, '150', '104px'),
+        maxSearchPages: mk(t.maxSearchPages, '8', '88px')
       };
+      const annualCell = el('td');
+      const updateAnnualPreview = () => {
+        const m = Math.max(0, Number(inputs[t.key].monthlyUsd.value) || 0);
+        if (m === 0) {
+          annualCell.textContent = 'Free ($0/yr)';
+        } else {
+          const eff = Math.round(m * (1 - discPct / 100) * 100) / 100;
+          const yr = Math.round(m * 12 * (1 - discPct / 100) * 100) / 100;
+          annualCell.textContent = `$${eff}/mo ($${yr}/yr)`;
+        }
+      };
+      inputs[t.key].monthlyUsd.oninput = updateAnnualPreview;
+      updateAnnualPreview();
+
       const td0 = el('td');
       const pRow = el('div', '', 'actions');
       pRow.append(planBadgeEl(t.key, 26), el('strong', t.displayLabel));
@@ -962,8 +2133,10 @@ function renderCurrentPage() {
       const td2 = el('td'); td2.append(inputs[t.key].dailySearchLimit);
       const td3 = el('td'); td3.append(inputs[t.key].dailyResultLimit);
       const td4 = el('td'); td4.append(inputs[t.key].dailyEmailLimit);
-      const td5 = el('td'); td5.append(inputs[t.key].maxSearchPages);
-      tr.append(td0, td1, td2, td3, td4, td5);
+      const td5 = el('td'); td5.append(inputs[t.key].dailyAdvancedSearchLimit);
+      const td6 = el('td'); td6.append(inputs[t.key].maxBroadcastRecipients);
+      const td7 = el('td'); td7.append(inputs[t.key].maxSearchPages);
+      tr.append(td0, td1, annualCell, td2, td3, td4, td5, td6, td7);
       tb.append(tr);
     }
     tbl.append(tb);
@@ -979,6 +2152,8 @@ function renderCurrentPage() {
           dailySearchLimit: f.dailySearchLimit.value === '' ? null : Number(f.dailySearchLimit.value),
           dailyResultLimit: f.dailyResultLimit.value === '' ? null : Number(f.dailyResultLimit.value),
           dailyEmailLimit: f.dailyEmailLimit.value === '' ? null : Number(f.dailyEmailLimit.value),
+          dailyAdvancedSearchLimit: f.dailyAdvancedSearchLimit.value === '' ? null : Number(f.dailyAdvancedSearchLimit.value),
+          maxBroadcastRecipients: f.maxBroadcastRecipients.value === '' ? null : Number(f.maxBroadcastRecipients.value),
           maxSearchPages: Number(f.maxSearchPages.value) || 8
         };
       }
@@ -995,18 +2170,48 @@ function renderCurrentPage() {
   }
 
   if (activePage === 'telemetry') {
+    const h = d.systemHealth || {};
     const head = el('div', '', 'page-head');
     const hLeft = el('div');
-    hLeft.append(el('h1', 'Platform Usage, B2B Index & Engine Telemetry'), el('p', 'Shared B2B Contact Database growth, MX/reply-verified contacts, website visitor pixel hits, cold calls, and omnichannel volume.'));
+    hLeft.append(el('h1', 'Platform Usage, B2B Index & Engine Telemetry'), el('p', 'Shared B2B Contact Database growth, pipeline conversion funnel, research batches, and discovery provider health.'));
     head.append(hLeft);
 
     const intelKpis = el('div', '', 'kpi-grid-4');
     intelKpis.append(
       makeKpiCard('Indexed B2B Companies', (k.b2bIndexCount || 0).toLocaleString(), 'Auto-indexed public company records', 'database'),
       makeKpiCard('MX / Reply-Verified Emails', (k.b2bVerifiedCount || 0).toLocaleString(), 'Active deliverable business contacts', 'shieldCheck', 'blue'),
-      makeKpiCard('Visitor Pixel Reveals', (k.visitorPingsTotal || 0).toLocaleString(), 'Identified website visitor sessions', 'eye', 'amber'),
+      makeKpiCard('Research Batches & Pixel', `${(k.researchBatchesTotal || 0).toLocaleString()} Batches`, `${(k.visitorPingsTotal || 0).toLocaleString()} visitor pixel reveals`, 'eye', 'amber'),
       makeKpiCard('Cold Calls Logged', (k.callsLoggedTotal || 0).toLocaleString(), 'Multichannel call outcomes tracked', 'phone', 'purple')
     );
+
+    const funnelAndProviders = el('div', '', 'grid-2');
+    const funnelCard = el('section', '', 'card stack');
+    funnelCard.append(el('h2', 'Lead-to-Reply Conversion Funnel'), el('p', 'Aggregate prospect conversion across all customer workspaces.', 'card-sub'));
+    funnelCard.append(makeBarList([
+      { label: 'Total Saved Leads', count: k.totalLeads || 0, color: '#0f766e' },
+      { label: 'Leads With Email', count: k.leadsWithEmail || 0, color: '#2563eb' },
+      { label: 'Websites Audited', count: k.auditedLeads || 0, color: '#7c3aed' },
+      { label: 'Outreach Threads Sent', count: k.totalOutreachThreads || 0, color: '#d97706' },
+      { label: 'Warm / Interested Replies', count: k.repliedLeads || 0, color: '#059669' }
+    ]));
+
+    const provCard = el('section', '', 'card stack');
+    provCard.append(el('h2', 'Search, Audit & Delivery Providers'), el('p', 'Live backend engine readiness across discovery & billing pipelines.', 'card-sub'));
+    const pGrid = el('div', '', 'readiness-grid');
+    for (const [pName, ok, detail] of [
+      ['Serper Search API', h.serperConfigured, h.serperConfigured ? 'Configured' : 'Using public RSS/DDG fallback'],
+      ['Tavily Search API', h.tavilyConfigured, h.tavilyConfigured ? 'Configured' : 'Optional deep search fallback'],
+      ['Gemini AI Briefs', h.geminiConfigured, h.geminiConfigured ? 'Live AI scoring' : 'Deterministic smart fallback'],
+      ['Paystack Billing', h.paystackConfigured, h.paystackCurrencyPinned ? `Pinned ${h.paystackCurrency}` : 'Auto FX Multi-Currency']
+    ]) {
+      const box = el('div', '', 'readiness-item');
+      const txt = el('div');
+      txt.append(el('strong', pName), el('small', detail));
+      box.append(txt, el('span', ok ? 'Active' : 'Fallback', ok ? 'pill paid' : 'pill neutral'));
+      pGrid.append(box);
+    }
+    provCard.append(pGrid);
+    funnelAndProviders.append(funnelCard, provCard);
 
     const ch = d.channelBreakdown || {};
     const g1 = el('div', '', 'grid-2');
@@ -1040,7 +2245,33 @@ function renderCurrentPage() {
       : el('p', 'Target cities searched by customers will populate here automatically.', 'card-sub'));
     g2.append(indCard, cityCard);
 
-    main.replaceChildren(head, intelKpis, g1, g2);
+    const b2bCard = el('section', '', 'card stack');
+    const b2bHead = el('div', '', 'card-head');
+    b2bHead.append(el('h2', 'Shared B2B Index Inspector (Latest Records)'), el('span', `${(d.b2bSample || []).length} previewed`, 'pill neutral'));
+    const b2bTools = el('div', '', 'feed-toolbar');
+    const b2bSearch = el('input');
+    b2bSearch.placeholder = 'Filter indexed companies by name, city, industry, or email…';
+    b2bSearch.value = b2bQuery;
+    b2bSearch.oninput = e => { b2bQuery = e.target.value; renderCurrentPage(); };
+    b2bTools.append(b2bSearch);
+    const b2bFeed = el('div', '', 'feed-list');
+    const bq = b2bQuery.trim().toLowerCase();
+    const bRows = (d.b2bSample || []).filter(c => !bq || `${c.name} ${c.industry} ${c.city} ${c.email || ''} ${c.website || ''}`.toLowerCase().includes(bq));
+    if (bRows.length) {
+      for (const c of bRows) {
+        const r = el('div', '', 'feed-row');
+        r.append(
+          el('span', `${c.name} (${c.industry}${c.city ? ' · ' + c.city : ''}) — ${c.email || c.website || 'No domain'}`),
+          el('span', c.emailStatus || (c.auditScore !== null ? `Score ${c.auditScore}` : c.platform || 'Indexed'), c.emailStatus === 'verified_active' || c.emailStatus === 'mx_valid' ? 'pill paid' : 'pill neutral')
+        );
+        b2bFeed.append(r);
+      }
+    } else {
+      b2bFeed.append(el('p', 'No indexed B2B records match your query yet.', 'card-sub'));
+    }
+    b2bCard.append(b2bHead, b2bTools, b2bFeed);
+
+    main.replaceChildren(head, intelKpis, funnelAndProviders, g1, g2, b2bCard);
     return;
   }
 
@@ -1048,27 +2279,56 @@ function renderCurrentPage() {
     const h = d.systemHealth || {};
     const head = el('div', '', 'page-head');
     const hLeft = el('div');
-    hLeft.append(el('h1', 'System Health, Customer Broadcasts & Audit Log'), el('p', 'Infrastructure status, global customer bell announcements, co-admin permissions, and immutable security logs.'));
-    head.append(hLeft);
+    hLeft.append(el('h1', 'System Health, Customer Broadcasts & Audit Log'), el('p', 'Environment readiness checks, global customer bell announcements (pause/resume), co-admin permissions, and searchable security audit logs.'));
+    head.append(hLeft, btn('Export Audit CSV', () => exportAuditCsv(d.auditLog || []), 'btn-secondary', 'fileText'));
 
     const kpis = el('div', '', 'kpi-grid-4');
     kpis.append(
       makeKpiCard('Supabase Postgres', h.supabaseConfigured ? (h.supabaseConnected ? `${h.supabaseLatencyMs}ms` : 'Offline') : 'Local JSON', `${h.dbCounts?.users || 0} users · ${h.dbCounts?.leads || 0} leads`, 'database'),
-      makeKpiCard('Google Gmail OAuth', h.gmailOAuthConfigured ? 'Configured' : 'Not Set', `${k.gmailConnectedUsers || 0} linked mailboxes`, 'mail', 'blue'),
-      makeKpiCard('Gemini 2.5 Flash AI', h.geminiConfigured ? 'Active' : 'Smart Fallback', h.serperConfigured || h.tavilyConfigured ? 'Serper/Tavily Active' : 'Built-in Multi-Engine', 'sparkles', 'purple'),
-      makeKpiCard('Node Server Runtime', `${h.memoryRssMb || 0} MB RSS`, `Uptime: ${Math.floor((h.uptimeSeconds || 0) / 60)}m · Heap ${h.heapUsedMb || 0} MB`, 'zap', 'amber')
+      makeKpiCard('Paystack & Billing', h.paystackConfigured ? `Active (${h.paystackCurrency || 'Auto'})` : 'Not Set', h.webhookSecretConfigured ? 'Webhook HMAC Active' : 'No webhook secret set', 'crown', 'amber'),
+      makeKpiCard('Google Gmail & AI', h.gmailOAuthConfigured ? 'Gmail Linked' : 'No OAuth', h.geminiConfigured ? 'Gemini 2.5 Active' : 'Smart Fallback', 'sparkles', 'purple'),
+      makeKpiCard('Node Server Runtime', `${h.memoryRssMb || 0} MB RSS`, `Uptime: ${Math.floor((h.uptimeSeconds || 0) / 60)}m · Heap ${h.heapUsedMb || 0} MB`, 'zap', 'blue')
     );
+
+    const envCard = el('section', '', 'card stack');
+    envCard.style.marginBottom = '18px';
+    envCard.append(el('h2', 'Environment & Integration Readiness Checklist'));
+    const envGrid = el('div', '', 'readiness-grid');
+    for (const [label, ok, keyHint] of [
+      ['PAYSTACK_SECRET_KEY', h.paystackConfigured, 'Checkout init & verify'],
+      ['BILLING_WEBHOOK_SECRET', h.webhookSecretConfigured, 'Signed Paystack/billing webhooks'],
+      ['SUPABASE_URL / KEY', h.supabaseConfigured && h.supabaseConnected, 'Postgres persistence'],
+      ['GOOGLE_CLIENT_ID', h.gmailOAuthConfigured, 'Customer Gmail OAuth'],
+      ['GEMINI_API_KEY', h.geminiConfigured, 'AI outreach personalization'],
+      ['SERPER_API_KEY', h.serperConfigured, 'Google Maps & SERP discovery'],
+      ['TAVILY_API_KEY', h.tavilyConfigured, 'Deep web enrichment'],
+      ['GOOGLE_MAPS / TWILIO', h.googleMapsConfigured || h.twilioConfigured, 'Places / SMS outreach optional']
+    ]) {
+      const box = el('div', '', 'readiness-item');
+      const txt = el('div');
+      txt.append(el('strong', label), el('small', keyHint));
+      box.append(txt, el('span', ok ? 'Ready' : 'Not Set', ok ? 'pill paid' : 'pill neutral'));
+      envGrid.append(box);
+    }
+    envCard.append(envGrid);
 
     const g = el('div', '', 'grid-2');
 
     const annCard = el('section', '', 'card stack');
-    annCard.append(el('h2', 'Global Customer Notification Broadcast'), el('p', 'Push announcements or promo offers straight to customers’ notification bells.', 'card-sub'));
+    annCard.append(el('h2', 'Global Customer Notification Broadcast'), el('p', 'Push, pause, resume, or remove announcements in customers’ notification bells.', 'card-sub'));
     const annForm = el('form', '', 'stack');
     const aTitle = field('Title', 'title', '', { placeholder: 'e.g. Flash Offer: Use LAUNCH7 for 7 Days of Gold!', required: 'true' });
     const aMsg = field('Message', 'message', '', { placeholder: 'Details shown inside customer notification bells…', required: 'true' });
     const aTW = el('label'); aTW.append(el('span', 'Target Audience'));
     const aT = el('select');
-    aT.append(new Option('All Customers', 'all'), new Option('Basic (Free) Only', 'basic'), new Option('Silver Only', 'silver'), new Option('Gold Only', 'gold'));
+    aT.append(
+      new Option('All Customers', 'all'),
+      new Option('Basic (Free) Only', 'basic'),
+      new Option('Silver Only', 'silver'),
+      new Option('Gold Only', 'gold'),
+      new Option('Premium Only', 'premium'),
+      new Option('Diamond Only', 'diamond')
+    );
     aTW.append(aT);
     const aBtn = btn('Publish Announcement', null, 'btn-primary', 'megaphone'); aBtn.type = 'submit';
     annForm.append(aTitle, aMsg, aTW, aBtn);
@@ -1090,13 +2350,33 @@ function renderCurrentPage() {
     const aFeed = el('div', '', 'feed-list');
     for (const a of d.announcements || []) {
       const r = el('div', '', 'feed-row');
-      r.append(
-        el('span', `[${a.targetTier.toUpperCase()}] ${a.title} — ${a.message}`),
-        btn('Remove', async () => {
-          await api('/api/admin/broadcast', { deleteAnnouncementId: a.id });
-          loadOverview(false);
-        }, 'btn-danger')
+      const leftBox = el('div', '', 'actions');
+      leftBox.append(
+        el('span', a.active !== false ? 'Live' : 'Paused', a.active !== false ? 'pill paid' : 'pill neutral'),
+        el('span', `[${String(a.targetTier || 'all').toUpperCase()}] ${a.title} — ${a.message}`)
       );
+      const rActs = el('div', '', 'actions');
+      rActs.append(
+        btn(a.active !== false ? 'Pause' : 'Resume', async () => {
+          await api('/api/admin/broadcast', { toggleAnnouncementId: a.id });
+          toast(`${a.active !== false ? 'Paused' : 'Resumed'} announcement.`);
+          loadOverview(false);
+        }, 'btn-secondary btn-sm'),
+        btn('Remove', () => {
+          openConfirmDialog({
+            title: 'Remove Announcement',
+            message: `Permanently delete announcement "${a.title}"?`,
+            confirmLabel: 'Remove',
+            danger: true,
+            onConfirm: async () => {
+              await api('/api/admin/broadcast', { deleteAnnouncementId: a.id });
+              toast('Removed customer announcement.');
+              loadOverview(false);
+            }
+          });
+        }, 'btn-danger btn-sm')
+      );
+      r.append(leftBox, rActs);
       aFeed.append(r);
     }
     annCard.append(annForm, aFeed);
@@ -1117,10 +2397,30 @@ function renderCurrentPage() {
     g.append(annCard, coCard);
 
     const logCard = el('section', '', 'card stack');
-    logCard.append(el('h2', 'Immutable Admin Security Audit Log'));
+    const logHead = el('div', '', 'card-head');
+    logHead.append(el('h2', 'Immutable Admin Security Audit Log'), el('span', `${(d.auditLog || []).length} events`, 'pill neutral'));
+    const logTools = el('div', '', 'feed-toolbar');
+    const logSearchIn = el('input');
+    logSearchIn.placeholder = 'Search audit logs by actor, target, or details…';
+    logSearchIn.value = auditQuery;
+    logSearchIn.oninput = e => { auditQuery = e.target.value; renderCurrentPage(); };
+    const uniqueActions = [...new Set((d.auditLog || []).map(l => l.action).filter(Boolean))];
+    const logActSel = el('select');
+    logActSel.append(new Option('All Actions', ''));
+    for (const act of uniqueActions) logActSel.append(new Option(act, act));
+    logActSel.value = auditActionFilter;
+    logActSel.onchange = e => { auditActionFilter = e.target.value; renderCurrentPage(); };
+    logTools.append(logSearchIn, logActSel);
+
     const logFeed = el('div', '', 'feed-list');
-    if ((d.auditLog || []).length) {
-      for (const entry of d.auditLog) {
+    const aq = auditQuery.trim().toLowerCase();
+    const filteredLogs = (d.auditLog || []).filter(entry => {
+      if (auditActionFilter && entry.action !== auditActionFilter) return false;
+      if (aq && !`${entry.action} ${entry.actorEmail} ${entry.targetEmail || ''} ${entry.details || ''}`.toLowerCase().includes(aq)) return false;
+      return true;
+    });
+    if (filteredLogs.length) {
+      for (const entry of filteredLogs) {
         const r = el('div', '', 'feed-row');
         r.append(
           el('span', `[${entry.action}] ${entry.actorEmail}${entry.targetEmail ? ' → ' + entry.targetEmail : ''}: ${entry.details}`),
@@ -1129,11 +2429,11 @@ function renderCurrentPage() {
         logFeed.append(r);
       }
     } else {
-      logFeed.append(el('p', 'Every administrative action is logged here chronologically.', 'card-sub'));
+      logFeed.append(el('p', 'No security audit events match your filter.', 'card-sub'));
     }
-    logCard.append(logFeed);
+    logCard.append(logHead, logTools, logFeed);
 
-    main.replaceChildren(head, kpis, g, logCard);
+    main.replaceChildren(head, kpis, envCard, g, logCard);
   }
 }
 

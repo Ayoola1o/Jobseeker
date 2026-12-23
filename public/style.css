@@ -2148,6 +2148,31 @@ aside nav a[aria-current=page]{background:rgba(45,212,191,.18);color:#fff;box-sh
   color:var(--ink);
 }
 
+/* Paystack Payment Success & Verification Modal */
+.paystack-verify-modal{gap:14px}
+.verify-status-banner{display:flex;align-items:flex-start;gap:12px;padding:14px;border-radius:12px;border:1px solid var(--line);background:#f8fbfa}
+.verify-status-banner.is-success{background:var(--green-soft);border-color:#b7e4cf}
+.verify-status-banner.is-warn{background:#fff8eb;border-color:#f6d58e}
+.verify-status-banner strong{display:block;font-size:14.5px;color:var(--ink);margin-bottom:2px}
+.verify-status-banner span,.verify-status-banner p{margin:0;color:var(--muted);line-height:1.45}
+.verify-badge-ico{width:38px;height:38px;border-radius:10px;display:grid;place-items:center;background:#dff5ea;color:var(--green-dark);flex-shrink:0}
+.verify-badge-ico.warn{background:#fef0cc;color:#9a6700}
+@keyframes jhVerifySpin{to{transform:rotate(360deg)}}
+.verify-spinner{width:28px;height:28px;border-radius:50%;border:3px solid #d5ebe1;border-top-color:var(--green);animation:jhVerifySpin .75s linear infinite;flex-shrink:0;margin-top:2px}
+.verify-receipt-card{border:1px solid var(--line);border-radius:12px;padding:14px;background:white;display:grid;gap:12px}
+.verify-plan-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.verify-plan-row > div{flex:1;min-width:160px;display:grid;gap:2px}
+.verify-plan-row > div strong{font-size:15px;color:var(--ink)}
+.verify-quotas-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.verify-quota-cell{background:#f7fbf9;border:1px solid #e2efea;border-radius:10px;padding:9px 11px;display:grid;gap:2px}
+.verify-quota-cell small{font-size:11.5px;color:var(--muted)}
+.verify-quota-cell strong{font-size:14px;color:var(--ink)}
+.verify-redirect-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 12px;border-radius:10px;background:#f4f7f6;border:1px solid var(--line)}
+@media(max-width:520px){
+  .verify-quotas-grid{grid-template-columns:1fr}
+}
+
+
 
 
 

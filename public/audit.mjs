@@ -308,6 +308,78 @@ export function detectPlatform(html = '', urlStr = '', headers = {}) {
   };
 }
 
+export function analyzeGoogleBusinessPresence({ html = '', lead = {}, externalGbp = null } = {}) {
+  const src = String(html || '');
+  const mapsMatch = src.match(/href\s*=\s*["'](https?:\/\/(?:(?:www\.)?google\.[a-z.]+\/maps|maps\.google\.[a-z.]+|maps\.app\.goo\.gl|goo\.gl\/maps|g\.page\/)[^"']*)["']/i);
+  const reviewMatch = src.match(/href\s*=\s*["'](https?:\/\/(?:search\.google\.com\/local\/writereview|g\.page\/r\/)[^"']*)["']/i);
+  const jsonLdBlocks = [...src.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)].map(m => m[1] || '').join('\n');
+  const hasLocalBusinessSchema = /"@type"\s*:\s*(?:"(?:LocalBusiness|Dentist|MedicalBusiness|Store|Restaurant|AutoRepair|LegalService|HomeAndConstructionBusiness|HairSalon|BeautySalon|ProfessionalService|RealEstateAgent|Organization)"|\[[^\]]*"LocalBusiness")/i.test(jsonLdBlocks);
+  const hasMapInSchema = /"hasMap"\s*:/i.test(jsonLdBlocks);
+  const hasRatingInSchema = /"aggregateRating"\s*:/i.test(jsonLdBlocks);
+  const hasHoursInSchema = /"openingHours(?:Specification)?"\s*:/i.test(jsonLdBlocks);
+
+  const googleMapsUrl = mapsMatch?.[1] || externalGbp?.mapsUrl || lead?.googleMapsUrl || '';
+  const hasGoogleMapsLink = Boolean(googleMapsUrl || hasMapInSchema);
+  const hasWriteReviewLink = Boolean(reviewMatch?.[1]);
+  const rating = String(lead?.rating || externalGbp?.rating || '');
+  const ratingNum = parseFloat(rating);
+  const reviewCount = String(lead?.ratingInfo || externalGbp?.ratingInfo || '');
+  const hasHours = Boolean(lead?.openHours || externalGbp?.openHours || hasHoursInSchema);
+  const hasRating = Boolean((!Number.isNaN(ratingNum) && ratingNum > 0) || hasRatingInSchema);
+  const hasExternalListing = Boolean(externalGbp?.found || lead?.searchRank || lead?.googleMapsUrl || lead?.rating || lead?.openHours);
+
+  const gaps = [];
+  let score = 100;
+  if (!hasGoogleMapsLink && !hasExternalListing) {
+    gaps.push('No Google Business Profile / Google Maps link detected on the website or listing.');
+    score -= 32;
+  } else if (!hasGoogleMapsLink) {
+    gaps.push('Website does not link back to a Google Business Profile / Google Maps location.');
+    score -= 12;
+  }
+  if (!hasLocalBusinessSchema) {
+    gaps.push('Missing LocalBusiness / Organization JSON-LD schema tying the site to its local profile.');
+    score -= 20;
+  }
+  if (!hasRating) {
+    gaps.push('No Google star rating or customer review proof detected on the listing or schema.');
+    score -= 22;
+  } else if (!Number.isNaN(ratingNum) && ratingNum < 4.4) {
+    gaps.push(`Listed rating is ★ ${rating}${reviewCount ? ` (${reviewCount})` : ''} — below the 4.4+ local pack benchmark.`);
+    score -= 10;
+  }
+  if (!hasWriteReviewLink) {
+    gaps.push('No direct Google review link found on the website to turn happy customers into reviews.');
+    score -= 12;
+  }
+  if (!hasHours) {
+    gaps.push('Operating hours are missing from both the listing and structured data.');
+    score -= 14;
+  }
+
+  score = Math.max(15, Math.min(100, score));
+  const status = (!hasGoogleMapsLink && !hasExternalListing)
+    ? 'missing_signals'
+    : (gaps.length <= 1 ? 'verified' : 'partial');
+
+  return {
+    status,
+    score,
+    hasExternalListing,
+    hasGoogleMapsLink,
+    googleMapsUrl,
+    hasWriteReviewLink,
+    writeReviewUrl: reviewMatch?.[1] || '',
+    hasLocalBusinessSchema,
+    hasHours,
+    hasRating,
+    rating,
+    reviewCount,
+    externalProfileSnippet: externalGbp?.snippet || '',
+    gaps
+  };
+}
+
 export function analyzePageAudit({
   url = '',
   status = 200,
@@ -317,7 +389,11 @@ export function analyzePageAudit({
   robotsTxtOk = true,
   sitemapXmlOk = true,
   brokenLinks = [],
-  brokenAssets = []
+  brokenAssets = [],
+  externalLinksBroken = [],
+  unreachableLinks = [],
+  lead = {},
+  externalGbp = null
 } = {}) {
   const findings = [];
   const addFinding = (category, severity, title, detail, recommendation, businessImpact) => {
@@ -375,13 +451,49 @@ export function analyzePageAudit({
   }
 
   if (brokenLinks.length > 0) {
+    const hardBroken = brokenLinks.filter(l => l.status !== 403 && l.status !== 429);
+    const botBlocked = brokenLinks.filter(l => l.status === 403 || l.status === 429);
+    if (hardBroken.length > 0) {
+      addFinding(
+        'bugs',
+        'Critical',
+        `${hardBroken.length} broken internal/navigation link${hardBroken.length === 1 ? '' : 's'} detected`,
+        `Dead links found: ${hardBroken.slice(0, 5).map(l => `${l.url} (HTTP ${l.status || 'failed'})`).join(', ')}.`,
+        'Update or redirect dead navigation and CTA links to active pages.',
+        'High-intent buyers clicking dead service or checkout links abandon the site immediately.'
+      );
+    }
+    if (botBlocked.length > 0) {
+      addFinding(
+        'bugs',
+        'Info',
+        `${botBlocked.length} internal link${botBlocked.length === 1 ? '' : 's'} blocked automated checks (HTTP 403/429)`,
+        `Protected links: ${botBlocked.slice(0, 3).map(l => `${l.url} (HTTP ${l.status})`).join(', ')}.`,
+        'Verify these pages load normally in a regular browser.',
+        'May simply be firewall/bot protection; review manually before pitching as broken.'
+      );
+    }
+  }
+
+  if (externalLinksBroken.length > 0) {
     addFinding(
       'bugs',
-      'Critical',
-      `${brokenLinks.length} broken internal/navigation link${brokenLinks.length === 1 ? '' : 's'} detected`,
-      `Dead links found: ${brokenLinks.slice(0, 3).map(l => `${l.url} (HTTP ${l.status || 'failed'})`).join(', ')}.`,
-      'Update or redirect dead navigation and CTA links to active pages.',
-      'High-intent buyers clicking dead service or checkout links abandon the site immediately.'
+      'Warning',
+      `${externalLinksBroken.length} broken outbound/external link${externalLinksBroken.length === 1 ? '' : 's'} detected`,
+      `Failed external destinations: ${externalLinksBroken.slice(0, 4).map(l => `${l.url} (${l.status ? `HTTP ${l.status}` : 'unreachable'})`).join(', ')}.`,
+      'Replace dead social, partner, or booking links with active destinations.',
+      'Outbound dead links erode customer trust and leak referral conversions.'
+    );
+  }
+
+  if (unreachableLinks.length > 0) {
+    addFinding(
+      'bugs',
+      'Warning',
+      `${unreachableLinks.length} timed-out or unreachable link${unreachableLinks.length === 1 ? '' : 's'}`,
+      `Links that failed to respond: ${unreachableLinks.slice(0, 4).map(l => l.url).join(', ')}.`,
+      'Check DNS, SSL certificates, or slow server routes on these linked pages.',
+      'Unreachable pages stall visitors mid-journey and trigger bounce.'
     );
   }
 
@@ -390,7 +502,7 @@ export function analyzePageAudit({
       'bugs',
       'Warning',
       `${brokenAssets.length} broken image or asset request${brokenAssets.length === 1 ? '' : 's'} (4xx/5xx)`,
-      `Missing assets: ${brokenAssets.slice(0, 3).map(a => `${a.url} (HTTP ${a.status || 'failed'})`).join(', ')}.`,
+      `Missing assets: ${brokenAssets.slice(0, 4).map(a => `${a.url} (HTTP ${a.status || 'failed'})`).join(', ')}.`,
       'Restore missing image files or update asset URLs in your template.',
       'Broken product or hero images make the business appear inactive or untrustworthy.'
     );
@@ -772,6 +884,27 @@ export function analyzePageAudit({
   };
   const overallScore = Math.round((scores.bugs + scores.seo + scores.performance + scores.security) / 4);
 
+  const gbpAudit = analyzeGoogleBusinessPresence({ html, lead, externalGbp });
+  if (!gbpAudit.hasGoogleMapsLink && !gbpAudit.hasExternalListing) {
+    addFinding(
+      'seo',
+      'Warning',
+      'No Google Business Profile / Maps link detected',
+      'No Google Maps, g.page, or Google Business Profile link was found on the site or listing.',
+      'Link your verified Google Business Profile in the footer/contact page and add LocalBusiness schema.',
+      'Reduces local search visibility and trust for customers searching nearby.'
+    );
+  } else if (!gbpAudit.hasWriteReviewLink) {
+    addFinding(
+      'seo',
+      'Info',
+      'No direct Google review link detected on website',
+      'The site does not include a direct Google review link to collect customer feedback.',
+      'Add a one-click Google review link in your post-service emails and website footer.',
+      'Steady fresh Google reviews lift local map pack rankings and conversions.'
+    );
+  }
+
   const criticalCount = findings.filter(f => f.severity === 'Critical').length;
   const warningCount = findings.filter(f => f.severity === 'Warning').length;
   const infoCount = findings.filter(f => f.severity === 'Info').length;
@@ -791,6 +924,7 @@ export function analyzePageAudit({
       info: infoCount
     },
     stack,
+    gbpAudit,
     findings
   };
 }

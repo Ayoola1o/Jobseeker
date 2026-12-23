@@ -10,6 +10,8 @@ import {
   LAUNCH_DOMAIN_MODES,
   REDDIT_SUBREDDIT_PACKS,
   classifyRentedOrIntermediaryUrl,
+  isLandingPageBuilderHost,
+  rankMainWebsiteCandidates,
   getRootDomain,
   resolveMainWebpage,
   resolveCanonicalDomain,
@@ -30,6 +32,7 @@ import {
 import {
   detectPlatform,
   analyzePageAudit,
+  analyzeGoogleBusinessPresence,
   generateClientOutreach,
   generateLeadSolutionPack,
   buildSolutionPackHtml,
@@ -113,7 +116,18 @@ import {
   getUserQuotaStatus,
   getAdvancedSearchUsage,
   tryReserveOmnichannelQuota,
-  industries
+  computePaystackPlanAmount,
+  inferUsdFromPaystackPayment,
+  detectUserCurrency,
+  PAYSTACK_SUPPORTED_CURRENCIES,
+  verifyPaystackSignature,
+  verifyTimingSafeString,
+  PAID_TIER_KEYS,
+  industries,
+  processBillingWebhookEvent,
+  ANNUAL_BILLING_DISCOUNT,
+  normalizeBillingCycle,
+  logPaystackEvent
 } from '../server.mjs';
 
 test('research receipts restore confirmed sends and leave unrelated drafts ready', () => {
@@ -966,13 +980,21 @@ test('Admin cPanel RBAC, Super-Admin provisioning (admin@jobhunta.com), MRR calc
   assert.equal(overview.dailySeries.length, 14);
   assert.ok(Array.isArray(overview.promoCodes));
   assert.ok(overview.systemHealth && typeof overview.systemHealth.memoryRssMb === 'number');
+  assert.equal(typeof overview.systemHealth.paystackConfigured, 'boolean');
+  assert.ok(['Auto', ...PAYSTACK_SUPPORTED_CURRENCIES].includes(overview.systemHealth.paystackCurrency));
+  assert.ok(typeof overview.systemHealth.paystackNgnRate === 'number' && overview.systemHealth.paystackNgnRate >= 100);
+  assert.ok(overview.systemHealth.fxRates && typeof overview.systemHealth.fxRates.NGN === 'number');
+  assert.ok(Array.isArray(overview.pendingPaystackRefs));
 
   // Verify standalone /admin HTML & JS assets exist and exclude customer workspace tabs
   const { readFile: rf } = await import('node:fs/promises');
   const adminHtml = await rf(new URL('../public/admin.html', import.meta.url), 'utf8');
+  const adminJs = await rf(new URL('../public/admin.js', import.meta.url), 'utf8');
   assert.match(adminHtml, /ADMIN CPANEL &amp; CRM/);
   assert.ok(!adminHtml.includes('Business Dossier'));
   assert.ok(!adminHtml.includes('Find Businesses'));
+  assert.ok(adminJs.includes('/api/admin/billing/verify-paystack'));
+  assert.ok(adminJs.includes('Paystack Payment Gateway & Reconciliation'));
 });
 
 test('B2B Intelligence: signature & job-change extractor, Bombora/visitor intent surge, AI Lead Scoring, 5 multichannel sequences, Cold Call battlecards, and B2B Index deduplication work end-to-end', () => {
@@ -2044,4 +2066,326 @@ test('buildLeadTimeline merges emails sent, replies received, bounces, notes, an
   assert.equal(asc[0].timestamp, 1000);
   assert.equal(asc[asc.length - 1].type, 'email_bounced');
 });
+
+test('Investigation upgrades: landing-page builder detection, ranked main-site tracing, GBP presence audit, and link error categories', () => {
+  assert.equal(isLandingPageBuilderHost('https://promo.unbouncepages.com/spring-sale').isLandingBuilder, true);
+  assert.equal(isLandingPageBuilderHost('https://mybrand.clickfunnels.com/funnel').isLandingBuilder, true);
+  assert.equal(isLandingPageBuilderHost('https://brand.webflow.io').isLandingBuilder, true);
+  assert.equal(isLandingPageBuilderHost('https://northgatedental.com').isLandingBuilder, false);
+
+  const linkBioHtml = `
+    <html>
+      <head>
+        <link rel="canonical" href="https://northgatedental.com/">
+      </head>
+      <body>
+        <a href="https://instagram.com/northgatedental">Instagram</a>
+        <a href="https://randompartner.example/privacy">Privacy Policy</a>
+        <a href="https://northgatedental.com">Visit Official Website</a>
+        <a href="https://linktr.ee/other">Other Linktree</a>
+      </body>
+    </html>
+  `;
+  const ranked = rankMainWebsiteCandidates(linkBioHtml, 'https://linktr.ee/northgatedental', { businessName: 'Northgate Dental' });
+  assert.ok(ranked.bestCandidate);
+  assert.equal(ranked.bestCandidate.origin, 'https://northgatedental.com');
+  assert.ok(ranked.bestCandidate.reasons.includes('canonical_link'));
+  assert.ok(ranked.bestCandidate.reasons.includes('website_cta_label'));
+  assert.ok(ranked.bestCandidate.reasons.includes('brand_name_match'));
+  assert.ok(!ranked.candidates.some(c => c.hostname.includes('instagram.com') || c.hostname.includes('linktr.ee')));
+
+  const missingGbp = analyzeGoogleBusinessPresence({ html: '<html><body><h1>Hello</h1></body></html>', lead: {} });
+  assert.equal(missingGbp.status, 'missing_signals');
+  assert.equal(missingGbp.hasGoogleMapsLink, false);
+  assert.ok(missingGbp.gaps.length >= 4);
+
+  const strongGbpHtml = `
+    <html>
+      <head>
+        <script type="application/ld+json">
+          {"@type":"LocalBusiness","hasMap":"https://maps.google.com/?cid=123","openingHours":"Mo-Fr 09:00-17:00","aggregateRating":{"ratingValue":"4.8"}}
+        </script>
+      </head>
+      <body>
+        <a href="https://maps.app.goo.gl/abc123">Directions</a>
+        <a href="https://g.page/r/xyz/review">Leave a review</a>
+      </body>
+    </html>
+  `;
+  const strongGbp = analyzeGoogleBusinessPresence({ html: strongGbpHtml, lead: { rating: '4.8', ratingInfo: '94 Google reviews' } });
+  assert.equal(strongGbp.status, 'verified');
+  assert.equal(strongGbp.hasGoogleMapsLink, true);
+  assert.equal(strongGbp.hasWriteReviewLink, true);
+  assert.equal(strongGbp.score, 100);
+
+  const audit = analyzePageAudit({
+    url: 'https://northgatedental.com',
+    html: '<html><head><title>Northgate Dental Austin TX</title></head><body><h1>Northgate Dental</h1></body></html>',
+    brokenLinks: [
+      { url: 'https://northgatedental.com/old-page', status: 404 },
+      { url: 'https://northgatedental.com/protected', status: 403 }
+    ],
+    externalLinksBroken: [{ url: 'https://deadpartner.example', status: 404 }],
+    unreachableLinks: [{ url: 'https://timeout.example', status: 0 }]
+  });
+  assert.ok(audit.gbpAudit);
+  assert.ok(audit.findings.some(f => f.title.includes('1 broken internal/navigation link')));
+  assert.ok(audit.findings.some(f => f.title.includes('blocked automated checks')));
+  assert.ok(audit.findings.some(f => f.title.includes('broken outbound/external link')));
+  assert.ok(audit.findings.some(f => f.title.includes('timed-out or unreachable link')));
+  assert.ok(audit.findings.some(f => f.title.includes('Google Business Profile')));
+});
+
+test('Paystack billing quotes enforce authoritative server prices and verify HMAC-SHA512 signatures safely', async () => {
+  const { createHmac } = await import('node:crypto');
+  assert.deepEqual(PAID_TIER_KEYS, ['silver', 'gold', 'premium', 'diamond']);
+  assert.ok(PAYSTACK_SUPPORTED_CURRENCIES.includes('NGN') && PAYSTACK_SUPPORTED_CURRENCIES.includes('GHS') && PAYSTACK_SUPPORTED_CURRENCIES.includes('KES'));
+
+  assert.equal(computePaystackPlanAmount('basic', 'USD'), null);
+  assert.equal(computePaystackPlanAmount('unknown_tier', 'NGN'), null);
+
+  const goldUsd = computePaystackPlanAmount('gold', 'USD');
+  assert.equal(goldUsd.tier, 'gold');
+  assert.equal(goldUsd.monthlyUsd, 79);
+  assert.equal(goldUsd.currency, 'USD');
+  assert.equal(goldUsd.amountMinor, 7900);
+
+  const silverNgn = computePaystackPlanAmount('silver', 'NGN', undefined, { NGN: 1550 });
+  assert.equal(silverNgn.tier, 'silver');
+  assert.equal(silverNgn.monthlyUsd, 29);
+  assert.equal(silverNgn.currency, 'NGN');
+  assert.equal(silverNgn.amountMinor, 29 * 1550 * 100);
+
+  const goldGhs = computePaystackPlanAmount('gold', 'GHS', undefined, { GHS: 15.5 });
+  assert.equal(goldGhs.currency, 'GHS');
+  assert.equal(goldGhs.exchangeRate, 15.5);
+  assert.equal(goldGhs.amountMinor, Math.round(79 * 15.5 * 100));
+
+  const silverKes = computePaystackPlanAmount('silver', 'KES', undefined, { KES: 129 });
+  assert.equal(silverKes.currency, 'KES');
+  assert.equal(silverKes.amountMinor, 29 * 129 * 100);
+
+  assert.equal(inferUsdFromPaystackPayment(goldGhs.amountMinor, 'GHS', null, { GHS: 15.5 }), 79);
+  assert.equal(inferUsdFromPaystackPayment(silverKes.amountMinor, 'KES', null, { KES: 129 }), 29);
+
+  // User currency detection via Geo-IP, timezone, Accept-Language, and invalid header filtering
+  const lagosGeo = detectUserCurrency({ headers: { 'x-vercel-ip-country': 'NG' } });
+  assert.equal(lagosGeo.detectedCurrency, 'NGN');
+  assert.equal(lagosGeo.country, 'NG');
+  assert.equal(lagosGeo.source, 'geo_ip');
+
+  const accraTz = detectUserCurrency({ headers: { 'cf-ipcountry': 'XX' } }, { timezone: 'Africa/Accra' });
+  assert.equal(accraTz.detectedCurrency, 'GHS');
+  assert.equal(accraTz.source, 'timezone');
+
+  const nairobiTz = detectUserCurrency({ headers: {} }, { timezone: 'Africa/Nairobi' });
+  assert.equal(nairobiTz.detectedCurrency, 'KES');
+
+  const joburgTz = detectUserCurrency({ headers: {} }, { timezone: 'Africa/Johannesburg' });
+  assert.equal(joburgTz.detectedCurrency, 'ZAR');
+
+  const dakarTz = detectUserCurrency({ headers: {} }, { timezone: 'Africa/Dakar' });
+  assert.equal(dakarTz.detectedCurrency, 'XOF');
+
+  const nyTz = detectUserCurrency({ headers: {} }, { timezone: 'America/New_York' });
+  assert.equal(nyTz.detectedCurrency, 'USD');
+
+  const ghLocale = detectUserCurrency({ headers: { 'accept-language': 'en-GH,en;q=0.9' } });
+  assert.equal(ghLocale.detectedCurrency, 'GHS');
+  assert.equal(ghLocale.source, 'locale');
+
+  const sampleBody = JSON.stringify({ event: 'charge.success', data: { reference: 'jh_gold_abc', amount: 7900, currency: 'USD' } });
+  const testSecret = 'sk_test_example_secret_for_hmac_verification';
+  const validSig = createHmac('sha512', testSecret).update(sampleBody).digest('hex');
+
+  assert.equal(verifyPaystackSignature(sampleBody, validSig, [testSecret]), true);
+  assert.equal(verifyPaystackSignature(sampleBody, validSig.toUpperCase(), [testSecret]), true);
+  assert.equal(verifyPaystackSignature(sampleBody, 'deadbeef', [testSecret]), false);
+  assert.equal(verifyPaystackSignature(sampleBody, validSig.replace(/^./, validSig[0] === 'a' ? 'b' : 'a'), [testSecret]), false);
+  assert.equal(verifyPaystackSignature(sampleBody, '', [testSecret]), false);
+  assert.equal(verifyTimingSafeString('abc', 'abc'), true);
+  assert.equal(verifyTimingSafeString('abc', 'abcd'), false);
+
+  // Paystack webhook listener verifies signatures, handles subscription charges & updates quotas without double-crediting
+  const prevPsSecret = process.env.PAYSTACK_SECRET_KEY;
+  process.env.PAYSTACK_SECRET_KEY = testSecret;
+  try {
+    const whRef = `jh_gold_wh_${Date.now()}`;
+    const chargePayload = JSON.stringify({
+      event: 'charge.success',
+      data: {
+        status: 'success',
+        reference: whRef,
+        amount: 7900,
+        currency: 'USD',
+        customer: { email: 'admin@jobhunta.com', customer_code: 'CUS_test_123' },
+        metadata: { tier: 'gold' }
+      }
+    });
+    const chargeSig = createHmac('sha512', testSecret).update(chargePayload).digest('hex');
+
+    await assert.rejects(
+      () => processBillingWebhookEvent({
+        rawBody: chargePayload,
+        headers: { 'x-paystack-signature': 'invalid_sig' },
+        path: '/api/webhooks/paystack'
+      }),
+      err => err?.statusCode === 401
+    );
+
+    const whRes = await processBillingWebhookEvent({
+      rawBody: chargePayload,
+      headers: { 'x-paystack-signature': chargeSig },
+      path: '/api/webhooks/paystack'
+    });
+    assert.equal(whRes.received, true);
+    assert.equal(whRes.upgradedUser, true);
+    assert.equal(whRes.tier, 'gold');
+    assert.equal(whRes.reference, whRef);
+    assert.ok(whRes.quotas);
+    assert.equal(whRes.quotas.dailySearchLimit, null); // super admin stays diamond; verify quotas object is returned
+
+    // Duplicate delivery returns idempotent duplicate flag without failing
+    const dupRes = await processBillingWebhookEvent({
+      rawBody: chargePayload,
+      headers: { 'x-paystack-signature': chargeSig },
+      path: '/api/webhooks/paystack'
+    });
+    assert.equal(dupRes.duplicate, true);
+  } finally {
+    if (prevPsSecret === undefined) delete process.env.PAYSTACK_SECRET_KEY;
+    else process.env.PAYSTACK_SECRET_KEY = prevPsSecret;
+  }
+
+  // Frontend callback handles Paystack verification modal & redirect flow
+  const { readFile: rf } = await import('node:fs/promises');
+  const clientAppJs = await rf(new URL('../public/app.js', import.meta.url), 'utf8');
+  assert.ok(clientAppJs.includes('showPaystackVerificationModal'));
+  assert.ok(clientAppJs.includes('Payment Verified & Plan Active'));
+  assert.ok(clientAppJs.includes('Redirecting to Find Businesses in'));
+});
+
+test('annual billing cycle applies 20% discount across quotes, webhooks, landing page, and Admin cPanel', async () => {
+  assert.equal(ANNUAL_BILLING_DISCOUNT, 0.20);
+  assert.equal(normalizeBillingCycle('annual'), 'annual');
+  assert.equal(normalizeBillingCycle('YEARLY'), 'annual');
+  assert.equal(normalizeBillingCycle('monthly'), 'monthly');
+  assert.equal(normalizeBillingCycle('invalid'), 'monthly');
+
+  const catalog = getEffectiveTierCatalog();
+  assert.equal(catalog.gold.annualDiscountPct, 20);
+  assert.equal(catalog.gold.effectiveAnnualMonthlyUsd, 63.2);
+  assert.equal(catalog.gold.annualUsd, 758.4);
+
+  const usdAnnual = computePaystackPlanAmount('gold', 'USD', catalog, { USD: 1, NGN: 1550 }, 'annual');
+  assert.equal(usdAnnual.billingCycle, 'annual');
+  assert.equal(usdAnnual.discountPct, 20);
+  assert.equal(usdAnnual.effectiveMonthlyUsd, 63.2);
+  assert.equal(usdAnnual.annualUsd, 758.4);
+  assert.equal(usdAnnual.billingUsd, 758.4);
+  assert.equal(usdAnnual.amountMinor, 75840);
+
+  const ngnAnnual = computePaystackPlanAmount('silver', 'NGN', catalog, { USD: 1, NGN: 1550 }, 'annual');
+  assert.equal(ngnAnnual.billingCycle, 'annual');
+  assert.equal(ngnAnnual.billingUsd, 278.4);
+  assert.equal(ngnAnnual.amountMajor, 431520);
+
+  const { createHmac } = await import('node:crypto');
+  const testSecret = 'sk_test_annual_webhook_secret_456';
+  const prevPsSecret = process.env.PAYSTACK_SECRET_KEY;
+  process.env.PAYSTACK_SECRET_KEY = testSecret;
+  try {
+    const whRef = `jh_gold_annual_wh_${Date.now()}`;
+    const annualPayload = JSON.stringify({
+      event: 'charge.success',
+      data: {
+        status: 'success',
+        reference: whRef,
+        amount: 75840,
+        currency: 'USD',
+        customer: { email: 'admin@jobhunta.com', customer_code: 'CUS_annual_1' },
+        metadata: { tier: 'gold', billingCycle: 'annual' }
+      }
+    });
+    const annualSig = createHmac('sha512', testSecret).update(annualPayload).digest('hex');
+    const whRes = await processBillingWebhookEvent({
+      rawBody: annualPayload,
+      headers: { 'x-paystack-signature': annualSig },
+      path: '/api/webhooks/paystack'
+    });
+    assert.equal(whRes.received, true);
+    assert.equal(whRes.upgradedUser, true);
+    assert.equal(whRes.billingCycle, 'annual');
+  } finally {
+    if (prevPsSecret === undefined) delete process.env.PAYSTACK_SECRET_KEY;
+    else process.env.PAYSTACK_SECRET_KEY = prevPsSecret;
+  }
+
+  const { readFile: rf } = await import('node:fs/promises');
+  const [indexHtml, adminHtml, adminJs] = await Promise.all([
+    rf(new URL('../public/index.html', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.html', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.js', import.meta.url), 'utf8')
+  ]);
+
+  assert.ok(indexHtml.includes('data-billing-cycle="monthly"'));
+  assert.ok(indexHtml.includes('data-billing-cycle="annual"'));
+  assert.ok(indexHtml.includes('Save 20%'));
+
+  assert.ok(adminHtml.includes('id="admin-mobile-nav"'));
+  assert.ok(adminHtml.includes('data-page="telemetry"'));
+
+  assert.ok(adminJs.includes('openConfirmDialog'));
+  assert.ok(!/\bwindow\.confirm\b|\bconfirm\(/.test(adminJs));
+  assert.ok(adminJs.includes('Live Poll: On (30s)'));
+  assert.ok(adminJs.includes('Export Ledger CSV'));
+  assert.ok(adminJs.includes('Shared B2B Index Inspector'));
+  assert.ok(adminJs.includes('Export Audit CSV'));
+  assert.ok(adminJs.includes('/api/admin/billing/dismiss-pending'));
+  assert.ok(adminJs.includes('/api/admin/billing/refresh-fx'));
+  assert.ok(adminJs.includes('/api/admin/billing/clear-intents'));
+});
+
+test('dedicated Subscriptions & Paystack Transaction Log Viewer tab records logs and supports manual overrides', async () => {
+  const ref = `jh_log_test_${Date.now()}`;
+  logPaystackEvent({
+    kind: 'manual_override',
+    event: 'admin.plan_override',
+    status: 'manual_override',
+    reference: ref,
+    email: 'override-check@example.com',
+    tier: 'premium',
+    billingCycle: 'annual',
+    amountUsd: 1910.4,
+    currency: 'USD',
+    source: 'admin@jobhunta.com',
+    message: 'Verified annual wire override'
+  });
+
+  const overview = await computeAdminOverview();
+  assert.ok(Array.isArray(overview.paystackLogs));
+  const logged = overview.paystackLogs.find(entry => entry.reference === ref);
+  assert.ok(logged);
+  assert.equal(logged.kind, 'manual_override');
+  assert.equal(logged.tier, 'premium');
+  assert.equal(logged.billingCycle, 'annual');
+
+  const { readFile: rf } = await import('node:fs/promises');
+  const [adminHtml, adminJs] = await Promise.all([
+    rf(new URL('../public/admin.html', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.js', import.meta.url), 'utf8')
+  ]);
+
+  assert.ok(adminHtml.includes('href="#subscriptions"'));
+  assert.ok(adminHtml.includes('data-page="subscriptions"'));
+  assert.ok(adminHtml.includes('id="nav-subs-badge"'));
+  assert.ok(adminJs.includes("activePage === 'subscriptions'"));
+  assert.ok(adminJs.includes('openManualOverrideModal'));
+  assert.ok(adminJs.includes('openPaystackLogDetailModal'));
+  assert.ok(adminJs.includes('exportPaystackLogsCsv'));
+  assert.ok(adminJs.includes('Paystack Transaction, Webhook & Override Log Viewer'));
+});
+
+
+
 

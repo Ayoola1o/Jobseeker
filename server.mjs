@@ -6,6 +6,8 @@ import {
   LAUNCH_DOMAIN_MODES,
   REDDIT_SUBREDDIT_PACKS,
   classifyRentedOrIntermediaryUrl,
+  isLandingPageBuilderHost,
+  rankMainWebsiteCandidates,
   searchList,
   googleQueries,
   platformFootprintQueries,
@@ -697,13 +699,15 @@ function createDefaultAdminState() {
         createdAt: new Date().toISOString()
       }
     ],
+    pendingPaystackRefs: {},
     transactions: [],
     dailyStats: {},
     topSearches: { industries: {}, cities: {} },
     upgradeIntents: [],
     recentEvents: [],
     announcements: [],
-    auditLog: []
+    auditLog: [],
+    paystackLogs: []
   };
 }
 
@@ -717,6 +721,7 @@ function getAdminState() {
   if (!s.checkoutUrls || typeof s.checkoutUrls !== 'object') s.checkoutUrls = { silver: '', gold: '', premium: '', diamond: '' };
   if (!s.tierOverrides || typeof s.tierOverrides !== 'object') s.tierOverrides = {};
   if (!Array.isArray(s.promoCodes)) s.promoCodes = [];
+  if (!s.pendingPaystackRefs || typeof s.pendingPaystackRefs !== 'object') s.pendingPaystackRefs = {};
   if (!Array.isArray(s.transactions)) s.transactions = [];
   if (!s.dailyStats || typeof s.dailyStats !== 'object') s.dailyStats = {};
   if (!s.topSearches || typeof s.topSearches !== 'object') s.topSearches = { industries: {}, cities: {} };
@@ -726,7 +731,638 @@ function getAdminState() {
   if (!Array.isArray(s.recentEvents)) s.recentEvents = [];
   if (!Array.isArray(s.announcements)) s.announcements = [];
   if (!Array.isArray(s.auditLog)) s.auditLog = [];
+  if (!Array.isArray(s.paystackLogs)) s.paystackLogs = [];
   return s;
+}
+
+export const PAID_TIER_KEYS = ['silver', 'gold', 'premium', 'diamond'];
+
+export const PAYSTACK_CURRENCY_SPECS = Object.freeze({
+  NGN: {
+    code: 'NGN',
+    symbol: '₦',
+    label: 'Nigerian Naira',
+    fallbackRate: 1600,
+    decimals: 0,
+    countries: ['NG'],
+    timezones: ['Africa/Lagos']
+  },
+  GHS: {
+    code: 'GHS',
+    symbol: 'GH₵',
+    label: 'Ghanaian Cedi',
+    fallbackRate: 15.5,
+    decimals: 2,
+    countries: ['GH'],
+    timezones: ['Africa/Accra']
+  },
+  KES: {
+    code: 'KES',
+    symbol: 'KSh',
+    label: 'Kenyan Shilling',
+    fallbackRate: 129,
+    decimals: 0,
+    countries: ['KE'],
+    timezones: ['Africa/Nairobi']
+  },
+  ZAR: {
+    code: 'ZAR',
+    symbol: 'R',
+    label: 'South African Rand',
+    fallbackRate: 18.2,
+    decimals: 2,
+    countries: ['ZA'],
+    timezones: ['Africa/Johannesburg']
+  },
+  EGP: {
+    code: 'EGP',
+    symbol: 'E£',
+    label: 'Egyptian Pound',
+    fallbackRate: 50,
+    decimals: 2,
+    countries: ['EG'],
+    timezones: ['Africa/Cairo']
+  },
+  XOF: {
+    code: 'XOF',
+    symbol: 'CFA',
+    label: 'West African CFA Franc',
+    fallbackRate: 615,
+    decimals: 0,
+    countries: ['CI', 'SN', 'BJ', 'BF', 'ML', 'NE', 'TG', 'GW'],
+    timezones: [
+      'Africa/Abidjan',
+      'Africa/Dakar',
+      'Africa/Porto-Novo',
+      'Africa/Ouagadougou',
+      'Africa/Bamako',
+      'Africa/Niamey',
+      'Africa/Lome',
+      'Africa/Bissau'
+    ]
+  },
+  USD: {
+    code: 'USD',
+    symbol: '$',
+    label: 'US Dollar',
+    fallbackRate: 1,
+    decimals: 2,
+    countries: ['US', 'CA', 'GB', 'AU', 'IE', 'DE', 'FR', 'NL', 'ES', 'IT', 'IN', 'BR', 'AE', 'SG'],
+    timezones: []
+  }
+});
+
+export const PAYSTACK_SUPPORTED_CURRENCIES = Object.keys(PAYSTACK_CURRENCY_SPECS);
+
+const COUNTRY_TO_PAYSTACK_CURRENCY = (() => {
+  const map = {};
+  for (const spec of Object.values(PAYSTACK_CURRENCY_SPECS)) {
+    for (const countryCode of spec.countries) {
+      map[countryCode] = spec.code;
+    }
+  }
+  return map;
+})();
+
+const TIMEZONE_TO_CURRENCY_INFO = (() => {
+  const map = {};
+  for (const spec of Object.values(PAYSTACK_CURRENCY_SPECS)) {
+    for (const tz of spec.timezones) {
+      map[tz.toLowerCase()] = { currency: spec.code, country: spec.countries[0] || '' };
+    }
+  }
+  return map;
+})();
+
+const FX_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+let fxRatesInflight = null;
+
+function buildFallbackFxRates() {
+  const rawNgn = Number(process.env.PAYSTACK_NGN_RATE || 1600);
+  const ngnFallback = Number.isFinite(rawNgn) && rawNgn >= 100 && rawNgn <= 20000 ? rawNgn : 1600;
+  return {
+    USD: 1,
+    NGN: ngnFallback,
+    GHS: PAYSTACK_CURRENCY_SPECS.GHS.fallbackRate,
+    KES: PAYSTACK_CURRENCY_SPECS.KES.fallbackRate,
+    ZAR: PAYSTACK_CURRENCY_SPECS.ZAR.fallbackRate,
+    EGP: PAYSTACK_CURRENCY_SPECS.EGP.fallbackRate,
+    XOF: PAYSTACK_CURRENCY_SPECS.XOF.fallbackRate
+  };
+}
+
+let fxRatesCache = {
+  base: 'USD',
+  rates: buildFallbackFxRates(),
+  updatedAt: null,
+  fetchedAtMs: 0,
+  source: 'fallback'
+};
+
+export function getCachedFxSnapshot() {
+  return {
+    base: 'USD',
+    rates: { ...fxRatesCache.rates },
+    updatedAt: fxRatesCache.updatedAt,
+    source: fxRatesCache.source
+  };
+}
+
+export async function getLiveUsdExchangeRates({ forceRefresh = false } = {}) {
+  const now = Date.now();
+  if (!forceRefresh && fxRatesCache.fetchedAtMs > 0 && (now - fxRatesCache.fetchedAtMs) < FX_CACHE_TTL_MS) {
+    return getCachedFxSnapshot();
+  }
+  if (fxRatesInflight && !forceRefresh) {
+    return fxRatesInflight;
+  }
+
+  fxRatesInflight = (async () => {
+    const baseFallback = buildFallbackFxRates();
+    const nextRates = { ...fxRatesCache.rates, ...baseFallback, USD: 1 };
+    let nextSource = fxRatesCache.source || 'fallback';
+    let nextUpdatedAt = fxRatesCache.updatedAt;
+    try {
+      const res = await fetch('https://open.er-api.com/v6/latest/USD', {
+        signal: AbortSignal.timeout(4500)
+      });
+      if (res.ok) {
+        const jsonData = await res.json().catch(() => null);
+        const remoteRates = jsonData?.rates && typeof jsonData.rates === 'object' ? jsonData.rates : null;
+        if (remoteRates) {
+          let updatedAny = false;
+          for (const code of PAYSTACK_SUPPORTED_CURRENCIES) {
+            if (code === 'USD') {
+              nextRates.USD = 1;
+              continue;
+            }
+            const val = Number(remoteRates[code]);
+            if (Number.isFinite(val) && val > 0 && val < 100000) {
+              nextRates[code] = Math.round(val * 10000) / 10000;
+              updatedAny = true;
+            }
+          }
+          if (updatedAny) {
+            nextSource = 'open.er-api.com';
+            nextUpdatedAt = new Date().toISOString();
+          }
+        }
+      }
+    } catch {
+      // Keep last known / fallback rates quietly if FX host is unreachable
+    }
+    fxRatesCache = {
+      base: 'USD',
+      rates: nextRates,
+      updatedAt: nextUpdatedAt,
+      fetchedAtMs: Date.now(),
+      source: nextSource
+    };
+    return getCachedFxSnapshot();
+  })();
+
+  try {
+    return await fxRatesInflight;
+  } finally {
+    fxRatesInflight = null;
+  }
+}
+
+export function normalizePaystackCurrency(rawCurrency = '') {
+  const code = String(rawCurrency || '').trim().toUpperCase();
+  return Object.hasOwn(PAYSTACK_CURRENCY_SPECS, code) ? code : '';
+}
+
+function extractLocaleRegionCode(rawLocale = '') {
+  const cleaned = String(rawLocale || '').trim();
+  if (!cleaned) return '';
+  const candidates = cleaned.split(',').map(part => part.split(';')[0].trim()).filter(Boolean);
+  for (const tag of candidates) {
+    const match = tag.match(/^[A-Za-z]{2,3}[-_]([A-Za-z]{2})\b/);
+    if (match) return match[1].toUpperCase();
+  }
+  return '';
+}
+
+export function detectUserCurrency(req = null, hints = {}) {
+  const cfg = getPaystackConfig();
+  const headers = req?.headers || {};
+
+  let country = '';
+  let detectedCurrency = '';
+  let source = 'default';
+
+  const hintCountry = String(hints.country || '').trim().toUpperCase();
+  const headerCountryCandidates = [
+    hintCountry,
+    headers['x-vercel-ip-country'],
+    headers['cf-ipcountry'],
+    headers['x-appengine-country'],
+    headers['x-country-code'],
+    headers['x-geo-country'],
+    headers['x-client-country']
+  ];
+  for (const candidate of headerCountryCandidates) {
+    const code = String(candidate || '').trim().toUpperCase();
+    if (/^[A-Z]{2}$/.test(code) && !['XX', 'T1', 'ZZ'].includes(code)) {
+      country = code;
+      detectedCurrency = COUNTRY_TO_PAYSTACK_CURRENCY[code] || 'USD';
+      source = hintCountry && code === hintCountry ? 'hint_country' : 'geo_ip';
+      break;
+    }
+  }
+
+  if (!detectedCurrency) {
+    const rawTz = String(hints.timezone || headers['x-user-timezone'] || '').trim();
+    if (rawTz) {
+      const tzMatch = TIMEZONE_TO_CURRENCY_INFO[rawTz.toLowerCase()];
+      if (tzMatch) {
+        detectedCurrency = tzMatch.currency;
+        country = tzMatch.country || country;
+        source = 'timezone';
+      } else if (/^[A-Za-z_]+\/[A-Za-z_+-]+(?:\/[A-Za-z_+-]+)?$/.test(rawTz)) {
+        detectedCurrency = 'USD';
+        source = 'timezone';
+      }
+    }
+  }
+
+  if (!detectedCurrency) {
+    const localeRegion = extractLocaleRegionCode(hints.locale || headers['accept-language'] || '');
+    if (localeRegion) {
+      country = localeRegion;
+      detectedCurrency = COUNTRY_TO_PAYSTACK_CURRENCY[localeRegion] || 'USD';
+      source = 'locale';
+    }
+  }
+
+  if (!detectedCurrency) {
+    detectedCurrency = 'USD';
+    source = 'default';
+  }
+
+  return {
+    country: country || null,
+    detectedCurrency,
+    currency: cfg.pinnedCurrency || detectedCurrency,
+    pinned: Boolean(cfg.pinnedCurrency),
+    source
+  };
+}
+
+export function getPaystackConfig() {
+  const secretKey = String(process.env.PAYSTACK_SECRET_KEY || '').trim();
+  const rawEnvCurr = String(process.env.PAYSTACK_CURRENCY || '').trim().toUpperCase();
+  const pinnedCurrency = normalizePaystackCurrency(rawEnvCurr);
+  const ngnRate = Number(fxRatesCache.rates?.NGN || buildFallbackFxRates().NGN || 1600);
+  return {
+    enabled: Boolean(secretKey),
+    secretKey,
+    pinnedCurrency,
+    defaultCurrency: pinnedCurrency || 'USD',
+    ngnRate,
+    supportedCurrencies: PAYSTACK_SUPPORTED_CURRENCIES
+  };
+}
+
+export const ANNUAL_BILLING_DISCOUNT = 0.20;
+
+export function normalizeBillingCycle(rawCycle = '') {
+  const cleaned = String(rawCycle || '').trim().toLowerCase();
+  return ['annual', 'annually', 'yearly', 'year'].includes(cleaned) ? 'annual' : 'monthly';
+}
+
+export function computePaystackPlanAmount(tierKey, requestedCurrency = '', catalog = getEffectiveTierCatalog(), ratesMap = null, billingCycle = 'monthly') {
+  const normTier = normalizeTierKey(tierKey);
+  if (!PAID_TIER_KEYS.includes(normTier)) return null;
+  const plan = catalog?.[normTier];
+  const monthlyUsd = Math.max(0, Number(plan?.monthlyUsd ?? DEFAULT_TIER_MONTHLY_USD[normTier] ?? 0));
+  if (!Number.isFinite(monthlyUsd) || monthlyUsd <= 0) return null;
+  const cycle = normalizeBillingCycle(billingCycle);
+  const effectiveMonthlyUsd = cycle === 'annual'
+    ? Math.round(monthlyUsd * (1 - ANNUAL_BILLING_DISCOUNT) * 100) / 100
+    : monthlyUsd;
+  const annualUsd = Math.round(monthlyUsd * 12 * (1 - ANNUAL_BILLING_DISCOUNT) * 100) / 100;
+  const billingUsd = cycle === 'annual' ? annualUsd : monthlyUsd;
+  const cfg = getPaystackConfig();
+  const normalizedReq = normalizePaystackCurrency(requestedCurrency);
+  const currency = cfg.pinnedCurrency || normalizedReq || cfg.defaultCurrency || 'USD';
+  const spec = PAYSTACK_CURRENCY_SPECS[currency] || PAYSTACK_CURRENCY_SPECS.USD;
+  const activeRates = ratesMap || fxRatesCache.rates;
+  const rawRate = currency === 'USD'
+    ? 1
+    : Number(activeRates?.[currency] || spec.fallbackRate || 1);
+  const exchangeRate = Number.isFinite(rawRate) && rawRate > 0 ? rawRate : spec.fallbackRate;
+  const amountMinor = Math.round(billingUsd * exchangeRate * 100);
+  const amountMajor = Math.round(amountMinor) / 100;
+  return {
+    tier: normTier,
+    displayLabel: plan?.displayLabel || normTier,
+    billingCycle: cycle,
+    discountPct: cycle === 'annual' ? Math.round(ANNUAL_BILLING_DISCOUNT * 100) : 0,
+    monthlyUsd,
+    effectiveMonthlyUsd,
+    annualUsd,
+    billingUsd,
+    currency,
+    symbol: spec.symbol,
+    currencyLabel: spec.label,
+    exchangeRate,
+    ngnRate: Number(activeRates?.NGN || cfg.ngnRate),
+    amountMajor,
+    amountMinor
+  };
+}
+
+export function inferUsdFromPaystackPayment(paidMinor, currency, pending = null, ratesMap = null) {
+  const normCurr = normalizePaystackCurrency(currency) || 'USD';
+  if (pending?.amountUsd && pending?.amountMinor && Math.abs(paidMinor - Number(pending.amountMinor)) <= Math.max(100, Number(pending.amountMinor) * 0.03)) {
+    return Number(pending.amountUsd);
+  }
+  const activeRates = ratesMap || fxRatesCache.rates;
+  const spec = PAYSTACK_CURRENCY_SPECS[normCurr] || PAYSTACK_CURRENCY_SPECS.USD;
+  const rate = normCurr === 'USD' ? 1 : Number(pending?.exchangeRate || activeRates?.[normCurr] || spec.fallbackRate || 1);
+  const majorAmount = paidMinor / 100;
+  return Math.round((majorAmount / Math.max(0.0001, rate)) * 100) / 100;
+}
+
+export function verifyTimingSafeString(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+export function verifyPaystackSignature(rawBody, signatureHeader, secrets = []) {
+  const sig = typeof signatureHeader === 'string' ? signatureHeader.trim().toLowerCase() : '';
+  if (!sig) return false;
+  const list = (Array.isArray(secrets) ? secrets : [secrets]).map(s => String(s || '').trim()).filter(Boolean);
+  for (const secret of list) {
+    const expectedHex = createHmac('sha512', secret).update(rawBody).digest('hex').toLowerCase();
+    if (verifyTimingSafeString(sig, expectedHex)) return true;
+  }
+  return false;
+}
+
+function syncActiveSessionsForUser(userRecord, usage) {
+  if (!userRecord?.id) return;
+  for (const sess of sessions.values()) {
+    if (sess?.userId === userRecord.id && sess.user) {
+      sess.user = {
+        ...sess.user,
+        tier: usage.tier,
+        usage
+      };
+    }
+  }
+}
+
+export async function processBillingWebhookEvent({ rawBody = '', headers = {}, path = '/api/webhooks/billing' } = {}) {
+  const billingSecret = (process.env.BILLING_WEBHOOK_SECRET || '').trim();
+  const paystackSecret = (process.env.PAYSTACK_SECRET_KEY || '').trim();
+  const signatureSecrets = [paystackSecret, billingSecret].filter(Boolean);
+  const paystackSig = headers['x-paystack-signature'];
+  const customSig = headers['x-webhook-secret'];
+  const stripeSig = String(headers['stripe-signature'] || '');
+  const isPaystackRoute = path === '/api/webhooks/paystack';
+
+  if (signatureSecrets.length) {
+    const paystackSecrets = isPaystackRoute && paystackSecret ? [paystackSecret] : signatureSecrets;
+    const validPaystack = verifyPaystackSignature(rawBody, paystackSig, paystackSecrets);
+    const validCustom = !isPaystackRoute && billingSecret
+      ? verifyTimingSafeString(String(customSig || ''), billingSecret)
+      : false;
+    const validStripe = !isPaystackRoute && billingSecret
+      ? stripeSig.split(',').some(part => {
+          const eq = part.indexOf('=');
+          if (eq === -1) return false;
+          const k = part.slice(0, eq).trim();
+          const v = part.slice(eq + 1).trim();
+          return k === 'v1' && verifyTimingSafeString(v, createHmac('sha256', billingSecret).update(rawBody).digest('hex'));
+        })
+      : false;
+    if (!validPaystack && !validCustom && !validStripe) {
+      const err = new Error('Invalid billing webhook signature.');
+      err.statusCode = 401;
+      throw err;
+    }
+  }
+
+  let body = {};
+  try {
+    body = JSON.parse(rawBody || '{}');
+  } catch {
+    const err = new Error('Invalid JSON webhook payload.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const eventType = String(body.type || body.event || 'payment.succeeded').trim().toLowerCase();
+  const isRefundEvent = /refund|chargeback|dispute/.test(eventType);
+  const isSubscriptionCancelOrFail = [
+    'invoice.payment_failed',
+    'subscription.disable',
+    'subscription.not_renew'
+  ].includes(eventType);
+  const isPaidSuccessEvent = [
+    'charge.success',
+    'subscription.create',
+    'invoice.payment_succeeded',
+    'checkout.session.completed',
+    'invoice.paid',
+    'payment.succeeded'
+  ].includes(eventType);
+
+  if (!isPaidSuccessEvent && !isRefundEvent && !isSubscriptionCancelOrFail) {
+    return { received: true, ignored: true, event: eventType };
+  }
+
+  const dataObj = body.data?.object || body.data || body;
+  if (eventType === 'charge.success' && dataObj.status && String(dataObj.status).toLowerCase() !== 'success') {
+    return { received: true, ignored: true, event: eventType, status: dataObj.status };
+  }
+
+  const customerEmail = String(
+    dataObj.customer_details?.email ||
+    dataObj.customer_email ||
+    dataObj.customer?.email ||
+    body.email ||
+    ''
+  ).trim().toLowerCase();
+
+  await loadAdminState();
+  const s = getAdminState();
+
+  const txReference = String(
+    dataObj.reference ||
+    dataObj.transaction?.reference ||
+    dataObj.subscription_code ||
+    dataObj.id ||
+    randomUUID().slice(0, 12)
+  );
+  const pending = s.pendingPaystackRefs?.[txReference] || null;
+  const metaUserId = String(dataObj.metadata?.userId || pending?.userId || '').trim();
+  let matchedUser = metaUserId ? await findUserById(metaUserId) : null;
+  if (!matchedUser && customerEmail) matchedUser = await findUserByEmail(customerEmail);
+
+  if (isSubscriptionCancelOrFail) {
+    const lifecycleStatus = eventType === 'invoice.payment_failed'
+      ? 'payment_failed'
+      : (eventType === 'subscription.not_renew' ? 'not_renewing' : 'disabled');
+    if (matchedUser) {
+      s.userMeta[matchedUser.id] = {
+        ...(s.userMeta[matchedUser.id] || {}),
+        subscriptionStatus: lifecycleStatus,
+        paystackSubscriptionCode: dataObj.subscription_code || s.userMeta[matchedUser.id]?.paystackSubscriptionCode || null
+      };
+    }
+    logPaystackEvent({
+      kind: 'webhook_lifecycle',
+      event: eventType,
+      status: lifecycleStatus,
+      reference: txReference,
+      email: customerEmail || matchedUser?.email || '',
+      userId: matchedUser?.id || null,
+      subscriptionCode: dataObj.subscription_code || null,
+      customerCode: dataObj.customer?.customer_code || null,
+      source: 'paystack_webhook',
+      message: `Lifecycle event ${eventType} (${lifecycleStatus})`
+    });
+    recordPlatformTelemetry('upgradeClicks', 0, {
+      actor: customerEmail || matchedUser?.email || 'paystack',
+      eventSummary: `Paystack ${eventType}: ${customerEmail || matchedUser?.email || txReference}`
+    });
+    await saveAdminState(true);
+    return { received: true, event: eventType, subscriptionStatus: lifecycleStatus, userId: matchedUser?.id || null };
+  }
+
+  const rawAmount = Number(
+    dataObj.amount_total ??
+    dataObj.amount_paid ??
+    dataObj.amount ??
+    dataObj.plan?.amount ??
+    body.amountUsd ??
+    0
+  );
+  const currency = normalizePaystackCurrency(dataObj.currency || dataObj.plan?.currency || body.currency || 'USD') || 'USD';
+  const isMinorUnit = Boolean(
+    body.type ||
+    isPaystackRoute ||
+    reqIsPaystackEvent(eventType, headers) ||
+    eventType === 'refund.processed'
+  );
+  const fx = await getLiveUsdExchangeRates().catch(() => getCachedFxSnapshot());
+  const txKind = isRefundEvent ? 'refund' : 'payment';
+
+  const existingDup = s.transactions.find(t => t.reference === txReference && t.kind === txKind);
+  if (existingDup && eventType !== 'subscription.create') {
+    const existingQuota = matchedUser ? getUserQuotaStatus(matchedUser) : null;
+    return { received: true, duplicate: true, tier: existingDup.tier, billingCycle: existingDup.billingCycle || 'monthly', reference: txReference, quotas: existingQuota };
+  }
+
+  const minorForCalc = isMinorUnit ? rawAmount : Math.round(rawAmount * 100);
+  const amountUsd = inferUsdFromPaystackPayment(minorForCalc, currency, pending, fx.rates);
+  const billingCycle = normalizeBillingCycle(dataObj.metadata?.billingCycle || pending?.billingCycle || body.billingCycle || 'monthly');
+  const planNameHint = String(dataObj.plan?.name || dataObj.plan_object?.name || '').trim().toLowerCase();
+  const planNameTier = ['silver', 'gold', 'premium', 'diamond'].find(k => planNameHint.includes(k)) || '';
+  const equivMonthlyUsd = billingCycle === 'annual' ? amountUsd / (12 * (1 - ANNUAL_BILLING_DISCOUNT)) : amountUsd;
+
+  const tierKey = normalizeTierKey(
+    dataObj.metadata?.tier ||
+    pending?.tier ||
+    planNameTier ||
+    body.tier ||
+    (equivMonthlyUsd >= 475 ? 'diamond' : equivMonthlyUsd >= 188 ? 'premium' : equivMonthlyUsd >= 74 ? 'gold' : equivMonthlyUsd >= 26 ? 'silver' : '')
+  );
+  if (!PAID_TIER_KEYS.includes(tierKey)) {
+    return { received: true, ignored: true, reason: 'unmapped_tier', reference: txReference };
+  }
+
+  // subscription.create may fire alongside charge.success; activate subscription metadata without double-charging ledger if already credited
+  const skipDuplicateLedger = Boolean(existingDup && eventType === 'subscription.create');
+  const defaultMrr = DEFAULT_TIER_MONTHLY_USD[tierKey] || 0;
+  const monthlyEquiv = billingCycle === 'annual'
+    ? Math.round((defaultMrr * (1 - ANNUAL_BILLING_DISCOUNT)) * 100) / 100
+    : (amountUsd || defaultMrr);
+
+  let updatedQuotas = null;
+  if (matchedUser && !isRefundEvent) {
+    await updateUserRecordById(matchedUser.id, { tier: tierKey });
+    matchedUser.tier = tierKey;
+    s.userMeta[matchedUser.id] = {
+      ...(s.userMeta[matchedUser.id] || {}),
+      status: 'active',
+      billingType: 'paid',
+      billingCycle,
+      subscriptionStatus: 'active',
+      trialEndsAt: null,
+      monthlyPricePaid: monthlyEquiv,
+      paystackSubscriptionCode: dataObj.subscription_code || dataObj.subscription?.subscription_code || s.userMeta[matchedUser.id]?.paystackSubscriptionCode || null,
+      paystackCustomerCode: dataObj.customer?.customer_code || s.userMeta[matchedUser.id]?.paystackCustomerCode || null,
+      lastPaymentRef: txReference,
+      lastVerifiedAt: new Date().toISOString()
+    };
+    updatedQuotas = getUserQuotaStatus(matchedUser);
+    syncActiveSessionsForUser(matchedUser, updatedQuotas);
+  }
+  if (pending && !isRefundEvent) delete s.pendingPaystackRefs[txReference];
+
+  if (!skipDuplicateLedger) {
+    const tx = {
+      id: randomUUID(),
+      userId: matchedUser?.id || null,
+      email: customerEmail || matchedUser?.email || 'unknown',
+      tier: tierKey,
+      billingCycle,
+      amountUsd: amountUsd || (billingCycle === 'annual' ? Math.round(defaultMrr * 12 * (1 - ANNUAL_BILLING_DISCOUNT) * 100) / 100 : defaultMrr),
+      currency,
+      provider: reqIsPaystackEvent(eventType, headers) || isPaystackRoute ? 'Paystack' : (body.type ? 'Stripe' : (body.provider || 'Webhook')),
+      reference: txReference,
+      kind: txKind,
+      time: new Date().toISOString()
+    };
+    s.transactions.unshift(tx);
+    if (s.transactions.length > 500) s.transactions.length = 500;
+    logPaystackEvent({
+      kind: isRefundEvent ? 'webhook_refund' : 'webhook_charge',
+      event: eventType,
+      status: isRefundEvent ? 'refunded' : 'success',
+      reference: txReference,
+      email: tx.email,
+      userId: matchedUser?.id || null,
+      tier: tierKey,
+      billingCycle,
+      amountUsd: tx.amountUsd,
+      amountMinor: minorForCalc,
+      currency,
+      subscriptionCode: dataObj.subscription_code || dataObj.subscription?.subscription_code || null,
+      customerCode: dataObj.customer?.customer_code || null,
+      source: reqIsPaystackEvent(eventType, headers) || isPaystackRoute ? 'paystack_webhook' : 'billing_webhook',
+      message: `${tx.provider} ${eventType}: $${tx.amountUsd} (${tierKey.toUpperCase()} · ${billingCycle})`
+    });
+    recordPlatformTelemetry('revenueUsd', tx.kind === 'refund' ? -tx.amountUsd : tx.amountUsd, {
+      actor: tx.email,
+      eventSummary: `${tx.provider} ${tx.kind}: $${tx.amountUsd} (${tierKey.toUpperCase()} · ${billingCycle}) for ${tx.email}`
+    });
+  }
+  await saveAdminState(true);
+  return {
+    received: true,
+    event: eventType,
+    upgradedUser: Boolean(matchedUser && !isRefundEvent),
+    tier: tierKey,
+    billingCycle,
+    reference: txReference,
+    quotas: updatedQuotas
+  };
+}
+
+function reqIsPaystackEvent(eventType, headers = {}) {
+  return Boolean(
+    headers['x-paystack-signature'] ||
+    ['charge.success', 'subscription.create', 'invoice.payment_succeeded'].includes(String(eventType || '').toLowerCase())
+  );
 }
 
 export function isAdminUser(emailOrUser) {
@@ -750,11 +1386,14 @@ export function getEffectiveTierCatalog() {
     const mergedSearch = ov.dailySearchLimit !== undefined ? ov.dailySearchLimit : base.dailySearchLimit;
     const mergedResult = ov.dailyResultLimit !== undefined ? ov.dailyResultLimit : base.dailyResultLimit;
     const mergedEmail = ov.dailyEmailLimit !== undefined ? ov.dailyEmailLimit : base.dailyEmailLimit;
+    const mergedAdv = ov.dailyAdvancedSearchLimit !== undefined ? ov.dailyAdvancedSearchLimit : base.dailyAdvancedSearchLimit;
     const mergedBroadcast = ov.maxBroadcastRecipients !== undefined
       ? ov.maxBroadcastRecipients
       : base.features.maxBroadcastRecipients;
     const mergedPages = ov.maxSearchPages !== undefined ? Number(ov.maxSearchPages) || base.maxSearchPages : base.maxSearchPages;
     const monthlyUsd = ov.monthlyUsd !== undefined ? Math.max(0, Number(ov.monthlyUsd) || 0) : DEFAULT_TIER_MONTHLY_USD[key];
+    const effectiveAnnualMonthlyUsd = Math.round(monthlyUsd * (1 - ANNUAL_BILLING_DISCOUNT) * 100) / 100;
+    const annualUsd = Math.round(monthlyUsd * 12 * (1 - ANNUAL_BILLING_DISCOUNT) * 100) / 100;
     result[key] = {
       ...base,
       features: {
@@ -765,9 +1404,13 @@ export function getEffectiveTierCatalog() {
       },
       price: ov.price ? String(ov.price) : (key === 'basic' ? 'Free' : `$${monthlyUsd}/mo`),
       monthlyUsd,
+      effectiveAnnualMonthlyUsd,
+      annualUsd,
+      annualDiscountPct: Math.round(ANNUAL_BILLING_DISCOUNT * 100),
       dailySearchLimit: mergedSearch === null || mergedSearch === '' ? null : Math.max(0, Number(mergedSearch)),
       dailyResultLimit: mergedResult === null || mergedResult === '' ? null : Math.max(0, Number(mergedResult)),
       dailyEmailLimit: mergedEmail === null || mergedEmail === '' ? null : Math.max(0, Number(mergedEmail)),
+      dailyAdvancedSearchLimit: mergedAdv === null || mergedAdv === '' ? null : Math.max(0, Number(mergedAdv)),
       maxSearchPages: mergedPages
     };
   }
@@ -804,6 +1447,15 @@ export function getUserAdminMeta(userId, email = '') {
   return {
     status: isOwner ? 'active' : (meta.status === 'suspended' ? 'suspended' : 'active'),
     billingType: meta.billingType || (isOwner ? 'comped' : 'free'),
+    billingCycle: normalizeBillingCycle(meta.billingCycle || 'monthly'),
+    subscriptionStatus: meta.subscriptionStatus || (meta.billingType === 'paid' ? 'active' : null),
+    paystackSubscriptionCode: meta.paystackSubscriptionCode || null,
+    paystackCustomerCode: meta.paystackCustomerCode || null,
+    lastPaymentRef: meta.lastPaymentRef || null,
+    lastVerifiedAt: meta.lastVerifiedAt || null,
+    manualOverrideAt: meta.manualOverrideAt || null,
+    manualOverrideBy: meta.manualOverrideBy || null,
+    overrideReason: meta.overrideReason || '',
     trialEndsAt: meta.trialEndsAt || null,
     bonusSearches: Math.max(0, Number(meta.bonusSearches) || 0),
     bonusResults: Math.max(0, Number(meta.bonusResults) || 0),
@@ -863,12 +1515,9 @@ export function getAdvancedSearchUsage(userId, quotaStatus) {
   const raw = ws.settings?._advancedUsage;
   const used = raw && raw.date === today ? Math.max(0, Number(raw.count) || 0) : 0;
   const tierLevel = Number(quotaStatus?.level) || 1;
-  // Premium (level 4) and Diamond (level 5) have unlimited (null) omnichannel runs; Gold (level 3) has 1/day; Basic/Silver have 0.
-  const limit = tierLevel >= 4
-    ? null
-    : (quotaStatus && typeof quotaStatus.dailyAdvancedSearchLimit === 'number'
-        ? quotaStatus.dailyAdvancedSearchLimit
-        : (tierLevel === 3 ? 1 : 0));
+  const limit = quotaStatus && quotaStatus.dailyAdvancedSearchLimit !== undefined
+    ? quotaStatus.dailyAdvancedSearchLimit
+    : (tierLevel >= 4 ? null : (tierLevel === 3 ? 1 : 0));
   return { used, limit, date: today };
 }
 
@@ -1243,6 +1892,48 @@ function logAdminAudit(actorEmail, action, targetEmail = '', details = '') {
     time: new Date().toISOString()
   });
   if (s.auditLog.length > 200) s.auditLog.length = 200;
+}
+
+export function logPaystackEvent({
+  kind = 'event',
+  event = '',
+  status = 'info',
+  reference = '',
+  email = '',
+  userId = null,
+  tier = '',
+  billingCycle = 'monthly',
+  amountUsd = 0,
+  amountMinor = null,
+  currency = 'USD',
+  exchangeRate = null,
+  subscriptionCode = null,
+  customerCode = null,
+  source = 'system',
+  message = ''
+} = {}) {
+  const s = getAdminState();
+  s.paystackLogs.unshift({
+    id: randomUUID(),
+    time: new Date().toISOString(),
+    kind: String(kind || 'event'),
+    event: String(event || ''),
+    status: String(status || 'info'),
+    reference: String(reference || ''),
+    email: String(email || '').toLowerCase(),
+    userId: userId || null,
+    tier: String(tier || ''),
+    billingCycle: normalizeBillingCycle(billingCycle || 'monthly'),
+    amountUsd: Number(amountUsd) || 0,
+    amountMinor: amountMinor !== null && amountMinor !== undefined ? Number(amountMinor) : null,
+    currency: String(currency || 'USD').toUpperCase(),
+    exchangeRate: exchangeRate ? Number(exchangeRate) : null,
+    subscriptionCode: subscriptionCode || null,
+    customerCode: customerCode || null,
+    source: String(source || 'system'),
+    message: String(message || '').slice(0, 320)
+  });
+  if (s.paystackLogs.length > 250) s.paystackLogs.length = 250;
 }
 
 async function ensureSuperAdminAccount() {
@@ -1653,6 +2344,8 @@ export async function computeAdminOverview() {
   let wau = 0;
   let mau = 0;
   let paidSubscribers = 0;
+  let annualSubscribers = 0;
+  let failedBillingUsers = 0;
   let compedOrTrialUsers = 0;
   let netPaidMrr = 0;
   let grossPlanValueMrr = 0;
@@ -1661,6 +2354,7 @@ export async function computeAdminOverview() {
   let searchesTodaySum = 0;
   let resultsTodaySum = 0;
   let emailsTodaySum = 0;
+  let researchBatchesTotal = 0;
   const quotaHitUsers = [];
 
   const usersList = allUsers.map(u => {
@@ -1670,6 +2364,8 @@ export async function computeAdminOverview() {
     const wsSettings = wsRow.settings || {};
     const advRaw = wsSettings._advancedUsage;
     const advUsed = advRaw && advRaw.date === today ? Math.max(0, Number(advRaw.count) || 0) : 0;
+    const batches = Array.isArray(wsSettings.researchBatches) ? wsSettings.researchBatches : [];
+    researchBatchesTotal += batches.length;
     const leadStats = leadsByUser.get(u.id) || { total: 0, withEmail: 0, audited: 0, interested: 0 };
     const threadCount = wsRow.thread_owners && typeof wsRow.thread_owners === 'object'
       ? Object.keys(wsRow.thread_owners).length
@@ -1712,10 +2408,14 @@ export async function computeAdminOverview() {
       grossPlanValueMrr += planUsd;
       if (meta.billingType === 'paid') {
         paidSubscribers++;
+        if (meta.billingCycle === 'annual') annualSubscribers++;
         netPaidMrr += planUsd;
       } else {
         compedOrTrialUsers++;
       }
+    }
+    if (['payment_failed', 'disabled', 'not_renewing'].includes(meta.subscriptionStatus || '')) {
+      failedBillingUsers++;
     }
 
     const searchPct = quota.dailySearchLimit ? Math.round((quota.searchesToday / quota.dailySearchLimit) * 100) : 0;
@@ -1735,6 +2435,15 @@ export async function computeAdminOverview() {
       monthlyUsd: planUsd,
       status: meta.status,
       billingType: meta.billingType,
+      billingCycle: meta.billingCycle,
+      subscriptionStatus: meta.subscriptionStatus,
+      paystackSubscriptionCode: meta.paystackSubscriptionCode,
+      paystackCustomerCode: meta.paystackCustomerCode,
+      lastPaymentRef: meta.lastPaymentRef,
+      lastVerifiedAt: meta.lastVerifiedAt,
+      manualOverrideAt: meta.manualOverrideAt,
+      manualOverrideBy: meta.manualOverrideBy,
+      overrideReason: meta.overrideReason,
       trialEndsAt: meta.trialEndsAt,
       bonusSearches: meta.bonusSearches,
       bonusResults: meta.bonusResults,
@@ -1803,6 +2512,37 @@ export async function computeAdminOverview() {
   const b2bVerifiedCount = b2bCompanies.filter(c => c.email && (c.emailStatus === 'verified_active' || c.emailStatus === 'mx_valid' || c.mxValid)).length;
   const mem = process.memoryUsage();
 
+  const paystackCfg = getPaystackConfig();
+  const fx = await getLiveUsdExchangeRates().catch(() => getCachedFxSnapshot());
+  const pendingPaystackRefs = Object.entries(s.pendingPaystackRefs || {})
+    .map(([reference, item]) => ({
+      reference,
+      email: String(item?.email || ''),
+      tier: String(item?.tier || ''),
+      billingCycle: normalizeBillingCycle(item?.billingCycle || 'monthly'),
+      currency: String(item?.currency || paystackCfg.defaultCurrency),
+      amountUsd: Number(item?.amountUsd || 0),
+      amountMinor: Number(item?.amountMinor || 0),
+      exchangeRate: Number(item?.exchangeRate || fx.rates?.[item?.currency] || 1),
+      createdAt: item?.createdAt || null
+    }))
+    .sort((a, b) => Date.parse(b.createdAt || 0) - Date.parse(a.createdAt || 0))
+    .slice(0, 25);
+
+  const b2bSample = [...b2bCompanies]
+    .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0))
+    .slice(0, 30)
+    .map(c => ({
+      name: c.name,
+      industry: c.industry,
+      city: c.city,
+      website: c.website,
+      email: c.email,
+      emailStatus: c.emailStatus || '',
+      platform: c.platform || '',
+      auditScore: c.auditScore ?? null
+    }));
+
   return {
     generatedAt: new Date().toISOString(),
     kpis: {
@@ -1813,14 +2553,16 @@ export async function computeAdminOverview() {
       wau,
       mau,
       paidSubscribers,
+      annualSubscribers,
+      failedBillingUsers,
       compedOrTrialUsers,
       freeUsers: Math.max(0, usersList.length - paidSubscribers - compedOrTrialUsers),
       conversionRate,
-      netPaidMrr,
-      projectedArr: netPaidMrr * 12,
-      grossPlanValueMrr,
+      netPaidMrr: Math.round(netPaidMrr * 100) / 100,
+      projectedArr: Math.round(netPaidMrr * 12 * 100) / 100,
+      grossPlanValueMrr: Math.round(grossPlanValueMrr * 100) / 100,
       arpu,
-      totalRevenueRecorded,
+      totalRevenueRecorded: Math.round(totalRevenueRecorded * 100) / 100,
       searchesToday: searchesTodaySum,
       resultsToday: resultsTodaySum,
       emailsToday: emailsTodaySum,
@@ -1832,6 +2574,7 @@ export async function computeAdminOverview() {
       gmailConnectedUsers,
       b2bIndexCount: b2bCompanies.length,
       b2bVerifiedCount,
+      researchBatchesTotal,
       visitorPingsTotal: Number(s.visitorPingsTotal) || 0,
       callsLoggedTotal: Number(s.callsLoggedTotal) || 0
     },
@@ -1841,17 +2584,21 @@ export async function computeAdminOverview() {
     dailySeries,
     topIndustries,
     topCities,
+    b2bSample,
     quotaHitUsers: quotaHitUsers.slice(0, 15),
     upgradeIntents: s.upgradeIntents.slice(0, 30),
     recentEvents: s.recentEvents.slice(0, 40),
-    transactions: s.transactions.slice(0, 60),
+    transactions: s.transactions.slice(0, 150),
+    paystackLogs: s.paystackLogs.slice(0, 200),
+    pendingPaystackRefs,
     promoCodes: s.promoCodes,
     checkoutUrls: s.checkoutUrls,
     tierCatalog: Object.values(catalog),
     tierOverrides: s.tierOverrides,
+    annualDiscountPct: Math.round(ANNUAL_BILLING_DISCOUNT * 100),
     coAdmins: s.coAdmins,
     announcements: s.announcements,
-    auditLog: s.auditLog.slice(0, 60),
+    auditLog: s.auditLog.slice(0, 120),
     users: usersList,
     systemHealth: {
       supabaseConfigured,
@@ -1861,7 +2608,18 @@ export async function computeAdminOverview() {
       geminiConfigured: resolveGeminiApiKey().configured,
       serperConfigured: Boolean(process.env.SERPER_API_KEY?.trim()),
       tavilyConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
-      webhookSecretConfigured: Boolean(process.env.BILLING_WEBHOOK_SECRET?.trim()),
+      googleMapsConfigured: Boolean(process.env.GOOGLE_MAPS_API_KEY?.trim()),
+      twilioConfigured: Boolean(process.env.TWILIO_ACCOUNT_SID?.trim() && process.env.TWILIO_AUTH_TOKEN?.trim()),
+      webhookSecretConfigured: Boolean(process.env.BILLING_WEBHOOK_SECRET?.trim() || paystackCfg.enabled),
+      paystackConfigured: paystackCfg.enabled,
+      paystackCurrency: paystackCfg.pinnedCurrency || 'Auto',
+      paystackCurrencyPinned: Boolean(paystackCfg.pinnedCurrency),
+      paystackNgnRate: Number(fx.rates?.NGN || paystackCfg.ngnRate),
+      fxRates: fx.rates,
+      fxUpdatedAt: fx.updatedAt,
+      fxSource: fx.source,
+      paystackSupportedCurrencies: PAYSTACK_SUPPORTED_CURRENCIES,
+      pendingPaystackCount: Object.keys(s.pendingPaystackRefs || {}).length,
       uptimeSeconds: Math.floor((Date.now() - serverStartedAt) / 1000),
       memoryRssMb: Math.round((mem.rss / 1048576) * 10) / 10,
       heapUsedMb: Math.round((mem.heapUsed / 1048576) * 10) / 10,
@@ -6435,6 +7193,9 @@ function createBusinessAgentRegistry({ userId, account, workspace, repository })
       const researchConfig = normalizeResearchConfig(workspace.settings?.researchConfig);
       const inspected = await fetchWebsiteEmails(context.business.website, {
         deepCrawl: true,
+        businessName: context.business.name || '',
+        lead: context.business,
+        checkGoogleProfile: true,
         maxCrawlPages: researchConfig.websiteCrawlMaxPages,
         crawlCheckpoint: checkpoint?.crawl || null,
         onProgress: progress => repository.appendActivity(context.runId, {
@@ -7774,68 +8535,101 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
 
   const crawledPages = homepageHtml ? [base.href] : [];
   const intermediaryInfo = classifyRentedOrIntermediaryUrl(base.href);
+  const landingBuilderInfo = isLandingPageBuilderHost(base.href);
+  const sourceHierarchy = resolveMainWebpage(base.href);
+  let auditBase = base;
+  let auditMeta = homepageMeta;
   let channelResolution = null;
 
-  if (homepageHtml && intermediaryInfo.isIntermediary) {
-    const NON_STANDALONE_OUTBOUND = /(?:facebook\.com|instagram\.com|twitter\.com|x\.com|linkedin\.com|tiktok\.com|youtube\.com|wa\.me|whatsapp\.com|t\.me|calendly\.com|acuityscheduling\.com|paypal\.com|venmo\.com|cash\.app|stripe\.com|apple\.com|play\.google\.com|spotify\.com|amazon\.com|goo\.gl|bit\.ly)/i;
-    const outboundBioLinks = [];
-    let standaloneCandidate = null;
+  const traceToStandaloneUrl = async (targetUrlStr, intermediaryKind, outboundBioLinks = [], candidates = []) => {
+    const targetUrl = new URL(targetUrlStr);
+    const prevMeta = homepageMeta;
+    try {
+      const hopHtml = await fetchHtml(targetUrl.origin, true);
+      if (hopHtml) {
+        auditBase = new URL(targetUrl.origin);
+        auditMeta = homepageMeta;
+        if (!crawledPages.includes(targetUrl.origin)) crawledPages.push(targetUrl.origin);
+        homepageHtml = hopHtml;
+        collectContactDetails(hopHtml, targetUrl.origin);
+        for (const email of extractEmailsFromHtml(hopHtml, targetUrl.hostname)) {
+          emails.add(email);
+          emailSources[email] ||= targetUrl.origin;
+        }
+        const hopSocials = extractSocialsFromHtml(hopHtml);
+        for (const key of Object.keys(socials)) {
+          if (!socials[key] && hopSocials[key]) socials[key] = hopSocials[key];
+        }
+        const hopInsights = extractWebsiteInsights(hopHtml, targetUrl.origin);
+        Object.assign(insights, hopInsights);
+        channelResolution = {
+          intermediaryKind,
+          listingUrl: base.href,
+          resolvedStandaloneWebsite: targetUrl.origin,
+          hasStandaloneSite: true,
+          tracedFromLandingPage: true,
+          candidates: candidates.slice(0, 5),
+          outboundBioLinks
+        };
+        return true;
+      }
+    } catch {}
+    homepageMeta = prevMeta;
+    return false;
+  };
 
-    for (const m of homepageHtml.matchAll(/href\s*=\s*["'](https?:\/\/[^"'#\s]+)["']/gi)) {
-      try {
-        const outUrl = new URL(decodeHtmlEntities(m[1]));
-        const outHost = outUrl.hostname.toLowerCase().replace(/^www\./, '');
-        if (outHost === base.hostname.toLowerCase().replace(/^www\./, '')) continue;
-        if (!outboundBioLinks.includes(outUrl.href) && outboundBioLinks.length < 10) {
-          outboundBioLinks.push(outUrl.href);
-        }
-        if (!standaloneCandidate &&
-            !NON_STANDALONE_OUTBOUND.test(outHost) &&
-            !isNoiseDirectoryDomain(outHost) &&
-            !classifyRentedOrIntermediaryUrl(outUrl.href).isIntermediary) {
-          standaloneCandidate = outUrl;
-        }
-      } catch {}
-    }
-
-    if (standaloneCandidate) {
-      try {
-        const hopHtml = await fetchHtml(standaloneCandidate.origin, true);
-        if (hopHtml) {
-          crawledPages.push(standaloneCandidate.origin);
-          homepageHtml = hopHtml;
-          collectContactDetails(hopHtml, standaloneCandidate.origin);
-          for (const email of extractEmailsFromHtml(hopHtml, standaloneCandidate.hostname)) {
-            emails.add(email);
-            emailSources[email] ||= standaloneCandidate.origin;
-          }
-          const hopSocials = extractSocialsFromHtml(hopHtml);
-          for (const key of Object.keys(socials)) {
-            if (!socials[key] && hopSocials[key]) socials[key] = hopSocials[key];
-          }
-          const hopInsights = extractWebsiteInsights(hopHtml, standaloneCandidate.origin);
-          Object.assign(insights, hopInsights);
-          channelResolution = {
-            intermediaryKind: intermediaryInfo.kind,
-            listingUrl: base.href,
-            resolvedStandaloneWebsite: standaloneCandidate.origin,
-            hasStandaloneSite: true,
-            outboundBioLinks
-          };
-        }
-      } catch {}
+  if (homepageHtml && (intermediaryInfo.isIntermediary || landingBuilderInfo.isLandingBuilder)) {
+    const ranked = rankMainWebsiteCandidates(homepageHtml, base.href, {
+      businessName: options.businessName || insights.brandName || '',
+      isNoiseHost: isNoiseDirectoryDomain
+    });
+    const outboundBioLinks = ranked.candidates.map(c => c.url).slice(0, 10);
+    for (const candidate of ranked.candidates.slice(0, 3)) {
+      const ok = await traceToStandaloneUrl(
+        candidate.origin,
+        intermediaryInfo.isIntermediary ? intermediaryInfo.kind : 'landing_page',
+        outboundBioLinks,
+        ranked.candidates
+      );
+      if (ok) break;
     }
 
     if (!channelResolution) {
       insights.signals.rentedPlatformOnly = true;
       channelResolution = {
-        intermediaryKind: intermediaryInfo.kind,
+        intermediaryKind: intermediaryInfo.isIntermediary ? intermediaryInfo.kind : 'landing_page',
         listingUrl: base.href,
         resolvedStandaloneWebsite: '',
         hasStandaloneSite: false,
+        tracedFromLandingPage: false,
+        candidates: ranked.candidates.slice(0, 5),
         outboundBioLinks
       };
     }
+  } else if (
+    homepageHtml
+    && sourceHierarchy
+    && !sourceHierarchy.isSharedPlatform
+    && (sourceHierarchy.isLandingPage || sourceHierarchy.isSubdomain)
+    && sourceHierarchy.mainWebpage
+    && sourceHierarchy.mainWebpage.replace(/\/+$/, '').toLowerCase() !== base.origin.replace(/\/+$/, '').toLowerCase()
+  ) {
+    // Custom-domain promo/landing page or landing subdomain (e.g. lp.acme.com/offer -> acme.com)
+    await traceToStandaloneUrl(sourceHierarchy.mainWebpage, sourceHierarchy.relation || 'landing_page', [], [
+      { url: sourceHierarchy.mainWebpage, origin: sourceHierarchy.mainWebpage, hostname: sourceHierarchy.rootDomain, score: 100, reasons: ['same_root_domain'] }
+    ]);
+  } else if (
+    homepageHtml
+    && sourceHierarchy
+    && !sourceHierarchy.isSharedPlatform
+    && sourceHierarchy.isLandingPage
+    && base.pathname
+    && base.pathname !== '/'
+  ) {
+    // Same-origin deep landing page (e.g. acme.com/lp/offer -> acme.com/)
+    await traceToStandaloneUrl(sourceHierarchy.mainWebpage, 'landing_page', [], [
+      { url: sourceHierarchy.mainWebpage, origin: sourceHierarchy.mainWebpage, hostname: sourceHierarchy.rootDomain, score: 100, reasons: ['same_origin_root'] }
+    ]);
   }
 
   if (homepageHtml) {
@@ -7848,8 +8642,8 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
     const uniqueSubUrls = [];
     for (const href of subLinks) {
       try {
-        const subUrl = new URL(href, base.href);
-        if (subUrl.hostname === base.hostname && subUrl.href !== base.href &&
+        const subUrl = new URL(href, auditBase.href);
+        if (subUrl.hostname === auditBase.hostname && subUrl.href !== auditBase.href &&
             ['http:', 'https:'].includes(subUrl.protocol) && !uniqueSubUrls.includes(subUrl.href)) {
           uniqueSubUrls.push(subUrl.href);
           if (uniqueSubUrls.length >= 4) break;
@@ -7864,7 +8658,7 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
         if (subHtml) crawledPages.push(subHref);
         collectContactDetails(subHtml, subHref);
         if (subHtml && /contact|get-in-touch|reach-us|impressum/i.test(subHref)) contactPage ||= subHref;
-        for (const email of extractEmailsFromHtml(subHtml, base.hostname)) {
+        for (const email of extractEmailsFromHtml(subHtml, auditBase.hostname)) {
           emails.add(email);
           emailSources[email] ||= subHref;
         }
@@ -8007,15 +8801,30 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
   let sitemapXmlOk = true;
   const brokenLinks = [];
   const brokenAssets = [];
+  const externalLinksBroken = [];
+  const unreachableLinks = [];
+  const pushUniqueLink = (list, item) => {
+    if (!item?.url) return;
+    if (!list.some(entry => entry.url === item.url)) list.push(item);
+  };
 
   if (homepageHtml) {
     const sampleLinks = [];
+    const sampleExternalLinks = [];
     for (const m of homepageHtml.matchAll(/<a\b[^>]*href=["']([^"'#]+)["']/gi)) {
       try {
-        const u = new URL(m[1], base.href);
-        if (u.hostname === base.hostname && ['http:', 'https:'].includes(u.protocol) && u.href !== base.href && !sampleLinks.includes(u.href)) {
-          sampleLinks.push(u.href);
-          if (sampleLinks.length >= 3) break;
+        const rawHref = decodeHtmlEntities(m[1]).trim();
+        if (/^(?:mailto:|tel:|javascript:|data:)/i.test(rawHref)) continue;
+        const u = new URL(rawHref, auditBase.href);
+        if (!['http:', 'https:'].includes(u.protocol)) continue;
+        if (u.hostname === auditBase.hostname) {
+          if (u.href !== auditBase.href && !sampleLinks.includes(u.href) && sampleLinks.length < 12) {
+            sampleLinks.push(u.href);
+          }
+        } else if (!/(?:facebook|instagram|twitter|x|linkedin|tiktok|youtube|pinterest)\.com/i.test(u.hostname)) {
+          if (!sampleExternalLinks.includes(u.href) && sampleExternalLinks.length < 6) {
+            sampleExternalLinks.push(u.href);
+          }
         }
       } catch {}
     }
@@ -8023,40 +8832,82 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
     for (const m of homepageHtml.matchAll(/<img\b[^>]*src=["']([^"']+)["']/gi)) {
       if (m[1].startsWith('data:')) continue;
       try {
-        const u = new URL(m[1], base.href);
-        if (u.hostname === base.hostname && ['http:', 'https:'].includes(u.protocol) && !sampleAssets.includes(u.href)) {
+        const u = new URL(decodeHtmlEntities(m[1]), auditBase.href);
+        if (u.hostname === auditBase.hostname && ['http:', 'https:'].includes(u.protocol) && !sampleAssets.includes(u.href)) {
           sampleAssets.push(u.href);
-          if (sampleAssets.length >= 3) break;
+          if (sampleAssets.length >= 8) break;
         }
       } catch {}
     }
 
     const [robStatus, siteStatus, ...probeResults] = await Promise.all([
-      probeStatus(new URL('/robots.txt', base.origin).href),
-      probeStatus(new URL('/sitemap.xml', base.origin).href),
+      probeStatus(new URL('/robots.txt', auditBase.origin).href),
+      probeStatus(new URL('/sitemap.xml', auditBase.origin).href),
       ...sampleLinks.map(async u => ({ kind: 'link', url: u, status: await probeStatus(u) })),
+      ...sampleExternalLinks.map(async u => ({ kind: 'external', url: u, status: await probeStatus(u) })),
       ...sampleAssets.map(async u => ({ kind: 'asset', url: u, status: await probeStatus(u) }))
     ]);
     robotsTxtOk = robStatus >= 200 && robStatus < 400;
     sitemapXmlOk = siteStatus >= 200 && siteStatus < 400;
     for (const p of probeResults) {
       if (p.status >= 400) {
-        if (p.kind === 'link') brokenLinks.push({ url: p.url, status: p.status });
-        else brokenAssets.push({ url: p.url, status: p.status });
+        if (p.kind === 'link') pushUniqueLink(brokenLinks, { url: p.url, status: p.status, source: 'homepage_probe' });
+        else if (p.kind === 'external') pushUniqueLink(externalLinksBroken, { url: p.url, status: p.status, source: 'homepage_probe' });
+        else pushUniqueLink(brokenAssets, { url: p.url, status: p.status, source: 'homepage_probe' });
+      } else if (p.status === 0 && (p.kind === 'link' || p.kind === 'external')) {
+        pushUniqueLink(unreachableLinks, { url: p.url, status: 0, source: 'homepage_probe' });
       }
     }
   }
 
+  // Merge dead URLs collected during the Crawlee deep crawl into brokenLinks so they appear in the audit report
+  for (const failedUrl of crawlCheckpoint?.failedUrls || []) {
+    pushUniqueLink(brokenLinks, { url: failedUrl, status: 404, source: 'deep_crawl' });
+  }
+
+  // Optional lightweight external Google Business Profile lookup during deep investigation
+  let externalGbp = null;
+  if (options.checkGoogleProfile && (options.businessName || insights.brandName)) {
+    try {
+      const bizName = options.businessName || insights.brandName;
+      const city = options.lead?.city || '';
+      const gbpQuery = `${bizName} ${city}`.trim();
+      const gbpRes = await fetchExternalResearchSnippets(
+        gbpQuery,
+        [{ querySuffix: 'google maps reviews hours', kind: 'gbp' }],
+        AbortSignal.timeout(4500),
+        true
+      );
+      const mapItem = (gbpRes.items || []).find(it => /google\.[a-z.]+\/maps|maps\.google|g\.page|yelp\.|tripadvisor\./i.test(it.url || ''));
+      const gbpText = (gbpRes.items || []).map(it => `${it.title} ${it.content}`).join(' ');
+      const ratingMatch = gbpText.match(/\b([3-5]\.\d)\s*(?:\/\s*5|stars?|rating)/i);
+      const reviewMatch = gbpText.match(/\b([\d,]{1,6})\s*(?:google\s+)?reviews?\b/i);
+      if (mapItem || ratingMatch || reviewMatch) {
+        externalGbp = {
+          found: Boolean(mapItem),
+          mapsUrl: mapItem?.url && /google\.[a-z.]+\/maps|maps\.google|g\.page/i.test(mapItem.url) ? mapItem.url : '',
+          rating: ratingMatch?.[1] || '',
+          ratingInfo: reviewMatch ? `${reviewMatch[1]} reviews` : '',
+          snippet: String(mapItem?.content || gbpRes.items?.[0]?.content || '').slice(0, 260)
+        };
+      }
+    } catch {}
+  }
+
   const auditReport = analyzePageAudit({
-    url: base.href,
-    status: homepageMeta.status,
-    ttfbMs: homepageMeta.ttfbMs,
-    headers: homepageMeta.headers,
+    url: auditBase.href,
+    status: auditMeta.status,
+    ttfbMs: auditMeta.ttfbMs,
+    headers: auditMeta.headers,
     html: homepageHtml,
     robotsTxtOk,
     sitemapXmlOk,
     brokenLinks,
-    brokenAssets
+    brokenAssets,
+    externalLinksBroken,
+    unreachableLinks,
+    lead: options.lead || {},
+    externalGbp
   });
 
   const mergedTech = [...new Set([...(insights.techStack || []), ...(auditReport.stack?.techStack || [])])];
@@ -8064,7 +8915,7 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
     ? insights.platform
     : (auditReport.stack?.platform || insights.platform);
 
-  const rankedEmails = rankDiscoveredEmails([...emails], channelResolution?.resolvedStandaloneWebsite ? new URL(channelResolution.resolvedStandaloneWebsite).hostname : base.hostname);
+  const rankedEmails = rankDiscoveredEmails([...emails], auditBase.hostname);
   const primaryEmail = rankedEmails[0] || '';
   const mxCheck = primaryEmail ? await verifyEmailDomainMx(primaryEmail) : { validSyntax: false, mxValid: false, mxHost: '' };
   const sigDetails = homepageHtml
@@ -8109,24 +8960,27 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
     ctaButtons: insights.ctaButtons || [],
     blockingScriptUrls: insights.blockingScriptUrls || [],
     serverMeta: {
-      status: homepageMeta.status,
-      ttfbMs: homepageMeta.ttfbMs,
-      serverHeader: homepageMeta.headers?.server || '',
-      cacheControl: homepageMeta.headers?.['cache-control'] || '',
-      hasHsts: Boolean(homepageMeta.headers?.['strict-transport-security']),
-      hasCsp: Boolean(homepageMeta.headers?.['content-security-policy']),
-      hasXFrameOptions: Boolean(homepageMeta.headers?.['x-frame-options']),
+      status: auditMeta.status,
+      ttfbMs: auditMeta.ttfbMs,
+      serverHeader: auditMeta.headers?.server || '',
+      cacheControl: auditMeta.headers?.['cache-control'] || '',
+      hasHsts: Boolean(auditMeta.headers?.['strict-transport-security']),
+      hasCsp: Boolean(auditMeta.headers?.['content-security-policy']),
+      hasXFrameOptions: Boolean(auditMeta.headers?.['x-frame-options']),
       auditedAt: new Date().toISOString()
     },
     crawledPages,
     crawlReport,
     crawlCheckpoint,
-    robotsTxtUrl: new URL('/robots.txt', base.origin).href,
+    robotsTxtUrl: new URL('/robots.txt', auditBase.origin).href,
     robotsTxtOk,
-    sitemapXmlUrl: new URL('/sitemap.xml', base.origin).href,
+    sitemapXmlUrl: new URL('/sitemap.xml', auditBase.origin).href,
     sitemapXmlOk,
     brokenLinks,
     brokenAssets,
+    externalLinksBroken,
+    unreachableLinks,
+    gbpAudit: auditReport.gbpAudit || null,
     emails: rankedEmails,
     emailSources,
     contactPage: contactPage || structuredData.contactPage || '',
@@ -9054,6 +9908,12 @@ export async function handleRequest(req, res) {
       publicSettings.agentConfig = normalizeAgentConfig(publicSettings.agentConfig);
       publicSettings.researchBatches = normalizeResearchBatches(publicSettings.researchBatches);
       const adm = getAdminState();
+      const paystackCfg = getPaystackConfig();
+      const tzHint = url.searchParams.get('tz') || '';
+      const localeHint = url.searchParams.get('locale') || '';
+      const countryHint = url.searchParams.get('country') || '';
+      const detected = detectUserCurrency(req, { country: countryHint, timezone: tzHint, locale: localeHint });
+      const fx = await getLiveUsdExchangeRates().catch(() => getCachedFxSnapshot());
       const userTierKey = activeUser?.tier || 'basic';
       const activeAnnouncements = (adm.announcements || []).filter(a => a.active && (a.targetTier === 'all' || !a.targetTier || a.targetTier === userTierKey));
       return json({
@@ -9061,7 +9921,28 @@ export async function handleRequest(req, res) {
         tiers: Object.values(getEffectiveTierCatalog()),
         billing: {
           checkoutUrls: adm.checkoutUrls || {},
-          acceptPromoCodes: true
+          acceptPromoCodes: true,
+          annualDiscountPct: Math.round(ANNUAL_BILLING_DISCOUNT * 100),
+          paystackEnabled: paystackCfg.enabled,
+          paystackCurrency: detected.currency,
+          detectedCurrency: detected.detectedCurrency,
+          detectedCountry: detected.country,
+          currencySource: detected.source,
+          paystackCurrencyPinned: detected.pinned,
+          paystackNgnRate: Number(fx.rates?.NGN || paystackCfg.ngnRate),
+          fxRates: fx.rates,
+          fxUpdatedAt: fx.updatedAt,
+          fxSource: fx.source,
+          supportedCurrencies: PAYSTACK_SUPPORTED_CURRENCIES.map(code => {
+            const spec = PAYSTACK_CURRENCY_SPECS[code];
+            return {
+              code: spec.code,
+              symbol: spec.symbol,
+              label: spec.label,
+              rate: Number(fx.rates?.[code] ?? spec.fallbackRate ?? 1),
+              decimals: spec.decimals
+            };
+          })
         },
         announcements: activeAnnouncements.slice(0, 5),
         industries: Object.keys(industries),
@@ -10941,6 +11822,373 @@ export async function handleRequest(req, res) {
       }
       return json({ ok: true });
     }
+    if (req.method === 'GET' && path === '/api/billing/rates') {
+      const tzHint = url.searchParams.get('tz') || '';
+      const localeHint = url.searchParams.get('locale') || '';
+      const countryHint = url.searchParams.get('country') || '';
+      const billingCycle = normalizeBillingCycle(url.searchParams.get('cycle') || 'monthly');
+      const explicitCurrency = normalizePaystackCurrency(url.searchParams.get('currency') || '');
+      const detected = detectUserCurrency(req, { country: countryHint, timezone: tzHint, locale: localeHint });
+      const fx = await getLiveUsdExchangeRates().catch(() => getCachedFxSnapshot());
+      const activeCurrency = detected.pinned ? detected.currency : (explicitCurrency || detected.currency);
+      const catalog = getEffectiveTierCatalog();
+      const plans = {};
+      for (const tKey of PAID_TIER_KEYS) {
+        plans[tKey] = computePaystackPlanAmount(tKey, activeCurrency, catalog, fx.rates, billingCycle);
+      }
+      return json({
+        country: detected.country,
+        detectedCurrency: detected.detectedCurrency,
+        currency: activeCurrency,
+        billingCycle,
+        annualDiscountPct: Math.round(ANNUAL_BILLING_DISCOUNT * 100),
+        pinned: detected.pinned,
+        source: detected.source,
+        rates: fx.rates,
+        updatedAt: fx.updatedAt,
+        rateSource: fx.source,
+        currencies: PAYSTACK_SUPPORTED_CURRENCIES.map(code => {
+          const spec = PAYSTACK_CURRENCY_SPECS[code];
+          return {
+            code: spec.code,
+            symbol: spec.symbol,
+            label: spec.label,
+            rate: Number(fx.rates?.[code] ?? spec.fallbackRate ?? 1),
+            decimals: spec.decimals
+          };
+        }),
+        plans
+      });
+    }
+    if (req.method === 'POST' && path === '/api/billing/paystack/initialize') {
+      if (!session.userId) fail(401, 'Sign in to upgrade your plan with Paystack.');
+      const userRecord = await findUserById(session.userId);
+      if (!userRecord || !validEmail(userRecord.email)) fail(404, 'Account not found.');
+
+      const { tier = '', billingCycle = 'monthly', currency = '', timezone = '', locale = '', country = '' } = await readJson(req);
+      const cycle = normalizeBillingCycle(billingCycle);
+      const detected = detectUserCurrency(req, { country, timezone, locale });
+      const fx = await getLiveUsdExchangeRates().catch(() => getCachedFxSnapshot());
+      const targetCurrency = detected.pinned ? detected.currency : (normalizePaystackCurrency(currency) || detected.currency);
+      await loadAdminState();
+      const quote = computePaystackPlanAmount(tier, targetCurrency, getEffectiveTierCatalog(), fx.rates, cycle);
+      if (!quote) fail(400, 'Select a valid paid plan (Silver, Gold, Premium, or Diamond).');
+
+      const s = getAdminState();
+      const paystackCfg = getPaystackConfig();
+      if (!paystackCfg.enabled) {
+        const manualUrl = s.checkoutUrls?.[quote.tier] || '';
+        if (manualUrl && /^https?:\/\//i.test(manualUrl)) {
+          return json({
+            mode: 'redirect_url',
+            authorizationUrl: manualUrl,
+            tier: quote.tier,
+            billingCycle: quote.billingCycle,
+            amountUsd: quote.billingUsd,
+            currency: quote.currency,
+            exchangeRate: quote.exchangeRate
+          });
+        }
+        fail(503, 'Paystack checkout is not configured yet. Add PAYSTACK_SECRET_KEY in server environment variables or set a checkout link in Admin.');
+      }
+
+      const reference = `jh_${quote.tier}_${randomUUID().replace(/-/g, '').slice(0, 14)}`;
+      const callbackUrl = `${reqOrigin}/app?paystack=verify#profile`;
+      const paystackPayload = {
+        email: userRecord.email,
+        amount: String(quote.amountMinor),
+        currency: quote.currency,
+        reference,
+        callback_url: callbackUrl,
+        metadata: {
+          userId: userRecord.id,
+          tier: quote.tier,
+          billingCycle: quote.billingCycle,
+          planLabel: quote.displayLabel,
+          expectedUsd: quote.billingUsd,
+          monthlyUsd: quote.monthlyUsd,
+          exchangeRate: quote.exchangeRate,
+          detectedCurrency: detected.detectedCurrency,
+          cancel_action: `${reqOrigin}/app#profile`
+        }
+      };
+
+      let psRes;
+      let psJson = {};
+      try {
+        psRes = await fetch('https://api.paystack.co/transaction/initialize', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${paystackCfg.secretKey}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(paystackPayload),
+          signal: AbortSignal.timeout(15000)
+        });
+        psJson = await psRes.json().catch(() => ({}));
+      } catch {
+        fail(502, 'Could not reach Paystack to initialize checkout. Please try again.');
+      }
+      if (!psRes.ok || !psJson?.status || !psJson?.data?.authorization_url) {
+        const msg = String(psJson?.message || 'Paystack rejected checkout initialization.');
+        fail(psRes.status >= 400 && psRes.status < 500 ? 400 : 502, msg);
+      }
+
+      s.pendingPaystackRefs[reference] = {
+        userId: userRecord.id,
+        email: userRecord.email,
+        tier: quote.tier,
+        billingCycle: quote.billingCycle,
+        amountMinor: quote.amountMinor,
+        amountUsd: quote.billingUsd,
+        monthlyEquivUsd: quote.effectiveMonthlyUsd,
+        currency: quote.currency,
+        exchangeRate: quote.exchangeRate,
+        detectedCurrency: detected.detectedCurrency,
+        createdAt: new Date().toISOString()
+      };
+      const pendingKeys = Object.keys(s.pendingPaystackRefs);
+      if (pendingKeys.length > 250) {
+        for (const oldKey of pendingKeys.slice(0, pendingKeys.length - 250)) {
+          delete s.pendingPaystackRefs[oldKey];
+        }
+      }
+      s.upgradeIntents.unshift({
+        id: randomUUID(),
+        userId: userRecord.id,
+        email: userRecord.email,
+        name: userRecord.name || '',
+        currentTier: normalizeTierKey(userRecord.tier, userRecord.email),
+        targetTier: quote.tier,
+        featureTitle: `Paystack ${quote.billingCycle === 'annual' ? 'Annual (20% off)' : 'Monthly'} (${quote.currency} @ ${quote.exchangeRate})`,
+        time: new Date().toISOString()
+      });
+      if (s.upgradeIntents.length > 100) s.upgradeIntents.length = 100;
+      recordPlatformTelemetry('upgradeClicks', 1, {
+        actor: userRecord.email,
+        eventSummary: `${userRecord.email} started Paystack ${quote.billingCycle} checkout for ${quote.displayLabel} (${quote.currency})`
+      });
+      logPaystackEvent({
+        kind: 'checkout_init',
+        event: 'transaction.initialize',
+        status: 'pending',
+        reference: psJson.data.reference || reference,
+        email: userRecord.email,
+        userId: userRecord.id,
+        tier: quote.tier,
+        billingCycle: quote.billingCycle,
+        amountUsd: quote.billingUsd,
+        amountMinor: quote.amountMinor,
+        currency: quote.currency,
+        exchangeRate: quote.exchangeRate,
+        source: 'user_checkout',
+        message: `Initialized Paystack ${quote.billingCycle} checkout for ${quote.displayLabel} (${quote.currency})`
+      });
+      await saveAdminState(true);
+
+      return json({
+        mode: 'paystack',
+        authorizationUrl: psJson.data.authorization_url,
+        accessCode: psJson.data.access_code || '',
+        reference: psJson.data.reference || reference,
+        tier: quote.tier,
+        billingCycle: quote.billingCycle,
+        currency: quote.currency,
+        exchangeRate: quote.exchangeRate,
+        amountUsd: quote.billingUsd,
+        monthlyUsd: quote.monthlyUsd,
+        effectiveMonthlyUsd: quote.effectiveMonthlyUsd,
+        amountMinor: quote.amountMinor
+      });
+    }
+    if (req.method === 'POST' && path === '/api/billing/paystack/verify') {
+      if (!session.userId) fail(401, 'Sign in to verify your Paystack payment.');
+      const { reference = '' } = await readJson(req);
+      const cleanRef = String(reference || '').trim();
+      if (!/^[A-Za-z0-9._-]{6,100}$/.test(cleanRef)) {
+        fail(400, 'Invalid Paystack transaction reference.');
+      }
+
+      const userRecord = await findUserById(session.userId);
+      if (!userRecord) fail(404, 'Account not found.');
+
+      await loadAdminState();
+      const s = getAdminState();
+      const existingTx = s.transactions.find(t => t.reference === cleanRef && t.kind === 'payment');
+      if (existingTx) {
+        if (existingTx.userId && existingTx.userId !== userRecord.id) {
+          fail(403, 'This payment reference belongs to another account.');
+        }
+        const usage = getUserQuotaStatus(userRecord);
+        const updatedUser = {
+          id: userRecord.id,
+          email: userRecord.email,
+          name: userRecord.name || '',
+          tier: usage.tier,
+          isAdmin: isAdminUser(userRecord.email),
+          createdAt: userRecord.created_at || null,
+          usage
+        };
+        session.user = updatedUser;
+        syncActiveSessionsForUser(userRecord, usage);
+        writeUserCookie(updatedUser);
+        return json({
+          ok: true,
+          alreadyVerified: true,
+          user: updatedUser,
+          tier: usage.tier,
+          reference: cleanRef,
+          quotas: usage,
+          tierDetails: getEffectiveTierCatalog()[usage.tier] || null,
+          transaction: {
+            reference: existingTx.reference,
+            amountUsd: existingTx.amountUsd,
+            billingCycle: existingTx.billingCycle || 'monthly',
+            currency: existingTx.currency,
+            provider: existingTx.provider,
+            time: existingTx.time
+          }
+        });
+      }
+
+      const paystackCfg = getPaystackConfig();
+      if (!paystackCfg.enabled) {
+        fail(503, 'Paystack verification is unavailable until PAYSTACK_SECRET_KEY is configured.');
+      }
+
+      let verifyRes;
+      let verifyJson = {};
+      try {
+        verifyRes = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(cleanRef)}`, {
+          headers: { Authorization: `Bearer ${paystackCfg.secretKey}` },
+          signal: AbortSignal.timeout(15000)
+        });
+        verifyJson = await verifyRes.json().catch(() => ({}));
+      } catch {
+        fail(502, 'Could not reach Paystack to verify this transaction.');
+      }
+
+      const psData = verifyJson?.data;
+      if (!verifyRes.ok || !verifyJson?.status || !psData || psData.status !== 'success') {
+        fail(400, String(verifyJson?.message || `Payment status is ${psData?.status || 'unverified'}.`));
+      }
+
+      const pending = s.pendingPaystackRefs?.[cleanRef] || null;
+      const metaUserId = String(psData.metadata?.userId || pending?.userId || '').trim();
+      const paidEmail = String(psData.customer?.email || pending?.email || '').trim().toLowerCase();
+      if (metaUserId && metaUserId !== userRecord.id) {
+        fail(403, 'Payment ownership check failed for this reference.');
+      }
+      if (!metaUserId && paidEmail && paidEmail !== String(userRecord.email || '').trim().toLowerCase()) {
+        fail(403, 'Payment email does not match the signed-in account.');
+      }
+
+      const resolvedTier = normalizeTierKey(psData.metadata?.tier || pending?.tier || '');
+      if (!PAID_TIER_KEYS.includes(resolvedTier)) {
+        fail(400, 'Verified payment did not include a recognized paid plan tier.');
+      }
+      const billingCycle = normalizeBillingCycle(psData.metadata?.billingCycle || pending?.billingCycle || 'monthly');
+      const verifiedCurrency = normalizePaystackCurrency(psData.currency || pending?.currency || 'USD') || 'USD';
+      const fx = await getLiveUsdExchangeRates().catch(() => getCachedFxSnapshot());
+      const ratesForCheck = pending?.exchangeRate && verifiedCurrency === pending?.currency
+        ? { ...fx.rates, [verifiedCurrency]: pending.exchangeRate }
+        : fx.rates;
+      const expectedQuote = computePaystackPlanAmount(resolvedTier, verifiedCurrency, getEffectiveTierCatalog(), ratesForCheck, billingCycle);
+      const paidMinor = Number(psData.amount || 0);
+      if (!expectedQuote || !Number.isFinite(paidMinor) || paidMinor < Math.floor(expectedQuote.amountMinor * 0.96)) {
+        fail(400, 'Verified payment amount is lower than the selected plan price.');
+      }
+
+      const amountUsd = inferUsdFromPaystackPayment(paidMinor, verifiedCurrency, pending, ratesForCheck);
+      const mrrUsd = expectedQuote.effectiveMonthlyUsd || (billingCycle === 'annual' ? Math.round((amountUsd / 12) * 100) / 100 : amountUsd);
+
+      await updateUserRecordById(userRecord.id, { tier: resolvedTier });
+      userRecord.tier = resolvedTier;
+      s.userMeta[userRecord.id] = {
+        ...(s.userMeta[userRecord.id] || {}),
+        status: 'active',
+        billingType: 'paid',
+        billingCycle,
+        subscriptionStatus: 'active',
+        trialEndsAt: null,
+        monthlyPricePaid: mrrUsd,
+        paystackSubscriptionCode: psData.subscription?.subscription_code || psData.plan_object?.plan_code || s.userMeta[userRecord.id]?.paystackSubscriptionCode || null,
+        paystackCustomerCode: psData.customer?.customer_code || s.userMeta[userRecord.id]?.paystackCustomerCode || null,
+        lastPaymentRef: cleanRef,
+        lastVerifiedAt: new Date().toISOString()
+      };
+      delete s.pendingPaystackRefs[cleanRef];
+
+      const verifiedTx = {
+        id: randomUUID(),
+        userId: userRecord.id,
+        email: userRecord.email,
+        tier: resolvedTier,
+        billingCycle,
+        amountUsd: expectedQuote.billingUsd || amountUsd,
+        currency: verifiedCurrency,
+        provider: 'Paystack',
+        reference: cleanRef,
+        kind: 'payment',
+        time: new Date().toISOString()
+      };
+      s.transactions.unshift(verifiedTx);
+      if (s.transactions.length > 500) s.transactions.length = 500;
+      logPaystackEvent({
+        kind: 'checkout_verify',
+        event: 'charge.success',
+        status: 'success',
+        reference: cleanRef,
+        email: userRecord.email,
+        userId: userRecord.id,
+        tier: resolvedTier,
+        billingCycle,
+        amountUsd: verifiedTx.amountUsd,
+        amountMinor: paidMinor,
+        currency: verifiedCurrency,
+        exchangeRate: expectedQuote.exchangeRate,
+        subscriptionCode: s.userMeta[userRecord.id].paystackSubscriptionCode,
+        customerCode: s.userMeta[userRecord.id].paystackCustomerCode,
+        source: 'paystack_callback',
+        message: `Verified Paystack checkout (${resolvedTier.toUpperCase()} · ${billingCycle})`
+      });
+      recordPlatformTelemetry('revenueUsd', verifiedTx.amountUsd, {
+        actor: userRecord.email,
+        eventSummary: `Paystack verified: $${verifiedTx.amountUsd} (${resolvedTier.toUpperCase()} · ${billingCycle}) for ${userRecord.email}`
+      });
+      await saveAdminState(true);
+
+      const usage = getUserQuotaStatus(userRecord);
+      const updatedUser = {
+        id: userRecord.id,
+        email: userRecord.email,
+        name: userRecord.name || '',
+        tier: usage.tier,
+        isAdmin: isAdminUser(userRecord.email),
+        createdAt: userRecord.created_at || null,
+        usage
+      };
+      session.user = updatedUser;
+      syncActiveSessionsForUser(userRecord, usage);
+      writeUserCookie(updatedUser);
+      return json({
+        ok: true,
+        alreadyVerified: false,
+        user: updatedUser,
+        tier: resolvedTier,
+        reference: cleanRef,
+        quotas: usage,
+        tierDetails: getEffectiveTierCatalog()[resolvedTier] || null,
+        transaction: {
+          reference: verifiedTx.reference,
+          amountUsd: verifiedTx.amountUsd,
+          currency: verifiedTx.currency,
+          amountPaidMajor: Math.round(paidMinor) / 100,
+          provider: verifiedTx.provider,
+          time: verifiedTx.time
+        }
+      });
+    }
     if (req.method === 'POST' && path === '/api/billing/redeem') {
       if (!session.userId) fail(401, 'Sign in to redeem a promo code.');
       const { code = '' } = await readJson(req);
@@ -10993,83 +12241,16 @@ export async function handleRequest(req, res) {
       writeUserCookie(updatedUser);
       return json({ ok: true, user: updatedUser, durationDays, trialEndsAt });
     }
-    if (req.method === 'POST' && path === '/api/webhooks/billing') {
+    if (req.method === 'POST' && (path === '/api/webhooks/billing' || path === '/api/webhooks/paystack')) {
       const rawChunks = [];
       for await (const chunk of req) rawChunks.push(chunk);
       const rawBody = Buffer.concat(rawChunks).toString('utf8');
-      const secret = (process.env.BILLING_WEBHOOK_SECRET || '').trim();
-      if (secret) {
-        const paystackSig = req.headers['x-paystack-signature'];
-        const customSig = req.headers['x-webhook-secret'];
-        const hmacHex = createHmac('sha512', secret).update(rawBody).digest('hex');
-        const hmac256 = createHmac('sha256', secret).update(rawBody).digest('hex');
-        const stripeSig = String(req.headers['stripe-signature'] || '');
-        const validPaystack = typeof paystackSig === 'string' && paystackSig === hmacHex;
-        const validCustom = typeof customSig === 'string' && customSig === secret;
-        const validStripe = stripeSig.includes(hmac256);
-        if (!validPaystack && !validCustom && !validStripe) {
-          fail(401, 'Invalid billing webhook signature.');
-        }
+      try {
+        const result = await processBillingWebhookEvent({ rawBody, headers: req.headers, path });
+        return json(result);
+      } catch (err) {
+        fail(err?.statusCode || 400, err?.message || 'Webhook processing error.');
       }
-      let body = {};
-      try { body = JSON.parse(rawBody || '{}'); } catch { fail(400, 'Invalid JSON webhook payload.'); }
-
-      // Normalize Stripe (checkout.session.completed / invoice.paid), Paystack (charge.success), or Flutterwave
-      const eventType = String(body.type || body.event || 'payment.succeeded');
-      const dataObj = body.data?.object || body.data || body;
-      const customerEmail = String(
-        dataObj.customer_details?.email ||
-        dataObj.customer_email ||
-        dataObj.customer?.email ||
-        body.email ||
-        ''
-      ).trim().toLowerCase();
-      const rawAmount = Number(dataObj.amount_total ?? dataObj.amount_paid ?? dataObj.amount ?? body.amountUsd ?? 0);
-      const currency = String(dataObj.currency || body.currency || 'USD').toUpperCase();
-      const isMinorUnit = Boolean(body.type || body.event === 'charge.success');
-      const amountUsd = currency === 'NGN'
-        ? Math.round(((isMinorUnit ? rawAmount / 100 : rawAmount) / 1600) * 100) / 100
-        : (isMinorUnit && rawAmount >= 100 ? Math.round((rawAmount / 100) * 100) / 100 : rawAmount);
-
-      let tierKey = normalizeTierKey(
-        dataObj.metadata?.tier || body.tier ||
-        (amountUsd >= 400 ? 'diamond' : amountUsd >= 150 ? 'premium' : amountUsd >= 60 ? 'gold' : amountUsd >= 20 ? 'silver' : 'silver')
-      );
-      if (tierKey === 'basic') tierKey = 'silver';
-
-      await loadAdminState();
-      const s = getAdminState();
-      let matchedUser = customerEmail ? await findUserByEmail(customerEmail) : null;
-      if (matchedUser) {
-        await updateUserRecordById(matchedUser.id, { tier: tierKey });
-        s.userMeta[matchedUser.id] = {
-          ...(s.userMeta[matchedUser.id] || {}),
-          status: 'active',
-          billingType: 'paid',
-          trialEndsAt: null,
-          monthlyPricePaid: amountUsd || DEFAULT_TIER_MONTHLY_USD[tierKey]
-        };
-      }
-      const tx = {
-        id: randomUUID(),
-        userId: matchedUser?.id || null,
-        email: customerEmail || 'unknown',
-        tier: tierKey,
-        amountUsd: amountUsd || DEFAULT_TIER_MONTHLY_USD[tierKey],
-        currency,
-        provider: body.event === 'charge.success' ? 'Paystack' : (body.type ? 'Stripe' : (body.provider || 'Webhook')),
-        reference: String(dataObj.reference || dataObj.id || randomUUID().slice(0, 12)),
-        kind: /refund/i.test(eventType) ? 'refund' : 'payment',
-        time: new Date().toISOString()
-      };
-      s.transactions.unshift(tx);
-      if (s.transactions.length > 500) s.transactions.length = 500;
-      recordPlatformTelemetry('revenueUsd', tx.kind === 'refund' ? -tx.amountUsd : tx.amountUsd, {
-        actor: tx.email,
-        eventSummary: `${tx.provider} ${tx.kind}: $${tx.amountUsd} (${tierKey.toUpperCase()}) for ${tx.email}`
-      });
-      await saveAdminState(true);
-      return json({ received: true, upgradedUser: Boolean(matchedUser), tier: tierKey });
     }
     if (req.method === 'GET' && path === '/api/admin/overview') {
       await requireAdmin(session);
@@ -11149,23 +12330,65 @@ export async function handleRequest(req, res) {
         trialEndsAt = null;
       }
 
+      const nextCycle = body.billingCycle !== undefined ? normalizeBillingCycle(body.billingCycle) : prevMeta.billingCycle;
+      const validSubStates = ['active', 'trialing', 'past_due', 'payment_failed', 'not_renewing', 'disabled', 'manual_override'];
+      const nextSubStatus = validSubStates.includes(body.subscriptionStatus)
+        ? body.subscriptionStatus
+        : (billingType === 'paid' && !prevMeta.subscriptionStatus ? 'active' : prevMeta.subscriptionStatus);
+      const nextPrice = body.monthlyPricePaid !== undefined && body.monthlyPricePaid !== '' ? Math.max(0, Number(body.monthlyPricePaid) || 0) : prevMeta.monthlyPricePaid;
+      const overrideReason = body.overrideReason !== undefined ? String(body.overrideReason || '').trim().slice(0, 240) : prevMeta.overrideReason;
+      const effectiveTier = dbPatch.tier || target.tier;
+      const isPlanOrBillingOverride = Boolean(
+        (nextTier && nextTier !== target.tier) ||
+        billingType !== prevMeta.billingType ||
+        nextCycle !== prevMeta.billingCycle ||
+        nextSubStatus !== prevMeta.subscriptionStatus ||
+        (body.monthlyPricePaid !== undefined && body.monthlyPricePaid !== '' && nextPrice !== prevMeta.monthlyPricePaid) ||
+        body.bonusSearches !== undefined ||
+        body.bonusResults !== undefined ||
+        body.bonusEmails !== undefined ||
+        overrideReason
+      );
+
       s.userMeta[target.id] = {
+        ...prevMeta,
         status: isPrimarySuper ? 'active' : (body.status === 'suspended' ? 'suspended' : (body.status === 'active' ? 'active' : prevMeta.status)),
         billingType,
+        billingCycle: nextCycle,
+        subscriptionStatus: nextSubStatus,
+        paystackSubscriptionCode: body.paystackSubscriptionCode !== undefined ? (String(body.paystackSubscriptionCode || '').trim().slice(0, 80) || null) : prevMeta.paystackSubscriptionCode,
+        paystackCustomerCode: body.paystackCustomerCode !== undefined ? (String(body.paystackCustomerCode || '').trim().slice(0, 80) || null) : prevMeta.paystackCustomerCode,
         trialEndsAt,
         bonusSearches: body.bonusSearches !== undefined ? Math.max(0, Number(body.bonusSearches) || 0) : prevMeta.bonusSearches,
         bonusResults: body.bonusResults !== undefined ? Math.max(0, Number(body.bonusResults) || 0) : prevMeta.bonusResults,
         bonusEmails: body.bonusEmails !== undefined ? Math.max(0, Number(body.bonusEmails) || 0) : prevMeta.bonusEmails,
-        monthlyPricePaid: body.monthlyPricePaid !== undefined && body.monthlyPricePaid !== '' ? Math.max(0, Number(body.monthlyPricePaid) || 0) : prevMeta.monthlyPricePaid,
+        monthlyPricePaid: nextPrice,
+        manualOverrideAt: isPlanOrBillingOverride ? new Date().toISOString() : prevMeta.manualOverrideAt,
+        manualOverrideBy: isPlanOrBillingOverride ? adminRecord.email : prevMeta.manualOverrideBy,
+        overrideReason: overrideReason || prevMeta.overrideReason,
         notes: body.notes !== undefined ? String(body.notes || '').slice(0, 500) : prevMeta.notes
       };
 
-      logAdminAudit(
-        adminRecord.email,
-        'user_update',
-        target.email,
-        `Tier=${dbPatch.tier || target.tier}, Billing=${billingType}, Status=${s.userMeta[target.id].status}${body.newPassword ? ', Password reset' : ''}`
-      );
+      const auditSummary = `Tier=${effectiveTier}, Billing=${billingType} (${nextCycle}), SubState=${nextSubStatus || 'none'}, Status=${s.userMeta[target.id].status}${overrideReason ? `, Reason=${overrideReason}` : ''}${body.newPassword ? ', Password reset' : ''}`;
+      logAdminAudit(adminRecord.email, 'user_update', target.email, auditSummary);
+      if (isPlanOrBillingOverride) {
+        logPaystackEvent({
+          kind: 'manual_override',
+          event: 'admin.plan_override',
+          status: nextSubStatus || 'override',
+          reference: prevMeta.lastPaymentRef || 'MANUAL_OVERRIDE',
+          email: target.email,
+          userId: target.id,
+          tier: effectiveTier,
+          billingCycle: nextCycle,
+          amountUsd: nextPrice || 0,
+          currency: 'USD',
+          subscriptionCode: s.userMeta[target.id].paystackSubscriptionCode,
+          customerCode: s.userMeta[target.id].paystackCustomerCode,
+          source: adminRecord.email,
+          message: overrideReason || `Manual plan/quota override: ${effectiveTier.toUpperCase()} (${billingType} · ${nextCycle})`
+        });
+      }
       await saveAdminState(true);
       return json({ ok: true });
     }
@@ -11256,6 +12479,21 @@ export async function handleRequest(req, res) {
         time: new Date().toISOString()
       };
       s.transactions.unshift(tx);
+      if (s.transactions.length > 500) s.transactions.length = 500;
+      logPaystackEvent({
+        kind: kind === 'refund' ? 'manual_refund' : 'manual_payment',
+        event: kind === 'refund' ? 'admin.refund' : 'admin.manual_payment',
+        status: kind === 'refund' ? 'refunded' : 'success',
+        reference,
+        email,
+        userId: matchedUser?.id || null,
+        tier,
+        billingCycle: normalizeBillingCycle(body.billingCycle || 'monthly'),
+        amountUsd,
+        currency: 'USD',
+        source: adminRecord.email,
+        message: `${provider} manual ${kind}: $${amountUsd} (${tier.toUpperCase()})`
+      });
       recordPlatformTelemetry('revenueUsd', kind === 'refund' ? -amountUsd : amountUsd, {
         actor: email,
         eventSummary: `Admin recorded ${kind}: $${amountUsd} (${tier.toUpperCase()}) for ${email}`
@@ -11264,11 +12502,173 @@ export async function handleRequest(req, res) {
       await saveAdminState(true);
       return json({ ok: true, transaction: tx, matchedUser: Boolean(matchedUser) });
     }
+    if (req.method === 'POST' && path === '/api/admin/billing/verify-paystack') {
+      const adminRecord = await requireAdmin(session);
+      const body = await readJson(req);
+      const cleanRef = String(body.reference || '').trim();
+      if (!/^[A-Za-z0-9._-]{6,100}$/.test(cleanRef)) {
+        fail(400, 'Enter a valid Paystack transaction reference.');
+      }
+      const paystackCfg = getPaystackConfig();
+      if (!paystackCfg.enabled) {
+        fail(503, 'PAYSTACK_SECRET_KEY is not configured in server environment variables.');
+      }
+
+      await loadAdminState();
+      const s = getAdminState();
+      const existingTx = s.transactions.find(t => t.reference === cleanRef && t.kind === 'payment');
+      if (existingTx) {
+        return json({ ok: true, alreadyVerified: true, transaction: existingTx, tier: existingTx.tier });
+      }
+
+      let verifyRes;
+      let verifyJson = {};
+      try {
+        verifyRes = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(cleanRef)}`, {
+          headers: { Authorization: `Bearer ${paystackCfg.secretKey}` },
+          signal: AbortSignal.timeout(15000)
+        });
+        verifyJson = await verifyRes.json().catch(() => ({}));
+      } catch {
+        fail(502, 'Could not reach Paystack to verify this reference.');
+      }
+      const psData = verifyJson?.data;
+      if (!verifyRes.ok || !verifyJson?.status || !psData || psData.status !== 'success') {
+        fail(400, String(verifyJson?.message || `Paystack returned status "${psData?.status || 'unverified'}".`));
+      }
+
+      const pending = s.pendingPaystackRefs?.[cleanRef] || null;
+      const metaUserId = String(psData.metadata?.userId || pending?.userId || '').trim();
+      const customerEmail = String(psData.customer?.email || pending?.email || '').trim().toLowerCase();
+      let matchedUser = metaUserId ? await findUserById(metaUserId) : null;
+      if (!matchedUser && customerEmail) matchedUser = await findUserByEmail(customerEmail);
+
+      const verifiedCurrency = normalizePaystackCurrency(psData.currency || pending?.currency || 'USD') || 'USD';
+      const paidMinor = Number(psData.amount || 0);
+      const fx = await getLiveUsdExchangeRates().catch(() => getCachedFxSnapshot());
+      const ratesForCheck = pending?.exchangeRate && verifiedCurrency === pending?.currency
+        ? { ...fx.rates, [verifiedCurrency]: pending.exchangeRate }
+        : fx.rates;
+      const inferredUsd = inferUsdFromPaystackPayment(paidMinor, verifiedCurrency, pending, ratesForCheck);
+
+      const billingCycle = normalizeBillingCycle(psData.metadata?.billingCycle || pending?.billingCycle || 'monthly');
+      const resolvedTier = normalizeTierKey(
+        psData.metadata?.tier || pending?.tier ||
+        ((billingCycle === 'annual' ? inferredUsd / (12 * (1 - ANNUAL_BILLING_DISCOUNT)) : inferredUsd) >= 490 ? 'diamond'
+          : (billingCycle === 'annual' ? inferredUsd / (12 * (1 - ANNUAL_BILLING_DISCOUNT)) : inferredUsd) >= 190 ? 'premium'
+          : (billingCycle === 'annual' ? inferredUsd / (12 * (1 - ANNUAL_BILLING_DISCOUNT)) : inferredUsd) >= 75 ? 'gold'
+          : (billingCycle === 'annual' ? inferredUsd / (12 * (1 - ANNUAL_BILLING_DISCOUNT)) : inferredUsd) >= 25 ? 'silver' : '')
+      );
+      if (!PAID_TIER_KEYS.includes(resolvedTier)) {
+        fail(400, 'Could not map this Paystack payment to a paid plan tier.');
+      }
+      const expectedQuote = computePaystackPlanAmount(resolvedTier, verifiedCurrency, getEffectiveTierCatalog(), ratesForCheck, billingCycle);
+      if (!expectedQuote || !Number.isFinite(paidMinor) || paidMinor < Math.floor(expectedQuote.amountMinor * 0.96)) {
+        fail(400, 'Paystack payment amount is lower than the expected plan price.');
+      }
+
+      if (matchedUser) {
+        await updateUserRecordById(matchedUser.id, { tier: resolvedTier });
+        s.userMeta[matchedUser.id] = {
+          ...(s.userMeta[matchedUser.id] || {}),
+          status: 'active',
+          billingType: 'paid',
+          billingCycle,
+          subscriptionStatus: 'active',
+          trialEndsAt: null,
+          monthlyPricePaid: expectedQuote.effectiveMonthlyUsd || inferredUsd,
+          paystackSubscriptionCode: psData.subscription?.subscription_code || psData.plan_object?.plan_code || s.userMeta[matchedUser.id]?.paystackSubscriptionCode || null,
+          paystackCustomerCode: psData.customer?.customer_code || s.userMeta[matchedUser.id]?.paystackCustomerCode || null,
+          lastPaymentRef: cleanRef,
+          lastVerifiedAt: new Date().toISOString()
+        };
+      }
+      if (pending) delete s.pendingPaystackRefs[cleanRef];
+
+      const tx = {
+        id: randomUUID(),
+        userId: matchedUser?.id || null,
+        email: customerEmail || matchedUser?.email || 'unknown',
+        tier: resolvedTier,
+        billingCycle,
+        amountUsd: expectedQuote.billingUsd || inferredUsd,
+        currency: verifiedCurrency,
+        provider: 'Paystack (Admin Reconciled)',
+        reference: cleanRef,
+        kind: 'payment',
+        time: new Date().toISOString()
+      };
+      s.transactions.unshift(tx);
+      if (s.transactions.length > 500) s.transactions.length = 500;
+      logPaystackEvent({
+        kind: 'admin_verify',
+        event: 'transaction.verify',
+        status: 'success',
+        reference: cleanRef,
+        email: tx.email,
+        userId: matchedUser?.id || null,
+        tier: resolvedTier,
+        billingCycle,
+        amountUsd: tx.amountUsd,
+        amountMinor: paidMinor,
+        currency: verifiedCurrency,
+        exchangeRate: expectedQuote.exchangeRate,
+        subscriptionCode: psData.subscription?.subscription_code || null,
+        customerCode: psData.customer?.customer_code || null,
+        source: adminRecord.email,
+        message: `Admin verified Paystack reference (${resolvedTier.toUpperCase()} · ${billingCycle})`
+      });
+      recordPlatformTelemetry('revenueUsd', tx.amountUsd, {
+        actor: tx.email,
+        eventSummary: `Paystack reconciled: $${tx.amountUsd} (${resolvedTier.toUpperCase()} · ${billingCycle}) for ${tx.email}`
+      });
+      logAdminAudit(adminRecord.email, 'verify_paystack', tx.email, `Verified ${cleanRef} -> ${resolvedTier.toUpperCase()} (${billingCycle} · $${tx.amountUsd})`);
+      await saveAdminState(true);
+      return json({ ok: true, transaction: tx, matchedUser: Boolean(matchedUser), tier: resolvedTier });
+    }
+    if (req.method === 'POST' && path === '/api/admin/billing/dismiss-pending') {
+      const adminRecord = await requireAdmin(session);
+      const body = await readJson(req);
+      await loadAdminState();
+      const s = getAdminState();
+      if (body.clearAll) {
+        const count = Object.keys(s.pendingPaystackRefs || {}).length;
+        s.pendingPaystackRefs = {};
+        logAdminAudit(adminRecord.email, 'clear_pending_paystack', '', `Dismissed ${count} pending Paystack checkout refs`);
+      } else {
+        const ref = String(body.reference || '').trim();
+        if (!ref) fail(400, 'Specify a pending reference to dismiss.');
+        delete s.pendingPaystackRefs[ref];
+        logAdminAudit(adminRecord.email, 'dismiss_pending_paystack', '', `Dismissed pending ref ${ref}`);
+      }
+      await saveAdminState(true);
+      return json({ ok: true, pendingCount: Object.keys(s.pendingPaystackRefs || {}).length });
+    }
+    if (req.method === 'POST' && path === '/api/admin/billing/refresh-fx') {
+      const adminRecord = await requireAdmin(session);
+      const fx = await getLiveUsdExchangeRates({ forceRefresh: true });
+      logAdminAudit(adminRecord.email, 'refresh_fx_rates', '', `Refreshed live FX rates (${fx.source})`);
+      await saveAdminState(true);
+      return json({ ok: true, fx });
+    }
+    if (req.method === 'POST' && path === '/api/admin/billing/clear-intents') {
+      const adminRecord = await requireAdmin(session);
+      await loadAdminState();
+      const s = getAdminState();
+      const prevCount = s.upgradeIntents.length;
+      s.upgradeIntents = [];
+      logAdminAudit(adminRecord.email, 'clear_upgrade_intents', '', `Cleared ${prevCount} upgrade intent entries`);
+      await saveAdminState(true);
+      return json({ ok: true });
+    }
     if (req.method === 'POST' && path === '/api/admin/billing/config') {
       const adminRecord = await requireAdmin(session);
       const body = await readJson(req);
       const s = getAdminState();
 
+      if (body.resetTierOverrides) {
+        s.tierOverrides = {};
+      }
       if (body.checkoutUrls && typeof body.checkoutUrls === 'object') {
         for (const k of ['silver', 'gold', 'premium', 'diamond']) {
           if (body.checkoutUrls[k] !== undefined) {
@@ -11287,6 +12687,7 @@ export async function handleRequest(req, res) {
             ...(ov.dailySearchLimit !== undefined ? { dailySearchLimit: ov.dailySearchLimit === null || ov.dailySearchLimit === '' ? null : Math.max(0, Number(ov.dailySearchLimit)) } : {}),
             ...(ov.dailyResultLimit !== undefined ? { dailyResultLimit: ov.dailyResultLimit === null || ov.dailyResultLimit === '' ? null : Math.max(0, Number(ov.dailyResultLimit)) } : {}),
             ...(ov.dailyEmailLimit !== undefined ? { dailyEmailLimit: ov.dailyEmailLimit === null || ov.dailyEmailLimit === '' ? null : Math.max(0, Number(ov.dailyEmailLimit)) } : {}),
+            ...(ov.dailyAdvancedSearchLimit !== undefined ? { dailyAdvancedSearchLimit: ov.dailyAdvancedSearchLimit === null || ov.dailyAdvancedSearchLimit === '' ? null : Math.max(0, Number(ov.dailyAdvancedSearchLimit)) } : {}),
             ...(ov.maxBroadcastRecipients !== undefined ? { maxBroadcastRecipients: ov.maxBroadcastRecipients === null || ov.maxBroadcastRecipients === '' ? null : Math.max(0, Math.min(1000, Number(ov.maxBroadcastRecipients) || 0)) } : {}),
             ...(ov.maxSearchPages !== undefined ? { maxSearchPages: Math.max(1, Math.min(30, Number(ov.maxSearchPages) || 8)) } : {})
           };
@@ -11316,7 +12717,7 @@ export async function handleRequest(req, res) {
         const found = s.promoCodes.find(p => String(p.code || '').toUpperCase() === tog);
         if (found) found.active = !found.active;
       }
-      logAdminAudit(adminRecord.email, 'billing_config', '', 'Updated monetization checkout links, tier limits, or promo codes');
+      logAdminAudit(adminRecord.email, 'billing_config', '', body.resetTierOverrides ? 'Reset tier overrides to defaults' : 'Updated monetization checkout links, tier limits, or promo codes');
       await saveAdminState(true);
       return json({ ok: true, checkoutUrls: s.checkoutUrls, promoCodes: s.promoCodes, tierCatalog: Object.values(getEffectiveTierCatalog()) });
     }
@@ -11345,6 +12746,13 @@ export async function handleRequest(req, res) {
           createdAt: new Date().toISOString()
         });
         logAdminAudit(adminRecord.email, 'publish_announcement', '', `Published "${title}" to ${body.addAnnouncement.targetTier || 'all'}`);
+      }
+      if (body.toggleAnnouncementId) {
+        const targetAnn = s.announcements.find(a => a.id === body.toggleAnnouncementId);
+        if (targetAnn) {
+          targetAnn.active = !targetAnn.active;
+          logAdminAudit(adminRecord.email, 'toggle_announcement', '', `${targetAnn.active ? 'Resumed' : 'Paused'} "${targetAnn.title}"`);
+        }
       }
       if (body.deleteAnnouncementId) {
         s.announcements = s.announcements.filter(a => a.id !== body.deleteAnnouncementId);

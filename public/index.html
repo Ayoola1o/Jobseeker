@@ -14,6 +14,17 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/site.css">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('jh_theme');
+        var theme = (saved === 'dark' || saved === 'light')
+          ? saved
+          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+      } catch {}
+    })();
+  </script>
 </head>
 <body>
   <a href="#main" class="skip-link">Skip to content</a>
@@ -28,23 +39,31 @@
       <nav class="site-nav" aria-label="Primary">
         <a href="#capabilities">Features</a>
         <a href="#workflow">Workflow</a>
+        <a href="#pricing">Pricing</a>
         <a href="#faq">FAQ</a>
         <a href="/privacy">Privacy</a>
-        <a href="/terms">Terms</a>
       </nav>
 
-      <div class="site-header-cta">
-        <a href="/app?mode=login" class="btn btn-primary btn-sm">Log In / Sign Up</a>
-      </div>
+      <div class="site-header-actions">
+        <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Switch to dark mode" aria-pressed="false" title="Toggle dark mode">
+          <svg class="theme-icon-moon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          <svg class="theme-icon-sun" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+        </button>
 
-      <button type="button" class="menu-toggle" id="menu-toggle" aria-expanded="false" aria-controls="mobile-menu" aria-label="Toggle navigation menu">
-        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/></svg>
-      </button>
+        <div class="site-header-cta">
+          <a href="/app?mode=login" class="btn btn-primary btn-sm">Log In / Sign Up</a>
+        </div>
+
+        <button type="button" class="menu-toggle" id="menu-toggle" aria-expanded="false" aria-controls="mobile-menu" aria-label="Toggle navigation menu">
+          <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/></svg>
+        </button>
+      </div>
     </div>
 
     <div class="mobile-menu" id="mobile-menu">
       <a href="#capabilities">Features</a>
       <a href="#workflow">Workflow</a>
+      <a href="#pricing">Pricing</a>
       <a href="#testimonials">Testimonials</a>
       <a href="#faq">FAQ</a>
       <a href="/privacy">Privacy Policy</a>
@@ -78,6 +97,53 @@
 
         <div class="hero-media">
           <img src="/assets/images/landing-hero.jpg" alt="Modern sunlit workspace with a laptop ready for business research and outreach" referrerpolicy="no-referrer">
+        </div>
+      </div>
+    </section>
+
+    <section id="scanner" class="section scanner-section" aria-labelledby="scanner-title">
+      <div class="site-container">
+        <div class="scanner-shell">
+          <div class="scanner-head">
+            <div>
+              <p class="bento-index">Instant Preview · Sample Data</p>
+              <h2 id="scanner-title">Preview a business online presence scan</h2>
+              <p>Type any website or landing page URL to see the kind of SEO, broken link, Google profile, and speed insights Job Hunta Ai packages before you reach out.</p>
+            </div>
+            <form id="scanner-form" class="scanner-form" novalidate>
+              <label for="scanner-url" class="skip-link">Business website URL</label>
+              <input id="scanner-url" name="url" type="text" inputmode="url" autocomplete="url" placeholder="e.g. northgate-dental.com or linktr.ee/brand" aria-describedby="scanner-help">
+              <button type="submit" class="btn btn-primary">Preview Scan</button>
+            </form>
+            <div id="scanner-help" class="scanner-examples">
+              <span>Try:</span>
+              <button type="button" class="scanner-example-btn" data-sample="northgate-dental.com">northgate-dental.com</button>
+              <button type="button" class="scanner-example-btn" data-sample="linktr.ee/glowstudio">linktr.ee/glowstudio</button>
+              <button type="button" class="scanner-example-btn" data-sample="lp.brightline.shop/offer">lp.brightline.shop/offer</button>
+            </div>
+            <p id="scanner-error" class="scanner-error" role="alert" hidden></p>
+          </div>
+
+          <div id="scanner-result" class="scanner-result" aria-live="polite" hidden>
+            <div class="scanner-result-top">
+              <div>
+                <span class="scanner-domain" id="scanner-domain"></span>
+                <p class="scanner-trace" id="scanner-trace"></p>
+              </div>
+              <div class="scanner-score-box">
+                <span class="scanner-score-num" id="scanner-score">--</span>
+                <span class="scanner-score-label">Sample Health Score</span>
+              </div>
+            </div>
+
+            <div id="scanner-metrics" class="scanner-metrics"></div>
+            <div id="scanner-findings" class="scanner-findings"></div>
+
+            <div class="scanner-result-foot">
+              <p>Preview insights are simulated locally in your browser. Sign up free to run a live crawl, verify broken links, and send outreach from Gmail.</p>
+              <a href="/app?mode=signup" class="btn btn-primary btn-sm">Run Live Audit Free</a>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -159,6 +225,250 @@
             <p>Connect Gmail when you are ready to send. Review every draft, sync incoming replies into the lead timeline, and export CSV records whenever you need them.</p>
           </div>
         </div>
+      </div>
+    </section>
+
+    <section id="pricing" class="section" aria-labelledby="pricing-title">
+      <div class="site-container">
+        <div class="section-head">
+          <div>
+            <p class="bento-index">Plans &amp; Quotas · Secure Paystack Checkout</p>
+            <h2 id="pricing-title">Simple plans built for every stage of outreach</h2>
+          </div>
+          <p>Start on the Free plan with no card required. Upgrade anytime inside your workspace using Paystack (cards, bank transfer, or mobile money).</p>
+        </div>
+
+        <div class="pricing-billing-bar">
+          <div class="pricing-billing-toggle" role="group" aria-label="Billing frequency">
+            <button type="button" class="billing-toggle-btn is-active" data-billing-cycle="monthly" aria-pressed="true">Monthly</button>
+            <button type="button" class="billing-toggle-btn" data-billing-cycle="annual" aria-pressed="false">
+              <span>Annual</span>
+              <span class="billing-discount-badge">Save 20%</span>
+            </button>
+          </div>
+          <p id="pricing-fx-note" class="pricing-fx-note" hidden></p>
+        </div>
+
+        <div class="pricing-cards-grid">
+          <article class="pricing-card">
+            <div class="pricing-card-head">
+              <p class="pricing-kicker">Starter Access</p>
+              <h3>Free (Basic)</h3>
+              <p class="pricing-price"><strong>$0</strong><span>/forever</span></p>
+              <p class="pricing-tagline">Core business search and single-folder Gmail testing.</p>
+            </div>
+            <ul class="pricing-quota-list">
+              <li><span>Searches / day</span><strong>10</strong></li>
+              <li><span>Leads / day</span><strong>50</strong></li>
+              <li><span>Emails / day</span><strong>150</strong></li>
+            </ul>
+            <a href="/app?mode=signup" class="btn btn-secondary pricing-cta">Get Started Free</a>
+          </article>
+
+          <article class="pricing-card" data-plan-card="silver" data-monthly-usd="29">
+            <div class="pricing-card-head">
+              <p class="pricing-kicker">Solo Prospector</p>
+              <h3>Silver</h3>
+              <p class="pricing-price"><strong data-usd-price>$29</strong><span>/month</span></p>
+              <p class="pricing-cycle-note" data-cycle-note hidden></p>
+              <span class="pricing-local-price" data-local-plan="silver" hidden></span>
+              <p class="pricing-tagline">Deeper ranking filters, attachments, and editable AI pitches.</p>
+            </div>
+            <ul class="pricing-quota-list">
+              <li><span>Searches / day</span><strong>40</strong></li>
+              <li><span>Leads / day</span><strong>300</strong></li>
+              <li><span>Emails / day</span><strong>300</strong></li>
+            </ul>
+            <a href="/app?mode=signup&plan=silver&cycle=monthly" data-plan-cta="silver" class="btn btn-secondary pricing-cta">Pay with Paystack</a>
+          </article>
+
+          <article class="pricing-card is-featured" data-plan-card="gold" data-monthly-usd="79">
+            <div class="pricing-card-head">
+              <p class="pricing-kicker">Most Popular</p>
+              <h3>Gold</h3>
+              <p class="pricing-price"><strong data-usd-price>$79</strong><span>/month</span></p>
+              <p class="pricing-cycle-note" data-cycle-note hidden></p>
+              <span class="pricing-local-price" data-local-plan="gold" hidden></span>
+              <p class="pricing-tagline">Full 4-layer audits, 500/run broadcasts, and CSV workflows.</p>
+            </div>
+            <ul class="pricing-quota-list">
+              <li><span>Searches / day</span><strong>150</strong></li>
+              <li><span>Leads / day</span><strong>1,000</strong></li>
+              <li><span>Emails / day</span><strong>500</strong></li>
+            </ul>
+            <a href="/app?mode=signup&plan=gold&cycle=monthly" data-plan-cta="gold" class="btn btn-primary pricing-cta">Pay with Paystack</a>
+          </article>
+
+          <article class="pricing-card" data-plan-card="premium" data-monthly-usd="199">
+            <div class="pricing-card-head">
+              <p class="pricing-kicker">Agency Scale</p>
+              <h3>Premium</h3>
+              <p class="pricing-price"><strong data-usd-price>$199</strong><span>/month</span></p>
+              <p class="pricing-cycle-note" data-cycle-note hidden></p>
+              <span class="pricing-local-price" data-local-plan="premium" hidden></span>
+              <p class="pricing-tagline">State-wide scraping, unlimited multi-engine runs, and .html packs.</p>
+            </div>
+            <ul class="pricing-quota-list">
+              <li><span>Searches / day</span><strong>500</strong></li>
+              <li><span>Leads / day</span><strong>4,000</strong></li>
+              <li><span>Emails / day</span><strong>700</strong></li>
+            </ul>
+            <a href="/app?mode=signup&plan=premium&cycle=monthly" data-plan-cta="premium" class="btn btn-secondary pricing-cta">Pay with Paystack</a>
+          </article>
+
+          <article class="pricing-card" data-plan-card="diamond" data-monthly-usd="499">
+            <div class="pricing-card-head">
+              <p class="pricing-kicker">Unrestricted Volume</p>
+              <h3>Diamond</h3>
+              <p class="pricing-price"><strong data-usd-price>$499</strong><span>/month</span></p>
+              <p class="pricing-cycle-note" data-cycle-note hidden></p>
+              <span class="pricing-local-price" data-local-plan="diamond" hidden></span>
+              <p class="pricing-tagline">Unlimited daily searches &amp; leads with white-label solution packs.</p>
+            </div>
+            <ul class="pricing-quota-list">
+              <li><span>Searches / day</span><strong>Unlimited</strong></li>
+              <li><span>Leads / day</span><strong>Unlimited</strong></li>
+              <li><span>Emails / day</span><strong>1,000</strong></li>
+            </ul>
+            <a href="/app?mode=signup&plan=diamond&cycle=monthly" data-plan-cta="diamond" class="btn btn-secondary pricing-cta">Pay with Paystack</a>
+          </article>
+        </div>
+
+        <div class="pricing-table-header">
+          <h3>Detailed quota &amp; capability comparison</h3>
+          <p>Paid plans are verified automatically via Paystack checkout or partner promo codes.</p>
+        </div>
+
+        <div class="pricing-table-wrap" role="region" aria-label="Plan quota comparison table" tabindex="0">
+          <table class="pricing-table">
+            <thead>
+              <tr>
+                <th scope="col">Capability &amp; Quota</th>
+                <th scope="col">Free (Basic)</th>
+                <th scope="col">Silver</th>
+                <th scope="col" class="col-featured">Gold</th>
+                <th scope="col">Premium</th>
+                <th scope="col">Diamond</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row" id="pricing-table-price-label">Monthly Price</th>
+                <td>Free ($0)</td>
+                <td data-table-price="silver">$29/mo</td>
+                <td class="col-featured" data-table-price="gold">$79/mo</td>
+                <td data-table-price="premium">$199/mo</td>
+                <td data-table-price="diamond">$499/mo</td>
+              </tr>
+              <tr>
+                <th scope="row">Daily Searches</th>
+                <td>10 / day</td>
+                <td>40 / day</td>
+                <td class="col-featured">150 / day</td>
+                <td>500 / day</td>
+                <td>Unlimited</td>
+              </tr>
+              <tr>
+                <th scope="row">Daily Leads Discovered</th>
+                <td>50 / day</td>
+                <td>300 / day</td>
+                <td class="col-featured">1,000 / day</td>
+                <td>4,000 / day</td>
+                <td>Unlimited</td>
+              </tr>
+              <tr>
+                <th scope="row">Daily Outreach Emails</th>
+                <td>150 / day</td>
+                <td>300 / day</td>
+                <td class="col-featured">500 / day</td>
+                <td>700 / day</td>
+                <td>1,000 / day</td>
+              </tr>
+              <tr>
+                <th scope="row">Search Page Depth</th>
+                <td>Pages 1–8</td>
+                <td>Pages 1–11</td>
+                <td class="col-featured">Pages 1–15 + Dorks</td>
+                <td>Pages 1–19</td>
+                <td>Pages 1–25+ &amp; Suburbs</td>
+              </tr>
+              <tr>
+                <th scope="row">Broadcast Batch Limit</th>
+                <td>Up to 150</td>
+                <td>Up to 300</td>
+                <td class="col-featured">Up to 500</td>
+                <td>Up to 700</td>
+                <td>Up to 1,000</td>
+              </tr>
+              <tr>
+                <th scope="row">Saved Lead Folders</th>
+                <td>1 folder</td>
+                <td>Unlimited</td>
+                <td class="col-featured">Unlimited</td>
+                <td>Unlimited</td>
+                <td>Unlimited</td>
+              </tr>
+              <tr>
+                <th scope="row">Multi-Engine Store, Email Stack &amp; Reddit Search</th>
+                <td>—</td>
+                <td>—</td>
+                <td class="col-featured">1 run / day</td>
+                <td>Unlimited</td>
+                <td>Unlimited</td>
+              </tr>
+              <tr>
+                <th scope="row">State-Wide Multi-City &amp; Bulk Auto-Comb</th>
+                <td>—</td>
+                <td>—</td>
+                <td class="col-featured">—</td>
+                <td>Included</td>
+                <td>Included</td>
+              </tr>
+              <tr>
+                <th scope="row">Website, Broken Link &amp; Google Profile Audit</th>
+                <td>Score summary</td>
+                <td>Bugs &amp; SEO tabs</td>
+                <td class="col-featured">Full 4-layer audit</td>
+                <td>Full 4-layer audit</td>
+                <td>Full 4-layer audit</td>
+              </tr>
+              <tr>
+                <th scope="row">AI Outreach &amp; Custom Prompts</th>
+                <td>Basic draft</td>
+                <td>Editable 360° AI</td>
+                <td class="col-featured">Custom prompt + Variants</td>
+                <td>Custom prompt + Variants</td>
+                <td>Custom prompt + Variants</td>
+              </tr>
+              <tr>
+                <th scope="row">Client Solution Pack</th>
+                <td>Locked</td>
+                <td>Phase 1 checklist</td>
+                <td class="col-featured">Full 4-phase + ROI</td>
+                <td>.html download + Insert</td>
+                <td>White-label packs</td>
+              </tr>
+              <tr>
+                <th scope="row">Attachments &amp; CSV Import / Export</th>
+                <td>—</td>
+                <td>Email attachments</td>
+                <td class="col-featured">CSV + Attachments</td>
+                <td>CSV + Attachments</td>
+                <td>CSV + Attachments</td>
+              </tr>
+              <tr>
+                <th scope="row">Checkout Method</th>
+                <td>No card required</td>
+                <td>Paystack / Promo</td>
+                <td class="col-featured">Paystack / Promo</td>
+                <td>Paystack / Promo</td>
+                <td>Paystack / Promo</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p class="pricing-footnote">All paid upgrades process securely through Paystack (cards, bank transfer, USSD, and mobile money) with automatic currency detection and live USD conversion for NGN, GHS, KES, ZAR, EGP, XOF, and USD.</p>
       </div>
     </section>
 
@@ -300,6 +610,7 @@
           <ul>
             <li><a href="#capabilities">Features</a></li>
             <li><a href="#workflow">How it works</a></li>
+            <li><a href="#pricing">Pricing &amp; Quotas</a></li>
             <li><a href="/app?mode=login">Log In</a></li>
             <li><a href="/app?mode=signup">Create Account</a></li>
           </ul>
@@ -371,8 +682,8 @@
         cookieNotice.hidden = true;
       });
     }
-    const testimonialCards = document.querySelectorAll('.testimonial-card');
-    if (testimonialCards.length && 'IntersectionObserver' in window && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const revealCards = document.querySelectorAll('.bento-card, .testimonial-card, .pricing-card');
+    if (revealCards.length && 'IntersectionObserver' in window && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       document.documentElement.classList.add('has-reveal');
       const revealObserver = new IntersectionObserver((entries, observer) => {
         entries.forEach(entry => {
@@ -381,9 +692,280 @@
             observer.unobserve(entry.target);
           }
         });
-      }, { threshold: 0.12, rootMargin: '0px 0px -24px 0px' });
-      testimonialCards.forEach(card => revealObserver.observe(card));
+      }, { threshold: 0.1, rootMargin: '0px 0px -24px 0px' });
+      revealCards.forEach(card => revealObserver.observe(card));
     }
+
+    const scannerForm = document.getElementById('scanner-form');
+    const scannerInput = document.getElementById('scanner-url');
+    const scannerError = document.getElementById('scanner-error');
+    const scannerResult = document.getElementById('scanner-result');
+    const scannerDomain = document.getElementById('scanner-domain');
+    const scannerTrace = document.getElementById('scanner-trace');
+    const scannerScore = document.getElementById('scanner-score');
+    const scannerMetrics = document.getElementById('scanner-metrics');
+    const scannerFindings = document.getElementById('scanner-findings');
+
+    const hashSeed = str => {
+      let h = 2166136261;
+      for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return Math.abs(h);
+    };
+
+    const normalizePreviewUrl = raw => {
+      const cleaned = String(raw || '').trim();
+      if (!cleaned) return null;
+      const withProto = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+      try {
+        const parsed = new URL(withProto);
+        if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname.includes('.')) return null;
+        return parsed;
+      } catch {
+        return null;
+      }
+    };
+
+    const renderPreviewScan = rawUrl => {
+      const parsed = normalizePreviewUrl(rawUrl);
+      if (!parsed) {
+        scannerError.textContent = 'Enter a valid website URL like example.com or linktr.ee/brand.';
+        scannerError.hidden = false;
+        scannerResult.hidden = true;
+        scannerInput.focus();
+        return;
+      }
+      scannerError.hidden = true;
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+      const path = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
+      const seed = hashSeed(`${host}${path}`);
+      const isBioHost = /(?:linktr\.ee|beacons\.ai|stan\.store|carrd\.co|bio\.site)$/i.test(host);
+      const isLanding = isBioHost || /^(?:lp|go|get|offer|promo|landing)\./i.test(host) || /(?:\/lp\/|\/offer|\/promo|\/landing|\/funnel)/i.test(path);
+      const parts = host.split('.');
+      const rootHost = parts.length > 2 ? parts.slice(-2).join('.') : host;
+
+      const seoScore = 44 + (seed % 46);
+      const speedScore = 48 + ((seed >> 3) % 46);
+      const brokenCount = (seed % 5) === 0 ? 0 : 1 + (seed % 4);
+      const ttfbMs = 340 + ((seed >> 5) % 1450);
+      const missingTitle = (seed % 3) === 0;
+      const missingSchema = (seed % 2) === 0;
+      const missingGbp = (seed % 3) !== 1;
+      const overall = Math.round((seoScore + speedScore + Math.max(25, 100 - brokenCount * 16) + (missingGbp ? 58 : 88)) / 4);
+
+      scannerDomain.textContent = `${host}${path}`;
+      if (isBioHost) {
+        scannerTrace.textContent = 'Link-in-bio page detected — live audit traces outbound links to find the standalone main site.';
+      } else if (isLanding) {
+        scannerTrace.textContent = `Landing page detected — live audit traces back to main site (${rootHost}) and checks both.`;
+      } else {
+        scannerTrace.textContent = 'Primary domain detected — live audit checks homepage, sitemap, robots.txt, and crawled subpages.';
+      }
+      scannerScore.textContent = `${overall}/100`;
+
+      const metrics = [
+        { label: 'SEO Score', value: `${seoScore}/100`, tone: seoScore >= 75 ? 'good' : seoScore >= 58 ? 'warn' : 'bad' },
+        { label: 'Speed / TTFB', value: `${ttfbMs} ms`, tone: ttfbMs <= 650 ? 'good' : ttfbMs <= 1200 ? 'warn' : 'bad' },
+        { label: 'Broken Links', value: brokenCount === 0 ? 'None found' : `${brokenCount} sample`, tone: brokenCount === 0 ? 'good' : 'bad' },
+        { label: 'Google Profile', value: missingGbp ? 'Link missing' : 'Signals found', tone: missingGbp ? 'warn' : 'good' }
+      ];
+      scannerMetrics.replaceChildren(...metrics.map(m => {
+        const card = document.createElement('div');
+        card.className = `scanner-metric is-${m.tone}`;
+        const label = document.createElement('span');
+        label.textContent = m.label;
+        const val = document.createElement('strong');
+        val.textContent = m.value;
+        card.append(label, val);
+        return card;
+      }));
+
+      const findings = [];
+      if (missingTitle) {
+        findings.push({ sev: 'Critical', title: 'Missing or short SEO <title> tag', note: 'Sample check flagged a weak title tag missing primary service and city keywords.' });
+      } else {
+        findings.push({ sev: 'Warning', title: 'Meta description needs stronger CTA', note: 'Adding a 140–160 character snippet improves click-through on Google search results.' });
+      }
+      if (brokenCount > 0) {
+        findings.push({ sev: 'Critical', title: `${brokenCount} broken navigation or outbound link${brokenCount === 1 ? '' : 's'}`, note: 'Live crawl verifies internal pages, external destinations, and image assets for 4xx/5xx errors.' });
+      }
+      if (missingGbp) {
+        findings.push({ sev: 'Warning', title: 'No Google Business Profile / Maps link detected', note: 'Linking a verified Google profile and review URL helps convert nearby local search traffic.' });
+      }
+      if (missingSchema) {
+        findings.push({ sev: 'Info', title: 'Missing LocalBusiness JSON-LD schema', note: 'Structured data helps Google display operating hours, ratings, and rich business snippets.' });
+      }
+      scannerFindings.replaceChildren(...findings.slice(0, 4).map(f => {
+        const row = document.createElement('div');
+        row.className = 'scanner-finding';
+        const tag = document.createElement('span');
+        tag.className = `scanner-sev is-${f.sev.toLowerCase()}`;
+        tag.textContent = f.sev;
+        const body = document.createElement('div');
+        const title = document.createElement('strong');
+        title.textContent = f.title;
+        const note = document.createElement('p');
+        note.textContent = f.note;
+        body.append(title, note);
+        row.append(tag, body);
+        return row;
+      }));
+
+      scannerResult.hidden = false;
+    };
+
+    if (scannerForm && scannerInput) {
+      scannerForm.addEventListener('submit', event => {
+        event.preventDefault();
+        renderPreviewScan(scannerInput.value);
+      });
+      document.querySelectorAll('.scanner-example-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const sample = btn.getAttribute('data-sample') || '';
+          scannerInput.value = sample;
+          renderPreviewScan(sample);
+        });
+      });
+    }
+
+    const themeToggle = document.getElementById('theme-toggle');
+    const applyTheme = theme => {
+      const next = theme === 'dark' ? 'dark' : 'light';
+      document.documentElement.dataset.theme = next;
+      document.querySelectorAll('.site-container').forEach(el => { el.dataset.theme = next; });
+      if (themeToggle) {
+        const isDark = next === 'dark';
+        themeToggle.setAttribute('aria-pressed', String(isDark));
+        themeToggle.setAttribute('aria-label', isDark ? 'Switch to light mode' : 'Switch to dark mode');
+      }
+    };
+    applyTheme(document.documentElement.dataset.theme || 'light');
+    if (themeToggle) {
+      themeToggle.addEventListener('click', () => {
+        const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+        try { localStorage.setItem('jh_theme', next); } catch {}
+        applyTheme(next);
+      });
+    }
+
+    (() => {
+      const fxNote = document.getElementById('pricing-fx-note');
+      const localNodes = document.querySelectorAll('[data-local-plan]');
+      const toggleButtons = document.querySelectorAll('[data-billing-cycle]');
+      const planCards = document.querySelectorAll('[data-plan-card]');
+      const tablePriceLabel = document.getElementById('pricing-table-price-label');
+      let currentCycle = 'monthly';
+      let fxSnapshot = null;
+
+      const fmtUsd = val => {
+        const num = Math.round(Number(val) * 100) / 100;
+        return Number.isInteger(num) ? `$${num}` : `$${num.toFixed(2)}`;
+      };
+
+      const renderPricingCycle = () => {
+        const isAnnual = currentCycle === 'annual';
+        toggleButtons.forEach(btn => {
+          const active = btn.getAttribute('data-billing-cycle') === currentCycle;
+          btn.classList.toggle('is-active', active);
+          btn.setAttribute('aria-pressed', String(active));
+        });
+
+        planCards.forEach(card => {
+          const planKey = card.getAttribute('data-plan-card');
+          const monthlyUsd = Number(card.getAttribute('data-monthly-usd') || 0);
+          const effectiveMonthly = isAnnual ? Math.round(monthlyUsd * 0.8 * 100) / 100 : monthlyUsd;
+          const annualTotal = Math.round(monthlyUsd * 12 * 0.8 * 100) / 100;
+          const savingsUsd = Math.round((monthlyUsd * 12 - annualTotal) * 100) / 100;
+
+          const priceNode = card.querySelector('[data-usd-price]');
+          if (priceNode) priceNode.textContent = fmtUsd(effectiveMonthly);
+
+          const cycleNote = card.querySelector('[data-cycle-note]');
+          if (cycleNote) {
+            if (isAnnual) {
+              cycleNote.textContent = `Billed ${fmtUsd(annualTotal)}/yr · Save ${fmtUsd(savingsUsd)}`;
+              cycleNote.hidden = false;
+            } else {
+              cycleNote.hidden = true;
+            }
+          }
+
+          const cta = card.querySelector(`[data-plan-cta="${planKey}"]`);
+          if (cta) {
+            cta.setAttribute('href', `/app?mode=signup&plan=${planKey}&cycle=${currentCycle}`);
+          }
+
+          const tblCell = document.querySelector(`[data-table-price="${planKey}"]`);
+          if (tblCell) {
+            tblCell.textContent = isAnnual
+              ? `${fmtUsd(effectiveMonthly)}/mo (${fmtUsd(annualTotal)}/yr)`
+              : `${fmtUsd(monthlyUsd)}/mo`;
+          }
+        });
+
+        if (tablePriceLabel) {
+          tablePriceLabel.textContent = isAnnual ? 'Annual Price (20% Off)' : 'Monthly Price';
+        }
+
+        if (fxSnapshot && fxSnapshot.plans) {
+          const activeCurr = String(fxSnapshot.currency || 'USD').toUpperCase();
+          if (activeCurr !== 'USD') {
+            const spec = (fxSnapshot.currencies || []).find(c => c.code === activeCurr);
+            const decimals = spec?.decimals === 0 ? 0 : 2;
+            const rateNum = Number(fxSnapshot.rates?.[activeCurr] || 1);
+            localNodes.forEach(node => {
+              const planKey = node.getAttribute('data-local-plan');
+              const card = document.querySelector(`[data-plan-card="${planKey}"]`);
+              const monthlyUsd = Number(card?.getAttribute('data-monthly-usd') || 0);
+              const quote = fxSnapshot.plans[planKey];
+              const billUsd = isAnnual ? Math.round(monthlyUsd * 12 * 0.8 * 100) / 100 : monthlyUsd;
+              const converted = quote && currentCycle === (fxSnapshot.billingCycle || 'monthly')
+                ? Number(quote.amountMajor)
+                : Math.round(billUsd * rateNum * 100) / 100;
+              if (!converted) return;
+              const formatted = converted.toLocaleString(undefined, {
+                minimumFractionDigits: decimals,
+                maximumFractionDigits: decimals
+              });
+              node.textContent = `≈ ${spec?.symbol || quote?.symbol || ''}${formatted} ${activeCurr}/${isAnnual ? 'yr' : 'mo'}`;
+              node.hidden = false;
+            });
+            if (fxNote) {
+              const rateLabel = rateNum ? ` · $1 USD = ${spec?.symbol || ''}${rateNum.toLocaleString()} ${activeCurr}` : '';
+              fxNote.textContent = `Auto-detected billing currency: ${activeCurr}${fxSnapshot.country ? ` (${fxSnapshot.country})` : ''}${rateLabel} (live exchange rate)`;
+              fxNote.hidden = false;
+            }
+          }
+        }
+      };
+
+      toggleButtons.forEach(btn => {
+        btn.addEventListener('click', () => {
+          const next = btn.getAttribute('data-billing-cycle') === 'annual' ? 'annual' : 'monthly';
+          if (next === currentCycle) return;
+          currentCycle = next;
+          renderPricingCycle();
+        });
+      });
+
+      if (!localNodes.length) return;
+      let tz = '';
+      try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch {}
+      const locale = navigator.language || '';
+      const q = new URLSearchParams();
+      if (tz) q.set('tz', tz);
+      if (locale) q.set('locale', locale);
+      fetch(`/api/billing/rates${q.toString() ? `?${q.toString()}` : ''}`)
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (!data || !data.plans) return;
+          fxSnapshot = data;
+          renderPricingCycle();
+        })
+        .catch(() => {});
+    })();
   </script>
 </body>
 </html>

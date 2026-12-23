@@ -494,3 +494,197 @@ export function attachWebsiteHierarchy(item = {}) {
     websiteHierarchy: hierarchy
   };
 }
+
+const LANDING_PAGE_BUILDER_HOSTS = [
+  'unbouncepages.com', 'leadpages.co', 'leadpages.net', 'lpages.co', 'pagedemo.co',
+  'clickfunnels.com', 'myclickfunnels.com', 'systeme.io', 'mailchi.mp', 'eepurl.com',
+  'subscribepage.io', 'subscribepage.com', 'mailerlite.io', 'sibforms.com',
+  'aweber.page', 'gr8.com', 'grwebsite.com', 'activehosted.com',
+  'constantcontactpages.com', 'hubspotpagebuilder.com', 'hs-sites.com',
+  'webflow.io', 'framer.website', 'framer.ai', 'notion.site'
+];
+
+const NON_MAIN_SITE_OUTBOUND_RE = /(?:facebook\.com|instagram\.com|twitter\.com|x\.com|linkedin\.com|tiktok\.com|youtube\.com|youtu\.be|pinterest\.com|wa\.me|whatsapp\.com|t\.me|calendly\.com|acuityscheduling\.com|paypal\.com|venmo\.com|cash\.app|stripe\.com|apple\.com|play\.google\.com|spotify\.com|amazon\.com|goo\.gl|maps\.google\.|google\.com|gstatic\.com|googleapis\.com|cloudflare\.com|w3\.org|schema\.org|bit\.ly|tinyurl\.com|trustpilot\.com|yelp\.com)/i;
+const MAIN_SITE_LABEL_RE = /\b(?:official\s+site|main\s+site|full\s+site|visit\s+(?:our\s+)?(?:site|website|store)|website|our\s+site|home(?:page)?|shop(?:\s+now)?|online\s+store|storefront|browse\s+catalog|learn\s+more)\b/i;
+const NON_MAIN_PATH_RE = /\/(?:privacy|terms|cookies?|legal|gdpr|unsubscribe|opt[-_]?out|login|signin|signup|register|policy)\b/i;
+
+export function isLandingPageBuilderHost(urlStr = '') {
+  try {
+    const u = new URL(urlStr);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    for (const h of LANDING_PAGE_BUILDER_HOSTS) {
+      if (host === h || host.endsWith('.' + h)) {
+        return { isLandingBuilder: true, host: h };
+      }
+    }
+  } catch {}
+  return { isLandingBuilder: false, host: '' };
+}
+
+function decodeBasicEntities(value = '') {
+  return String(value || '')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>');
+}
+
+function tokenizeBrandText(value = '') {
+  const stop = new Set(['the', 'and', 'for', 'with', 'inc', 'llc', 'ltd', 'co', 'com', 'www', 'shop', 'store', 'official', 'site', 'home', 'page', 'linktree', 'beacons', 'stan', 'offer', 'promo', 'landing']);
+  return [...new Set(
+    String(value || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .split(/\s+/)
+      .filter(token => token.length >= 3 && !stop.has(token))
+  )];
+}
+
+/**
+ * Ranks outbound links and canonical/og:url signals from a landing page, funnel page,
+ * or link-in-bio page to identify the business's real standalone main website.
+ */
+export function rankMainWebsiteCandidates(html = '', sourceUrl = '', options = {}) {
+  const source = publicWebsite(sourceUrl);
+  if (!source || !html) return { candidates: [], bestCandidate: null };
+
+  const sourceBare = source.hostname.toLowerCase().replace(/^www\./, '');
+  const sourceRoot = getRootDomain(sourceBare);
+  const brandTokens = tokenizeBrandText(
+    `${options.businessName || ''} ${source.pathname.replace(/\//g, ' ')} ${sourceBare.split('.')[0] || ''}`
+  );
+  const byOrigin = new Map();
+
+  const isDisqualified = urlObj => {
+    const bare = urlObj.hostname.toLowerCase().replace(/^www\./, '');
+    if (!['http:', 'https:'].includes(urlObj.protocol) || urlObj.username || urlObj.password) return true;
+    if (bare === sourceBare) return true;
+    if (NON_MAIN_SITE_OUTBOUND_RE.test(bare)) return true;
+    if (classifyRentedOrIntermediaryUrl(urlObj.href).isIntermediary) return true;
+    if (isLandingPageBuilderHost(urlObj.href).isLandingBuilder) return true;
+    if (typeof options.isNoiseHost === 'function' && options.isNoiseHost(bare)) return true;
+    return false;
+  };
+
+  const addSignal = (rawHref, points, reason, anchorText = '') => {
+    let urlObj;
+    try {
+      urlObj = new URL(decodeBasicEntities(rawHref), source.href);
+    } catch {
+      return;
+    }
+    if (isDisqualified(urlObj)) return;
+    const bare = urlObj.hostname.toLowerCase().replace(/^www\./, '');
+    const root = getRootDomain(bare);
+    const originKey = urlObj.origin.toLowerCase();
+    const entry = byOrigin.get(originKey) || {
+      url: urlObj.origin,
+      origin: urlObj.origin,
+      hostname: bare,
+      rootDomain: root,
+      score: 0,
+      reasons: [],
+      anchorText: ''
+    };
+    entry.score += points;
+    if (reason && !entry.reasons.includes(reason)) entry.reasons.push(reason);
+    if (anchorText && !entry.anchorText) entry.anchorText = anchorText.slice(0, 80);
+    byOrigin.set(originKey, entry);
+  };
+
+  // 1. Canonical & og:url signals pointing to an external standalone domain
+  const canonicalMatch = html.match(/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i)
+    || html.match(/<link[^>]+href=["']([^"']+)["'][^>]+rel=["']canonical["']/i);
+  if (canonicalMatch?.[1]) addSignal(canonicalMatch[1], 45, 'canonical_link');
+
+  const ogUrlMatch = html.match(/<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']/i)
+    || html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:url["']/i);
+  if (ogUrlMatch?.[1]) addSignal(ogUrlMatch[1], 35, 'og_url');
+
+  // 2. Track structural regions (header / nav / footer) for main-site link weighting
+  const chromeRegions = [
+    ...(html.match(/<(?:header|nav|footer)\b[^>]*>[\s\S]*?<\/(?:header|nav|footer)\s*>/gi) || [])
+  ].join('\n');
+  const chromeHrefs = new Set();
+  for (const m of chromeRegions.matchAll(/href\s*=\s*["']([^"']+)["']/gi)) {
+    try { chromeHrefs.add(new URL(decodeBasicEntities(m[1]), source.href).origin.toLowerCase()); } catch {}
+  }
+
+  // 3. Score outbound anchor tags
+  for (const m of html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
+    const attrs = m[1] || '';
+    const inner = m[2] || '';
+    const hrefMatch = attrs.match(/\bhref\s*=\s*["'](https?:\/\/[^"'#\s]+)["']/i);
+    if (!hrefMatch?.[1]) continue;
+    let urlObj;
+    try { urlObj = new URL(decodeBasicEntities(hrefMatch[1])); } catch { continue; }
+    if (isDisqualified(urlObj)) continue;
+
+    const bare = urlObj.hostname.toLowerCase().replace(/^www\./, '');
+    const root = getRootDomain(bare);
+    const aria = attrs.match(/\baria-label\s*=\s*["']([^"']+)["']/i)?.[1] || '';
+    const text = decodeBasicEntities(inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+    const labelText = `${text} ${aria}`.trim();
+
+    let pts = 10;
+    const reasons = ['outbound_link'];
+    if (root && sourceRoot && root === sourceRoot) {
+      pts += 30;
+      reasons.push('same_root_domain');
+    }
+    if (MAIN_SITE_LABEL_RE.test(labelText)) {
+      pts += 25;
+      reasons.push('website_cta_label');
+    }
+    if (chromeHrefs.has(urlObj.origin.toLowerCase()) || /<img\b[^>]*alt=["'][^"']*logo/i.test(inner)) {
+      pts += 20;
+      reasons.push('header_nav_footer_or_logo');
+    }
+    const cleanPath = urlObj.pathname.replace(/\/+$/, '');
+    if (!cleanPath || cleanPath === '') {
+      pts += 10;
+      reasons.push('root_homepage_url');
+    }
+    if (NON_MAIN_PATH_RE.test(urlObj.pathname) || /\b(?:privacy|terms|cookie|unsubscribe)\b/i.test(labelText)) {
+      pts -= 30;
+      reasons.push('legal_or_utility_penalty');
+    }
+    const hostTokens = tokenizeBrandText(bare.replace(/\./g, ' '));
+    const overlap = brandTokens.filter(tok => hostTokens.some(ht => ht.includes(tok) || tok.includes(ht)));
+    if (overlap.length) {
+      pts += Math.min(30, overlap.length * 15);
+      reasons.push('brand_name_match');
+    }
+
+    const originKey = urlObj.origin.toLowerCase();
+    const existing = byOrigin.get(originKey);
+    if (!existing) {
+      byOrigin.set(originKey, {
+        url: urlObj.origin,
+        origin: urlObj.origin,
+        hostname: bare,
+        rootDomain: root,
+        score: pts,
+        reasons,
+        anchorText: labelText.slice(0, 80)
+      });
+    } else if (pts > existing.score) {
+      existing.score = Math.max(existing.score, pts);
+      existing.reasons = [...new Set([...existing.reasons, ...reasons])];
+      if (labelText && !existing.anchorText) existing.anchorText = labelText.slice(0, 80);
+    } else {
+      existing.reasons = [...new Set([...existing.reasons, ...reasons])];
+    }
+  }
+
+  const candidates = [...byOrigin.values()]
+    .filter(item => item.score > 0)
+    .sort((a, b) => b.score - a.score || a.hostname.length - b.hostname.length)
+    .slice(0, 8);
+
+  return {
+    candidates,
+    bestCandidate: candidates[0] || null
+  };
+}
