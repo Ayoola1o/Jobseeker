@@ -6773,6 +6773,7 @@ function renderResults() {
   const thead = create('thead');
   thead.innerHTML = '<tr><th>Business</th><th>Industry &amp; Rank</th><th>Location</th><th>Website &amp; Email</th><th>Actions</th></tr>';
   const tbody = create('tbody');
+  const mobResults = create('div', '', 'mob-result-cards');
 
   for (const item of pageItems) {
     const saved = duplicate(item);
@@ -6854,10 +6855,79 @@ function renderResults() {
 
     tr.append(tdBiz, tdInd, tdLoc, tdWeb, tdAct);
     tbody.append(tr);
+
+    // Responsive mobile search result card (shown <= 860px)
+    const rCard = create('article', '', 'mob-result-card');
+    rCard.onclick = () => openBusinessPage(item);
+    const rHead = create('div', '', 'mob-result-head');
+    const rMeta = create('div', '', 'mob-result-meta');
+    rMeta.append(
+      create('strong', item.name),
+      create('small', [item.industry || 'Business', item.phone || item.openHours].filter(Boolean).join(' · '))
+    );
+    rHead.append(makeAvatar(item), rMeta);
+
+    const rPills = create('div', '', 'mob-result-pills');
+    if (Array.isArray(item.detectedPlatforms) && item.detectedPlatforms.length) {
+      for (const plat of item.detectedPlatforms.slice(0, 3)) {
+        const tone = plat.confidence >= 75 ? 'pill' : 'pill wait';
+        rPills.append(create('span', `${plat.name} ${plat.confidence}%`, `${tone} platform-conf-pill`));
+      }
+    } else if (item.platform && item.platform !== 'Custom / Website') {
+      rPills.append(create('span', item.platform, 'pill'));
+    } else if (item.targetPlatform) {
+      rPills.append(create('span', item.targetPlatform, 'pill neutral'));
+    }
+    if (item.verificationStatus && item.verificationStatus !== 'unverified') {
+      const vLabel = item.verificationStatus === 'strongly_verified' ? 'Strongly Verified' : item.verificationStatus === 'verified' ? 'Verified' : 'Possible';
+      rPills.append(create('span', vLabel, item.verificationStatus === 'possible' ? 'pill wait' : 'verify-pill verified'));
+    }
+    if (item.searchRank) rPills.append(create('span', `Rank #${item.searchRank}`, item.searchRank >= 21 ? 'pill wait' : 'pill neutral'));
+    if (item.email) rPills.append(create('span', item.email, 'pill'));
+    else if (item.scanning) rPills.append(create('span', 'Scanning…', 'pill wait'));
+    else rPills.append(create('span', 'Needs email', 'pill wait'));
+
+    const rDetails = create('div', '', 'mob-result-details');
+    if (locText && locText !== '—') {
+      rDetails.append(create('div', locText, 'mob-result-line'));
+    }
+    const rWebLine = create('div', '', 'mob-result-line');
+    if (item.website) {
+      const wLink = website(item.website, item.website.replace(/^https?:\/\/(www\.)?/, '').slice(0, 40));
+      if (wLink) {
+        wLink.onclick = e => e.stopPropagation();
+        rWebLine.append(wLink);
+      }
+    } else if (item.redditMeta?.permalink) {
+      const wLink = website(item.redditMeta.permalink, `reddit.com/r/${item.redditMeta.subreddit}`);
+      if (wLink) {
+        wLink.onclick = e => e.stopPropagation();
+        rWebLine.append(wLink);
+      }
+    } else {
+      rWebLine.append(create('span', 'No website listed', 'small'));
+    }
+    rDetails.append(rWebLine);
+
+    const mobDomainTrail = buildDomainResolutionTrail(item, { mode: 'compact' });
+    if (mobDomainTrail) rDetails.append(mobDomainTrail);
+
+    const rActs = create('div', '', 'mob-result-actions');
+    rActs.onclick = e => e.stopPropagation();
+    rActs.append(
+      button(saved ? 'View' : 'Save & View', () => openBusinessPage(item), 'btn-soft'),
+      button('Agent Studio', event => sendToAgentStudio(item, event.currentTarget), true)
+    );
+    if (!item.email && item.website && !item.scanning && !item.scanned) {
+      rActs.append(button('Comb', event => enrichItemEmail(item, event.currentTarget), 'mob-result-comb'));
+    }
+
+    rCard.append(rHead, rPills, rDetails, rActs);
+    mobResults.append(rCard);
   }
   table.append(thead, tbody);
   wrap.append(table);
-  $('#results').replaceChildren(wrap);
+  $('#results').replaceChildren(wrap, mobResults);
 
   renderPagination(paginationEl, resultsPage, totalPages, visibleResults.length, newPage => {
     resultsPage = newPage;
@@ -8490,15 +8560,14 @@ function renderBusinessPage() {
   // Quick Persona Bar inside Business Dossier
   const { persona: activePersona, addedTools: activeAddedTools, activeModuleKeys } = getCurrentPersonaState();
   const personaBar = create('div', '', 'dossier-persona-bar');
-  const pbLeft = create('div', '', 'actions');
+  const pbLeft = create('div', '', 'actions dossier-persona-left');
   const pbBadge = create('span', '', 'pill');
   pbBadge.append(iconEl(activePersona.icon || 'sparkles', 13), document.createTextNode(`Active Persona: ${activePersona.title}`));
   const pbModules = create('span', `Pitching: ${activeModuleKeys.map(k => PERSONA_TOOL_MODULES[k]?.shortLabel).filter(Boolean).join(' + ')}`, 'small');
   pbLeft.append(pbBadge, pbModules);
 
-  const pbRight = create('div', '', 'actions');
-  const dossierPersonaSelect = create('select');
-  dossierPersonaSelect.style.cssText = 'width:auto;padding:6px 10px;font-size:12.5px;font-weight:600';
+  const pbRight = create('div', '', 'actions dossier-persona-right');
+  const dossierPersonaSelect = create('select', '', 'dossier-persona-select');
   for (const p of PERSONA_CATALOG) {
     dossierPersonaSelect.add(new Option(`Switch: ${p.label}`, p.id, p.id === activePersona.id, p.id === activePersona.id));
   }
@@ -14818,6 +14887,10 @@ function setAuthMode(mode) {
   $('#auth-name').required = isSignup;
   const remRow = $('#auth-remember-row');
   if (remRow) remRow.hidden = isSignup;
+  const agreeWrap = $('#auth-agree-wrap');
+  if (agreeWrap) agreeWrap.hidden = !isSignup;
+  const agreeInput = $('#auth-agree');
+  if (agreeInput) agreeInput.required = isSignup;
   $('#auth-password').autocomplete = isSignup ? 'new-password' : 'current-password';
   $('#auth-submit').textContent = isSignup ? 'Create Account' : 'Sign In';
   $('#auth-switch-text').textContent = isSignup ? 'Already have an account?' : "Don't have an account?";
@@ -14836,6 +14909,11 @@ $('#toggle-password').onclick = () => {
 $('#tab-login').onclick = () => setAuthMode('login');
 $('#tab-signup').onclick = () => setAuthMode('signup');
 $('#auth-switch-btn').onclick = () => setAuthMode(authMode === 'login' ? 'signup' : 'login');
+(() => {
+  const reqMode = new URLSearchParams(location.search).get('mode');
+  if (reqMode === 'signup' || location.pathname === '/signup') setAuthMode('signup');
+  else if (reqMode === 'login' || location.pathname === '/login') setAuthMode('login');
+})();
 
 function applyUserSession(user, serverLeads = [], serverSettings = {}, serverMailbox = null, { isHydration = false } = {}) {
   if (!isHydration && String(user?.email || '').toLowerCase() === 'admin@jobhunta.com' && new URLSearchParams(location.search).get('view') !== 'app') {
@@ -14946,10 +15024,19 @@ $('#auth-form').onsubmit = async event => {
   const form = event.currentTarget;
   const submit = $('#auth-submit');
   const errEl = $('#auth-error');
+  const agreeInput = $('#auth-agree');
+  if (authMode === 'signup' && agreeInput && !agreeInput.checked) {
+    errEl.textContent = 'Please agree to the Terms of Service, Privacy Policy, Cookies Policy, and GDPR DPA to create an account.';
+    errEl.hidden = false;
+    agreeInput.focus();
+    return;
+  }
   errEl.hidden = true; submit.disabled = true;
   submit.textContent = authMode === 'signup' ? 'Creating Account…' : 'Signing In…';
   try {
     const payload = Object.fromEntries(new FormData(form));
+    if (authMode === 'signup') payload.acceptedPolicies = Boolean(agreeInput?.checked);
+    else delete payload.acceptedPolicies;
     const data = await api(authMode === 'signup' ? '/api/auth/signup' : '/api/auth/login', payload);
     form.reset();
     if (String(data.user?.email || '').toLowerCase() === 'admin@jobhunta.com') {
@@ -14960,7 +15047,8 @@ $('#auth-form').onsubmit = async event => {
   } catch (error) {
     errEl.textContent = error.message; errEl.hidden = false;
   } finally {
-    submit.disabled = false; setAuthMode(authMode);
+    submit.disabled = false;
+    submit.textContent = authMode === 'signup' ? 'Create Account' : 'Sign In';
   }
 };
 

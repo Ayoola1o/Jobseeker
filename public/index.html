@@ -3,529 +3,387 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Job Hunta — Discover. Connect. Grow. Find local businesses, analyze leads with AI, and manage Gmail outreach.">
-  <title>Job Hunta — Discover. Connect. Grow.</title>
+  <meta name="description" content="Job Hunta Ai helps freelancers, agencies, and sales teams discover businesses, inspect websites, run structured research, and manage outreach directly from Gmail.">
+  <meta property="og:title" content="Job Hunta Ai — Business Discovery &amp; Gmail Outreach">
+  <meta property="og:description" content="Find qualified local and online businesses, analyze websites, and manage personalized outreach directly from your own Gmail account.">
+  <meta property="og:type" content="website">
+  <title>Job Hunta Ai — Find Qualified Businesses &amp; Start Better Conversations</title>
   <link rel="icon" type="image/png" href="/logo.png">
   <link rel="apple-touch-icon" href="/logo.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css?v=ui-refresh-v2">
-  <script type="module" src="/app.js"></script>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/site.css">
 </head>
-<body class="auth-checking">
-  <div id="auth-splash" class="auth-splash" aria-label="Loading Job Hunta workspace">
-    <img src="/logo-full.jpg" alt="Job Hunta — Discover. Connect. Grow." class="brand-logo-splash">
-  </div>
-  <section id="auth-screen" class="auth-screen">
-    <div class="auth-story">
-      <img src="/logo-full.jpg" alt="Job Hunta" class="brand-logo-auth-story">
-      <div class="auth-story-copy">
-        <h1>Find the right businesses.<br><em>Start better conversations.</em></h1>
-        <p>Discover new prospects, understand what they need, and manage every outreach conversation from one focused workspace.</p>
-        <div class="auth-feature-list">
-          <div><span class="auth-feature-icon" aria-hidden="true"></span><span><strong>Discover</strong><small>Find businesses that fit your ideal customer.</small></span></div>
-          <div><span class="auth-feature-icon" aria-hidden="true"></span><span><strong>Research</strong><small>Build context before you reach out.</small></span></div>
-          <div><span class="auth-feature-icon" aria-hidden="true"></span><span><strong>Connect</strong><small>Keep leads and conversations together.</small></span></div>
-        </div>
+<body>
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="site-container site-header-inner">
+      <a href="/" class="site-brand">
+        <img src="/logo.png" alt="Job Hunta Ai">
+        <span>Job Hunta Ai</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#capabilities">Features</a>
+        <a href="#workflow">Workflow</a>
+        <a href="#faq">FAQ</a>
+        <a href="/privacy">Privacy</a>
+        <a href="/terms">Terms</a>
+      </nav>
+
+      <div class="site-header-cta">
+        <a href="/app?mode=login" class="btn btn-primary btn-sm">Log In / Sign Up</a>
+      </div>
+
+      <button type="button" class="menu-toggle" id="menu-toggle" aria-expanded="false" aria-controls="mobile-menu" aria-label="Toggle navigation menu">
+        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/></svg>
+      </button>
+    </div>
+
+    <div class="mobile-menu" id="mobile-menu">
+      <a href="#capabilities">Features</a>
+      <a href="#workflow">Workflow</a>
+      <a href="#testimonials">Testimonials</a>
+      <a href="#faq">FAQ</a>
+      <a href="/privacy">Privacy Policy</a>
+      <a href="/terms">Terms of Service</a>
+      <div class="mobile-menu-actions">
+        <a href="/app?mode=login" class="btn btn-secondary">Log In</a>
+        <a href="/app?mode=signup" class="btn btn-primary">Sign Up</a>
       </div>
     </div>
-    <div class="auth-shell">
-      <div class="auth-brand">
-        <img src="/logo-full.jpg" alt="Job Hunta — Discover. Connect. Grow." class="brand-logo-auth">
-      </div>
-      <div class="surface auth-card">
-        <div class="auth-tabs" role="tablist">
-          <button id="tab-login" class="auth-tab active" type="button" role="tab" aria-selected="true">Sign In</button>
-          <button id="tab-signup" class="auth-tab" type="button" role="tab" aria-selected="false">Create Account</button>
-        </div>
-        <form id="auth-form" class="stack">
-          <label id="auth-name-wrap" hidden>Full Name
-            <div class="input-icon-wrap">
-              <span class="field-ico" aria-hidden="true">
-                <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-              </span>
-              <input name="name" id="auth-name" autocomplete="name" placeholder="e.g. Ayoola Adebisi" maxlength="80">
-            </div>
-          </label>
-          <label>Email Address
-            <div class="input-icon-wrap">
-              <span class="field-ico" aria-hidden="true">
-                <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
-              </span>
-              <input name="email" id="auth-email" type="email" autocomplete="email" placeholder="you@example.com" maxlength="254" required>
-            </div>
-          </label>
-          <label>Password
-            <div class="input-icon-wrap password-wrap">
-              <span class="field-ico" aria-hidden="true">
-                <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-              </span>
-              <input name="password" id="auth-password" type="password" autocomplete="current-password" placeholder="Enter your password" minlength="6" maxlength="128" required>
-              <button id="toggle-password" type="button" class="icon-ghost" aria-label="Show password">
-                <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>
-              </button>
-            </div>
-          </label>
-          <div id="auth-remember-row" class="auth-remember-row">
-            <label class="checkbox-inline">
-              <input type="checkbox" id="auth-remember" checked>
-              <span>Remember me</span>
-            </label>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="site-container hero-grid">
+        <div class="hero-copy">
+          <p class="hero-kicker">Job Hunta Ai</p>
+          <h1>Find qualified businesses. Start better conversations.</h1>
+          <p class="hero-lead">Discover local and online businesses, review website signals and contact details, run step-by-step research, and send personalized outreach straight from your own Gmail account.</p>
+          <div class="hero-actions">
+            <a href="/app?mode=signup" class="btn btn-primary">Get Started Free</a>
+            <a href="/app?mode=login" class="btn btn-secondary">Log In</a>
           </div>
-          <p id="auth-error" class="small" role="status" hidden></p>
-          <button id="auth-submit" type="submit" class="btn-lg">Sign In</button>
-        </form>
-        <p class="auth-switch small">
-          <span id="auth-switch-text">Don't have an account?</span>
-          <button id="auth-switch-btn" type="button" class="link-btn">Create Account</button>
-        </p>
-      </div>
-    </div>
-  </section>
+          <div class="hero-meta">
+            <span>Direct Gmail outreach</span>
+            <span aria-hidden="true">·</span>
+            <span>No credit card required</span>
+            <span aria-hidden="true">·</span>
+            <span>Built for freelancers &amp; agencies</span>
+          </div>
+        </div>
 
-  <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
-
-  <aside id="sidebar">
-    <div class="sidebar-top">
-      <a href="#dashboard" class="brand" aria-label="Job Hunta Home">
-        <img src="/logo.png" alt="Job Hunta" class="brand-logo-sidebar">
-      </a>
-      <button id="sidebar-close" class="sidebar-close" type="button" aria-label="Close navigation">
-        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
-      </button>
-    </div>
-    <nav aria-label="Workspace">
-      <div class="nav-group" role="group" aria-label="Workspace">
-        <span class="nav-group-label">WORKSPACE</span>
-      <a href="#dashboard">
-        <span class="nav-ico" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
-        Dashboard
-      </a>
-      <a href="#discover">
-        <span class="nav-ico" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span>
-        Find Businesses
-      </a>
-      <a href="#leads">
-        <span class="nav-ico" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg></span>
-        Saved Leads <small id="nav-leads-count" class="badge" hidden></small>
-      </a>
-      <a href="#business">
-        <span class="nav-ico" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/><path d="M10 6h4"/><path d="M10 10h4"/><path d="M10 14h4"/><path d="M10 18h4"/></svg></span>
-        Business Dossier
-      </a>
-      </div>
-      <div class="nav-group" role="group" aria-label="Pipeline">
-        <span class="nav-group-label">PIPELINE</span>
-      <a href="#research">
-        <span class="nav-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4M8 10.5h5m-2.5-2.5v5"/></svg></span>
-        Research Queue
-      </a>
-      <a href="#agents">
-        <span class="nav-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2m16 0h2M9 13h.01M15 13h.01M9 17h6"/></svg></span>
-        Agent Studio
-      </a>
-      <a href="#inbox">
-        <span class="nav-ico" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg></span>
-        Inbox <small id="nav-inbox-count" class="badge" hidden></small>
-      </a>
-      <a href="#broadcast">
-        <span class="nav-ico" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></svg></span>
-        Campaigns &amp; Calls
-      </a>
-      </div>
-      <div class="nav-group" role="group" aria-label="Account">
-        <span class="nav-group-label">ACCOUNT</span>
-      <a href="#profile">
-        <span class="nav-ico" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></span>
-        Profile &amp; Usage
-      </a>
-      <a href="#settings">
-        <span class="nav-ico" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></span>
-        Settings
-      </a>
-      </div>
-    </nav>
-    <div class="sidebar-footer">
-      <div id="sidebar-user"><i></i> Personal workspace</div>
-      <button id="logout-btn" class="secondary logout-btn" type="button">
-        <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
-        Log out
-      </button>
-    </div>
-  </aside>
-
-  <main>
-    <header class="topbar">
-      <div class="header-left">
-        <button id="menu-toggle" class="hamburger" type="button" aria-label="Toggle navigation" aria-expanded="false" aria-controls="sidebar">
-          <span></span><span></span><span></span>
-        </button>
-        <a href="#dashboard" class="mobile-topbar-brand" aria-label="Job Hunta Home">
-          <img src="/logo.png" alt="Job Hunta" class="brand-logo-mobile">
-        </a>
-        <div class="global-search-wrap">
-          <span class="search-ico" aria-hidden="true">
-            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-          </span>
-          <input id="global-search" type="search" placeholder="Search leads, businesses..." aria-label="Search leads and businesses">
+        <div class="hero-media">
+          <img src="/assets/images/landing-hero.jpg" alt="Modern sunlit workspace with a laptop ready for business research and outreach" referrerpolicy="no-referrer">
         </div>
       </div>
-      <div class="actions header-actions">
-        <label class="header-persona-wrap" title="Switch active Outreach Persona" aria-label="Switch active Outreach Persona">
-          <span class="persona-user-ico" aria-hidden="true">
-            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-          </span>
-          <select id="header-persona-select" class="header-persona-select" aria-label="Active Outreach Persona">
-            <option value="web_dev">Web Developer</option>
-            <option value="digital_marketer">Digital Marketer</option>
-            <option value="seo_specialist">SEO Specialist</option>
-            <option value="social_media">Social Media Manager</option>
-            <option value="shopify_cro">Shopify / E-Com CRO</option>
-            <option value="full_agency">Full-Service Agency</option>
-          </select>
-        </label>
-        <button id="header-settings-btn" class="icon-circle" type="button" aria-label="Settings" title="Settings">
-          <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
-        </button>
-        <div class="notif-wrap">
-          <button id="header-bell-btn" class="icon-circle" type="button" aria-label="Notifications" title="Notifications" aria-expanded="false" aria-controls="notif-popover">
-            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
-            <span id="bell-dot" class="bell-dot" hidden></span>
-          </button>
-          <div id="notif-popover" class="surface notif-popover" role="region" aria-label="Notifications" hidden></div>
+    </section>
+
+    <section id="capabilities" class="section">
+      <div class="site-container">
+        <div class="section-head">
+          <h2>Everything needed from search to reply</h2>
+          <p>Replace scattered spreadsheets, manual tab-hopping, and cold email copy-pasting with one structured workspace.</p>
         </div>
-        <button id="header-avatar-btn" class="avatar-btn" type="button" aria-label="Profile and usage" title="Profile &amp; Usage">AA</button>
-      </div>
-    </header>
 
-    <div id="gmp-quota-banner" class="gmp-quota-banner" role="alert" hidden>
-      <span>
-        Google Maps Platform quota reached. If you are the app owner, visit
-        <a href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors" target="_blank" rel="noopener noreferrer">maps developer site</a>
-        for instructions to update your account.
-      </span>
-    </div>
-
-    <div class="content">
-      <p id="notice" role="status" hidden></p>
-
-      <section id="dashboard" class="page">
-        <div id="dashboard-content"></div>
-      </section>
-
-      <section id="research" class="page" hidden aria-labelledby="research-title">
-        <div id="research-content"></div>
-      </section>
-
-      <section id="agents" class="page" hidden aria-labelledby="agents-title">
-        <div id="agents-content"></div>
-      </section>
-
-      <section id="discover" class="page" hidden>
-        <div class="discover-hero">
-          <div id="discover-live-wrap">
-            <div class="discover-hero-copy">
-              <h1>Discover Businesses.<br>Find New Opportunities.</h1>
-              <p>Search local businesses and online stores, then review websites and public contacts before adding prospects.</p>
-            </div>
-            <form id="search" class="surface search-bar-card">
-              <label class="search-seg"><span id="industry-label">Industry or Niche</span>
-                <input name="industry" id="industry-input" list="industries" placeholder="e.g. Beauty and Skincare, Real Estate, Fitness" minlength="2" maxlength="60" required>
-                <datalist id="industries"></datalist>
-              </label>
-              <label class="search-seg"><span id="country-label">Country</span>
-                <input name="country" id="country-input" list="countries" placeholder="e.g. United States, United Kingdom, Nigeria" maxlength="60">
-                <datalist id="countries">
-                  <option value="United States"></option>
-                  <option value="United Kingdom"></option>
-                  <option value="Canada"></option>
-                  <option value="Nigeria"></option>
-                  <option value="Australia"></option>
-                  <option value="Germany"></option>
-                  <option value="France"></option>
-                  <option value="South Africa"></option>
-                  <option value="United Arab Emirates"></option>
-                  <option value="Global / Online"></option>
-                </datalist>
-              </label>
-              <label class="search-seg no-div"><span id="city-label">State, Region or City</span>
-                <input name="city" id="city-input" placeholder="e.g. California, Texas, London, Lagos, or Online" minlength="2" maxlength="75" required>
-              </label>
-              <button type="submit" class="search-submit-btn" id="search-submit-btn">Search Businesses</button>
-            </form>
-            <div class="discover-advanced-trigger-row">
-              <button type="button" id="discover-advanced-toggle" class="discover-advanced-btn" aria-expanded="false" aria-controls="discover-advanced-panel">
-                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="9" cy="18" r="2"/></svg>
-                <span>Advanced</span>
-              </button>
-            </div>
-            <div id="discover-advanced-panel" class="discover-advanced-panel" hidden>
-              <div class="discover-advanced-body">
-                <label class="advanced-inline-field" id="seg-rank-mode"><span>Search Depth</span>
-                  <select name="rankMode" id="rank-mode" form="search">
-                    <option value="all">All Channels &amp; Ranks (Automatic)</option>
-                    <option value="low" data-min-tier="2">Low-Ranked Focus (Pages 3–11)</option>
-                    <option value="deep_15" data-min-tier="3">Deep Low-Rank Focus (Pages 6–15)</option>
-                    <option value="deep_19" data-min-tier="4">Ultra-Low Rank Focus (Pages 9–19)</option>
-                    <option value="deep_full" data-min-tier="5">Deepest Full Sweep (Pages 1–25+)</option>
-                  </select>
-                </label>
-                <div class="nonstop-controls-row" id="nonstop-controls-row">
-                  <label class="nonstop-pill">
-                    <input type="checkbox" id="nonstop-toggle" checked>
-                    <span>Non-Stop Auto-Relay (35s Chunks · Query &amp; Zone Expansion)</span>
-                  </label>
-                  <label class="nonstop-pill">
-                    <input type="checkbox" id="autocomb-toggle" checked>
-                    <span>Live Auto-Comb Websites for Emails &amp; Tech</span>
-                  </label>
-                </div>
+        <div class="bento-grid">
+          <article class="bento-card span-2">
+            <div class="bento-card-visual">
+              <div class="bento-copy">
+                <p class="bento-index">01. Business Discovery</p>
+                <h3>Find businesses by industry, city, or platform</h3>
+                <p>Search local listings, Shopify and WooCommerce stores, newsletters, and public directories. Automatically inspect websites for contact emails, phone numbers, social links, and detected tech stacks.</p>
+              </div>
+              <div class="bento-media">
+                <img src="/assets/images/landing-discovery.jpg" alt="Research laptop displaying clean structured prospect panels" referrerpolicy="no-referrer">
               </div>
             </div>
-            <div class="popular-chips" id="popular-chips-row">
-              <span>Popular Searches:</span>
-              <button type="button" class="chip-pill" data-industry="Clothing & Fashion">Clothing &amp; Fashion</button>
-              <button type="button" class="chip-pill" data-industry="Cosmetics & Skincare">Skincare</button>
-              <button type="button" class="chip-pill" data-industry="Dentists">Dentists</button>
-              <button type="button" class="chip-pill" data-industry="Restaurants">Restaurants</button>
-              <button type="button" class="chip-pill" data-industry="Real estate">Real Estate</button>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-copy">
+              <p class="bento-index">02. Lead Dossiers</p>
+              <h3>Keep every detail and touchpoint organized</h3>
+              <p>Open any saved business to inspect website audit notes, custom priority tags, chronological email history, replies, and personal notes in one view. Use Smart Match to rank leads by plain-English description, image, or audio.</p>
             </div>
-          </div>
-        </div>
+          </article>
 
-        <div id="leadgen-playbook-strip" class="playbook-strip"></div>
-
-        <form id="inspect-url" class="surface search url-inspector">
-          <label>Direct Shopify Store or Website Inspector
-            <input name="website" type="text" placeholder="Paste any Shopify store or website URL (e.g. allbirds.com or store.myshopify.com)…" required>
-          </label>
-          <label>City / Market (optional)
-            <input name="city" placeholder="e.g. Lagos / Online">
-          </label>
-          <button class="btn-soft" type="submit">
-            <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/></svg>
-            Comb URL &amp; Open Dossier
-          </button>
-        </form>
-
-        <div class="surface results-panel">
-          <div class="results-panel-head">
-            <div>
-              <h2>Search Results <small id="results-count" class="small"></small></h2>
+          <article class="bento-card">
+            <div class="bento-copy">
+              <p class="bento-index">03. Agent Studio</p>
+              <h3>Run structured research investigations</h3>
+              <p>Queue single businesses or entire lead folders through a 7-step research workflow that builds evidence-backed outreach drafts. Pause, continue from where a run stopped, retry failed steps, or export logs and drafts as CSV.</p>
             </div>
-            <div class="actions results-filter-row">
-              <select id="results-platform-filter" class="inline-select" aria-label="Filter by detected platform">
-                <option value="">All Platforms</option>
-                <option value="shopify">Shopify</option>
-                <option value="woocommerce">WooCommerce</option>
-                <option value="bigcommerce">BigCommerce</option>
-                <option value="wix_ecommerce">Wix Ecommerce</option>
-                <option value="squarespace_commerce">Squarespace Commerce</option>
-                <option value="beehiiv">beehiiv</option>
-                <option value="substack">Substack</option>
-                <option value="ghost">Ghost</option>
-                <option value="kit">Kit (ConvertKit)</option>
-                <option value="mailchimp">Mailchimp</option>
-                <option value="mailerlite">MailerLite</option>
-                <option value="brevo">Brevo</option>
-                <option value="aweber">AWeber</option>
-                <option value="getresponse">GetResponse</option>
-                <option value="activecampaign">ActiveCampaign</option>
-                <option value="klaviyo">Klaviyo</option>
-                <option value="constant_contact">Constant Contact</option>
-                <option value="hubspot">HubSpot</option>
-                <option value="systeme_io">Systeme.io</option>
-                <option value="leadpages">Leadpages</option>
-                <option value="unbounce">Unbounce</option>
-                <option value="instapage">Instapage</option>
-                <option value="clickfunnels">ClickFunnels</option>
-                <option value="webflow">Webflow</option>
-                <option value="carrd">Carrd</option>
-                <option value="framer">Framer</option>
-              </select>
-              <select id="results-confidence-filter" class="inline-select" aria-label="Filter by verification confidence">
-                <option value="0">All Confidence</option>
-                <option value="90">Strongly Verified (90+)</option>
-                <option value="75">High Confidence (75+)</option>
-                <option value="50">Possible Usage (50+)</option>
-              </select>
-              <select id="results-contact-filter" class="inline-select" aria-label="Filter by contact availability">
-                <option value="">All Contacts</option>
-                <option value="has_email">Has Email</option>
-                <option value="has_phone">Has Phone</option>
-                <option value="has_pages">Has Landing / Newsletter Pages</option>
-              </select>
-              <select id="results-filter" class="inline-select" aria-label="Filter search results">
-                <option value="">All Channels</option>
-                <option value="shopify">Shopify stores only</option>
-                <option value="ecommerce">Stores, ESPs &amp; Marketplaces</option>
-                <option value="rented_platform">Link-in-Bio &amp; Directories Only</option>
-                <option value="new_domains">New Domains (crt.sh) &amp; Launches</option>
-                <option value="reddit">Hiring, Reddit &amp; Ad Spenders</option>
-                <option value="low">Low-ranked (Rank #21+ / Page 3+)</option>
-                <option value="ultra_low">Ultra-low ranked (Rank #81+ / Page 9+)</option>
-              </select>
-              <button id="stop-search" class="danger" type="button" hidden>Stop Scraping</button>
-              <button id="save-all" class="btn-soft" type="button" hidden>Save all results</button>
-              <button id="export-results-csv" class="btn-soft" type="button" hidden>Export CSV</button>
-              <button id="clear-results" class="secondary btn-clear-results" type="button" hidden>
-                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>
-                Clear results
-              </button>
+          </article>
+
+          <article class="bento-card span-2">
+            <div class="bento-copy">
+              <p class="bento-index">04. Gmail Outreach Inbox</p>
+              <h3>Send and track replies from your own Gmail address</h3>
+              <p>Draft tailored messages signed with your profile name and business name, send directly through your connected Gmail account, and sync replies into each lead's timeline. Your OAuth token stays strictly in memory while your tab is open.</p>
             </div>
+            <ul class="bento-detail-list">
+              <li><strong>Gmail Scopes Used</strong><span>gmail.send · gmail.readonly</span></li>
+              <li><strong>Sending Control</strong><span>Explicit user-initiated send</span></li>
+              <li><strong>Token Storage</strong><span>In-memory only</span></li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="workflow" class="section">
+      <div class="site-container">
+        <div class="section-head">
+          <h2>How Job Hunta Ai works</h2>
+          <p>Go from a fresh market search to an organized, reply-ready outreach pipeline in three clear steps.</p>
+        </div>
+
+        <div class="workflow-row">
+          <div class="workflow-step">
+            <p class="bento-index">Step 01</p>
+            <h3>Discover &amp; filter</h3>
+            <p>Enter an industry and location or paste a store URL. Filter results by platform, email availability, priority tag, and outreach status, then save leads into folders.</p>
           </div>
-          <div id="results-quick-filters" class="results-quick-filters" aria-label="Filter search results by priority tag and outreach status" hidden></div>
-          <div id="scrape-banner" class="scrape-banner" role="status" aria-live="polite" hidden>
-            <span><i class="pulse" aria-hidden="true"></i> <strong id="scrape-status">Scraping businesses…</strong></span>
-            <div class="scrape-banner-right">
-              <span id="scrape-metrics" class="small"></span>
-              <button id="banner-stop-search" class="danger btn-xs" type="button" hidden>Stop Scraping</button>
+          <div class="workflow-step">
+            <p class="bento-index">Step 02</p>
+            <h3>Research &amp; qualify</h3>
+            <p>Run website audits or Agent Studio investigations to uncover real gaps, capture contact details, and draft grounded emails matched to your business profile.</p>
+          </div>
+          <div class="workflow-step">
+            <p class="bento-index">Step 03</p>
+            <h3>Send &amp; follow up</h3>
+            <p>Connect Gmail when you are ready to send. Review every draft, sync incoming replies into the lead timeline, and export CSV records whenever you need them.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="testimonials" class="section">
+      <div class="site-container">
+        <div class="section-head">
+          <h2>What outbound teams are saying</h2>
+          <p>How freelancers, studios, and small sales teams use Job Hunta Ai to turn research into real replies.</p>
+        </div>
+
+        <div class="testimonials-grid">
+          <article class="testimonial-card">
+            <blockquote>“We used to spend half a Monday copying Shopify leads and checking websites in separate tabs. Now Agent Studio packages the research notes and drafts straight into our Gmail workflow, cutting our weekly prep time by about 6 hours.”</blockquote>
+            <div class="testimonial-author">
+              <strong>Tunde Okafor</strong>
+              <span>Founder, Northgate Web Studio</span>
             </div>
-          </div>
-          <div id="discover-telemetry-strip" class="discover-telemetry-strip" hidden></div>
-          <div id="results" aria-live="polite"></div>
-          <div id="results-pagination" class="pagination" hidden></div>
+          </article>
+
+          <article class="testimonial-card">
+            <blockquote>“Having custom tags, a full chronological timeline, and reply syncing inside one lead dossier stopped follow-ups from slipping through the cracks. Our team tracks every conversation from first email to reply without juggling spreadsheets.”</blockquote>
+            <div class="testimonial-author">
+              <strong>Hannah Lindqvist</strong>
+              <span>Outbound Lead, Brightline Commerce</span>
+            </div>
+          </article>
+
+          <article class="testimonial-card">
+            <blockquote>“What won me over was transparency—every draft shows my real name and business name, Gmail tokens aren't stored in local storage, and I can export complete investigation logs and emails as CSV anytime.”</blockquote>
+            <div class="testimonial-author">
+              <strong>David Alvarez</strong>
+              <span>SEO Consultant, Alvarez Digital</span>
+            </div>
+          </article>
         </div>
-      </section>
+      </div>
+    </section>
 
-      <section id="leads" class="page" hidden>
-        <div class="heading section-title">
-          <div>
-            <h1>Saved Leads</h1>
-            <p>Manage, filter, and organize your discovered business leads.</p>
+    <section id="faq" class="section">
+      <div class="site-container faq-layout">
+        <div class="faq-intro">
+          <h2>Frequently asked questions</h2>
+          <p>Answers to the most common questions about discovery, Gmail privacy, billing, and data ownership. Need help? Email <a href="mailto:ayoolaadebisi5@gmail.com">ayoolaadebisi5@gmail.com</a>.</p>
+        </div>
+
+        <div class="faq-list">
+          <details class="faq-item">
+            <summary>
+              <span>How does Job Hunta Ai connect to and protect my Gmail account?</span>
+              <span class="faq-icon" aria-hidden="true">+</span>
+            </summary>
+            <div class="faq-answer">
+              Connecting Gmail is optional and uses Google OAuth with only <code>gmail.send</code> and <code>gmail.readonly</code>. Your access token stays strictly in browser memory during your active session—never in cookies or <code>localStorage</code>—and we follow the Google API Services User Data Policy Limited Use rules. You can revoke access anytime in Settings or at <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener noreferrer">myaccount.google.com/permissions</a>.
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>
+              <span>Do emails send automatically without my review?</span>
+              <span class="faq-icon" aria-hidden="true">+</span>
+            </summary>
+            <div class="faq-answer">
+              No. You can inspect every draft inside Agent Studio or the Outreach Inbox, edit it to match your tone (automatically populated with your name and business name from your profile), and click Send manually whenever you are ready.
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>
+              <span>Is there a free plan, and how do paid plans work?</span>
+              <span class="faq-icon" aria-hidden="true">+</span>
+            </summary>
+            <div class="faq-answer">
+              Yes. You can create a free Basic account with no credit card required to test discovery, saved leads, and dossiers. Optional paid tiers (Silver, Gold, Premium, and Diamond) unlock higher daily quotas and deeper search depth, governed by our <a href="/terms#plans-quotas">billing terms</a>.
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>
+              <span>What happens if an Agent Studio investigation stops partway through?</span>
+              <span class="faq-icon" aria-hidden="true">+</span>
+            </summary>
+            <div class="faq-answer">
+              You never lose completed research steps. Use the <strong>Continue</strong> button to resume from where the job stopped, <strong>Retry</strong> to re-run failed steps immediately, or the manual send button if an email did not send.
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>
+              <span>Can I export my leads, logs, and generated emails?</span>
+              <span class="faq-icon" aria-hidden="true">+</span>
+            </summary>
+            <div class="faq-answer">
+              Yes. You can export search results, saved leads, and complete Agent Studio investigation logs with generated email drafts directly to CSV anytime.
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>
+              <span>Is Job Hunta Ai compliant with GDPR, cookies, and anti-spam rules?</span>
+              <span class="faq-icon" aria-hidden="true">+</span>
+            </summary>
+            <div class="faq-answer">
+              We provide full transparency through our <a href="/privacy">Privacy Policy</a> (including email marketing privacy), <a href="/cookies">Cookies Policy</a> (strictly necessary cookies only—zero ad-tracking cookies), and <a href="/dpa">GDPR Data Processing Agreement</a>. Outbound senders remain responsible for honoring opt-outs and applicable messaging laws.
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section class="cta-section">
+      <div class="site-container">
+        <div class="cta-band">
+          <div class="cta-band-copy">
+            <h2>Ready to build a sharper outreach pipeline?</h2>
+            <p>Create your free workspace to start saving leads and organizing outreach. Review our <a href="/privacy">Privacy Policy</a> and <a href="/terms">Terms of Service</a> anytime.</p>
           </div>
-          <div class="actions">
-            <button id="smart-match-btn" class="btn-soft" type="button">Smart Match</button>
-            <button id="manage-tags" class="btn-soft" type="button">Manage Tags</button>
-            <button id="enrich-all" class="btn-soft" type="button">Find missing emails</button>
-            <button id="import" class="btn-soft" type="button">Import CSV</button>
-            <button id="export" class="btn-soft" type="button">Export CSV</button>
-            <button id="add" type="button">
-              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
-              Add Lead
-            </button>
+          <div class="cta-band-actions">
+            <a href="/app?mode=signup" class="btn btn-light">Create Free Account</a>
+            <a href="/app?mode=login" class="btn btn-ghost-dark">Log In</a>
           </div>
         </div>
-        <div id="leads-kpi-grid" class="kpi-grid"></div>
-        <div id="leads-folders" class="folders-section" hidden></div>
-        <div id="leads-mob-opp-pills" class="mob-opp-pills" aria-label="Quick opportunity filters"></div>
-        <div class="filters-bar" id="lead-filters">
-          <div class="pill-input-wrap">
-            <span class="search-ico" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span>
-            <input id="filter-query" type="search" placeholder="Search leads..." aria-label="Search leads">
-          </div>
-          <select id="filter-status" aria-label="Filter by status">
-            <option value="">All Status</option>
-            <option value="New">New</option>
-            <option value="Needs email">Needs email</option>
-            <option value="Contacted">Contacted</option>
-            <option value="Follow-up due">Follow-up due</option>
-            <option value="Replied">Replied</option>
-            <option value="Interested">Interested</option>
-            <option value="Declined">Declined</option>
-            <option value="Out of office">Out of office</option>
-            <option value="Unsubscribed">Unsubscribed</option>
-            <option value="Bounced">Bounced</option>
-          </select>
-          <select id="filter-opportunity" aria-label="Filter by ranking and performance">
-            <option value="">All Ranking &amp; Performance</option>
-            <option value="persona-match">Best Matches for My Persona</option>
-            <option value="bad-rank">Bad Search Ranking (Rank #11+)</option>
-            <option value="very-low-rank">Very Low Ranking (Rank #21+ / Page 3+)</option>
-            <option value="bad-performance">Bad Website Performance / Audit (&lt;75/100)</option>
-            <option value="no-website">No Official Website</option>
-            <option value="rented-platform">Link-in-Bio / Rented Directory Only</option>
-            <option value="new-domain">Newly Registered Domains (crt.sh) &amp; Launches</option>
-            <option value="hiring-intent">Actively Hiring / Buyer-Intent Leads</option>
-            <option value="visitor-hit">Visited Your Website (Hot Visitors)</option>
-            <option value="verified-email">MX / Reply-Verified Emails Only</option>
-            <option value="no-socials">No Social Media Presence</option>
-            <option value="no-lead-capture">Missing Lead Form / Live Chat</option>
-            <option value="low-rating">Low or No Map Rating (&lt;4.2★)</option>
-          </select>
-          <select id="filter-platform" aria-label="Filter by platform">
-            <option value="">All Platforms</option>
-            <option value="Shopify">Shopify</option>
-            <option value="WooCommerce">WooCommerce</option>
-            <option value="WordPress">WordPress</option>
-            <option value="Wix">Wix</option>
-            <option value="Squarespace">Squarespace</option>
-            <option value="Webflow">Webflow</option>
-          </select>
-          <select id="filter-tag" aria-label="Filter by custom tag">
-            <option value="">All Tags</option>
-          </select>
-          <select id="filter-sort" aria-label="Sort leads">
-            <option value="recent">Sort: Newest</option>
-            <option value="ai-score">Sort: Highest AI Lead Score (Hot First)</option>
-            <option value="intent-surge">Sort: Highest Buyer-Intent Surge</option>
-            <option value="worst-rank">Sort: Worst Search Rank First</option>
-            <option value="worst-audit">Sort: Worst Website Performance First</option>
-            <option value="due">Follow-up date</option>
-            <option value="name">Business name (A–Z)</option>
-          </select>
-        </div>
-        <div class="surface table-card">
-          <div id="lead-summary" class="table-meta small"></div>
-          <div id="lead-list"></div>
-          <div id="leads-pagination" class="pagination" hidden></div>
-        </div>
-      </section>
-
-      <section id="business" class="page" hidden>
-        <div id="business-detail"></div>
-      </section>
-
-      <section id="inbox" class="page" hidden>
-        <div id="inbox-content"></div>
-      </section>
-
-      <section id="broadcast" class="page" hidden>
-        <div id="broadcast-content"></div>
-      </section>
-
-      <section id="profile" class="page" hidden>
-        <div id="profile-content"></div>
-      </section>
-
-      <section id="settings" class="page" hidden>
-        <div id="settings-content"></div>
-      </section>
-    </div>
+      </div>
+    </section>
   </main>
 
-  <nav class="mobile-bottom-nav" aria-label="Mobile navigation">
-    <a href="#dashboard">
-      <span class="mob-ico" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
-      <small>Home</small>
-    </a>
-    <a href="#leads">
-      <span class="mob-ico" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
-      <small>Leads</small>
-    </a>
-    <a href="#research">
-      <span class="mob-ico" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4M8 10.5h5m-2.5-2.5v5"/></svg></span>
-      <small>Research</small>
-    </a>
-    <a href="#inbox">
-      <span class="mob-ico" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg></span>
-      <small>Inbox</small>
-    </a>
-    <a href="#profile">
-      <span class="mob-ico" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></span>
-      <small>Profile</small>
-    </a>
-  </nav>
+  <footer class="site-footer">
+    <div class="site-container">
+      <div class="footer-grid">
+        <div class="footer-brand-col">
+          <a href="/" class="site-brand">
+            <img src="/logo.png" alt="Job Hunta Ai">
+            <span>Job Hunta Ai</span>
+          </a>
+          <p>Business discovery, lead research, and one-to-one Gmail outreach organized inside one focused workspace.</p>
+        </div>
 
-  <dialog id="dialog">
-    <div class="heading">
-      <h2 id="dialog-title"></h2>
-      <button id="close" class="icon-circle" type="button" aria-label="Close">
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
-      </button>
+        <div class="footer-col">
+          <h4>Product</h4>
+          <ul>
+            <li><a href="#capabilities">Features</a></li>
+            <li><a href="#workflow">How it works</a></li>
+            <li><a href="/app?mode=login">Log In</a></li>
+            <li><a href="/app?mode=signup">Create Account</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h4>Legal</h4>
+          <ul>
+            <li><a href="/privacy">Privacy Policy</a></li>
+            <li><a href="/terms">Terms of Service</a></li>
+            <li><a href="/cookies">Cookies Policy</a></li>
+            <li><a href="/dpa">GDPR DPA</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h4>Contact</h4>
+          <ul>
+            <li><a href="mailto:ayoolaadebisi5@gmail.com">ayoolaadebisi5@gmail.com</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <span>© 2026 Job Hunta Ai. All rights reserved.</span>
+        <div class="footer-bottom-links">
+          <a href="/privacy">Privacy</a>
+          <a href="/terms">Terms</a>
+          <a href="/cookies">Cookies</a>
+          <a href="/dpa">DPA</a>
+        </div>
+      </div>
     </div>
-    <div id="dialog-body"></div>
-  </dialog>
+  </footer>
+
+  <div id="cookie-notice" class="cookie-notice" role="region" aria-label="Cookies notice" hidden>
+    <p>Job Hunta Ai uses only strictly necessary session cookies and local preferences—no advertising cookies. Read our <a href="/cookies">Cookies Policy</a>.</p>
+    <div class="cookie-notice-actions">
+      <a href="/cookies" class="btn btn-ghost-dark btn-sm">Learn More</a>
+      <button type="button" id="cookie-accept" class="btn btn-light btn-sm">Got it</button>
+    </div>
+  </div>
+
+  <script>
+    const menuBtn = document.getElementById('menu-toggle');
+    const mobileMenu = document.getElementById('mobile-menu');
+    if (menuBtn && mobileMenu) {
+      menuBtn.addEventListener('click', () => {
+        const open = mobileMenu.classList.toggle('is-open');
+        menuBtn.setAttribute('aria-expanded', String(open));
+      });
+      mobileMenu.querySelectorAll('a').forEach(link => {
+        link.addEventListener('click', () => {
+          mobileMenu.classList.remove('is-open');
+          menuBtn.setAttribute('aria-expanded', 'false');
+        });
+      });
+    }
+    const cookieNotice = document.getElementById('cookie-notice');
+    const cookieAccept = document.getElementById('cookie-accept');
+    if (cookieNotice && cookieAccept) {
+      try {
+        if (!localStorage.getItem('jh_cookie_notice_ack')) cookieNotice.hidden = false;
+      } catch {
+        cookieNotice.hidden = false;
+      }
+      cookieAccept.addEventListener('click', () => {
+        try { localStorage.setItem('jh_cookie_notice_ack', '1'); } catch {}
+        cookieNotice.hidden = true;
+      });
+    }
+    const testimonialCards = document.querySelectorAll('.testimonial-card');
+    if (testimonialCards.length && 'IntersectionObserver' in window && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      document.documentElement.classList.add('has-reveal');
+      const revealObserver = new IntersectionObserver((entries, observer) => {
+        entries.forEach(entry => {
+          if (entry.isIntersecting) {
+            entry.target.classList.add('is-visible');
+            observer.unobserve(entry.target);
+          }
+        });
+      }, { threshold: 0.12, rootMargin: '0px 0px -24px 0px' });
+      testimonialCards.forEach(card => revealObserver.observe(card));
+    }
+  </script>
 </body>
 </html>

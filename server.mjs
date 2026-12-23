@@ -1878,6 +1878,29 @@ const sessions = new Map();
 const searches = new Map();
 const files = {
   '/': ['index.html', 'text/html; charset=utf-8'],
+  '/landing': ['index.html', 'text/html; charset=utf-8'],
+  '/landing/': ['index.html', 'text/html; charset=utf-8'],
+  '/landing.html': ['index.html', 'text/html; charset=utf-8'],
+  '/app': ['app.html', 'text/html; charset=utf-8'],
+  '/app/': ['app.html', 'text/html; charset=utf-8'],
+  '/app.html': ['app.html', 'text/html; charset=utf-8'],
+  '/login': ['app.html', 'text/html; charset=utf-8'],
+  '/signup': ['app.html', 'text/html; charset=utf-8'],
+  '/privacy': ['privacy.html', 'text/html; charset=utf-8'],
+  '/privacy/': ['privacy.html', 'text/html; charset=utf-8'],
+  '/privacy.html': ['privacy.html', 'text/html; charset=utf-8'],
+  '/terms': ['terms.html', 'text/html; charset=utf-8'],
+  '/terms/': ['terms.html', 'text/html; charset=utf-8'],
+  '/terms.html': ['terms.html', 'text/html; charset=utf-8'],
+  '/cookies': ['cookies.html', 'text/html; charset=utf-8'],
+  '/cookies/': ['cookies.html', 'text/html; charset=utf-8'],
+  '/cookies.html': ['cookies.html', 'text/html; charset=utf-8'],
+  '/dpa': ['dpa.html', 'text/html; charset=utf-8'],
+  '/dpa/': ['dpa.html', 'text/html; charset=utf-8'],
+  '/dpa.html': ['dpa.html', 'text/html; charset=utf-8'],
+  '/site.css': ['site.css', 'text/css; charset=utf-8'],
+  '/assets/images/landing-hero.jpg': ['assets/images/landing-hero.jpg', 'image/jpeg'],
+  '/assets/images/landing-discovery.jpg': ['assets/images/landing-discovery.jpg', 'image/jpeg'],
   '/admin': ['admin.html', 'text/html; charset=utf-8'],
   '/admin/': ['admin.html', 'text/html; charset=utf-8'],
   '/admin.html': ['admin.html', 'text/html; charset=utf-8'],
@@ -8785,7 +8808,7 @@ export async function handleRequest(req, res) {
     if (req.method === 'GET' && Object.hasOwn(files, path)) {
       const [file, contentType] = files[path];
       let content = await readFile(new URL('./public/' + file, import.meta.url));
-      if (path === '/') {
+      if (file === 'app.html') {
         const rawUserCookie = req.headers.cookie?.match(/(?:^|;\s*)jobhunta_user=([\w.-]+)/)?.[1] || '';
         const cookieUser = unsealCookie(rawUserCookie);
         const bodyClass = (cookieUser?.id && cookieUser?.email) ? '' : 'auth-locked';
@@ -8826,7 +8849,10 @@ export async function handleRequest(req, res) {
     if (cookiesToSet.length) res.setHeader('Set-Cookie', cookiesToSet);
 
     if (req.method === 'POST' && path === '/api/auth/signup') {
-      const { name, email, password, senderService } = await readJson(req);
+      const { name, email, password, senderService, acceptedPolicies } = await readJson(req);
+      if (acceptedPolicies === false) {
+        fail(400, 'Please agree to the Terms of Service, Privacy Policy, Cookies Policy, and GDPR DPA to create an account.');
+      }
       if (typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 80) {
         fail(400, 'Enter your name (2–80 characters).');
       }
@@ -8840,11 +8866,13 @@ export async function handleRequest(req, res) {
       if (existing) {
         fail(409, 'An account with this email already exists. Please sign in.');
       }
+      const acceptedAt = acceptedPolicies === true ? new Date().toISOString() : null;
       const user = await createUserAccount({ name, email, password, senderService });
       user.isAdmin = isAdminUser(user.email);
+      if (acceptedAt) user.acceptedPoliciesAt = acceptedAt;
       recordPlatformTelemetry('signups', 1, {
         actor: user.email,
-        eventSummary: `New account registered: ${user.name} (${user.email})`
+        eventSummary: `New account registered: ${user.name} (${user.email})${acceptedAt ? ' [policies accepted]' : ''}`
       });
       session.user = user;
       session.userId = user.id;
