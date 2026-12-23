@@ -416,6 +416,35 @@ form.stack,.stack{display:grid;gap:14px}
 /* Tables & Pagination */
 .results-panel,.table-card{overflow:hidden}
 .results-panel-head{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:15px 20px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.dash-summary-bar{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;padding:0;margin-bottom:16px;overflow:hidden;border:1px solid var(--line);border-radius:12px;background:#fff}
+.dash-summary-bar-mob{grid-template-columns:1fr;margin-bottom:12px;border-radius:12px;background:#fff;border:1px solid var(--line)}
+.dash-summary-item{display:grid;gap:6px;padding:16px 20px;border:0;border-right:1px solid var(--line);border-radius:0;background:transparent;color:var(--ink);text-align:left;cursor:pointer;transition:background .15s var(--ease)}
+.dash-summary-item:last-child{border-right:0}
+.dash-summary-bar-mob .dash-summary-item{border-right:0;border-bottom:1px solid var(--line);padding:12px 14px}
+.dash-summary-bar-mob .dash-summary-item:last-child{border-bottom:0}
+.dash-summary-item:hover{background:#f4f9f8}
+.dash-summary-head{display:flex;align-items:center;gap:8px}
+.dash-summary-ico{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;background:#e6f4f1;color:var(--green-dark);flex-shrink:0}
+.dash-summary-item.is-emerald .dash-summary-ico{background:#e7f7ef;color:#047857}
+.dash-summary-item.is-blue .dash-summary-ico{background:#eff6ff;color:#1d4ed8}
+.dash-summary-label{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:650;color:var(--muted)}
+.dash-live-dot{width:8px;height:8px;border-radius:999px;background:#10b981;box-shadow:0 0 0 3px rgba(16,185,129,.22);animation:dashLivePulse 1.6s ease-in-out infinite}
+@keyframes dashLivePulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(.82);opacity:.65}}
+.dash-summary-val-row{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.dash-summary-val-row strong{font-size:26px;line-height:1.1;letter-spacing:-.02em;font-variant-numeric:tabular-nums;color:var(--ink)}
+.dash-summary-sub{font-size:12px;color:var(--muted);font-weight:500}
+.results-quick-filters{display:flex;flex-direction:column;gap:8px;padding:12px 20px;border-bottom:1px solid var(--line);background:#f8fbfb}
+.results-quick-filters[hidden]{display:none !important}
+.quick-filter-group{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.quick-filter-label{font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-right:4px;white-space:nowrap}
+.quick-filter-pill{display:inline-flex;align-items:center;gap:6px;min-height:28px;padding:4px 10px;border-radius:999px;border:1px solid var(--line);background:#fff;color:var(--ink);font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;transition:background .13s var(--ease),border-color .13s var(--ease),color .13s var(--ease)}
+.quick-filter-pill:hover{border-color:var(--green);background:#f0f9f7}
+.quick-filter-pill.is-active{background:var(--qf-bg,var(--green));border-color:var(--qf-dot,var(--green));color:var(--qf-text,#fff)}
+.quick-filter-dot{width:7px;height:7px;border-radius:999px;background:var(--qf-dot,var(--green));flex-shrink:0}
+.quick-filter-count{font-family:var(--font-mono);font-size:11px;font-weight:700;opacity:.75}
+.quick-filter-reset{align-self:flex-start;padding:3px 10px;min-height:26px;font-size:12px;border-radius:6px;border:1px solid var(--line);background:#fff;color:var(--muted);cursor:pointer}
+.quick-filter-reset:hover{color:var(--ink);border-color:var(--ink)}
+@media (max-width:720px){.dash-summary-bar{grid-template-columns:1fr}.dash-summary-item{border-right:0;border-bottom:1px solid var(--line)}.dash-summary-item:last-child{border-bottom:0}.results-quick-filters{padding:10px 14px}}
 .table-meta{padding:9px 20px;border-bottom:1px solid var(--line);background:#fafcfc}
 .scrape-banner{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 20px;background:#eef8f4;border-bottom:1px solid #cceadf;font-size:13px;flex-wrap:wrap}
 .scrape-banner.done{background:#f8fbfa;border-bottom-color:var(--line)}

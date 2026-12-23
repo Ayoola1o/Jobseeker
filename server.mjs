@@ -4301,7 +4301,8 @@ export async function streamSearch(res, industry, city, rankMode = 'all', reserv
   const omnichannelReason = extraOpts.omnichannelReason || '';
   const nonStop = extraOpts.nonStop !== false;
   const startStage = Math.max(0, Number(extraOpts.startStage) || 0);
-  const chunkBudgetMs = Math.max(200, Number(extraOpts.chunkBudgetMs) || SCRAPE_CHUNK_BUDGET_MS);
+  const defaultChunkBudgetMs = isServerless ? 22000 : SCRAPE_CHUNK_BUDGET_MS;
+  const chunkBudgetMs = Math.max(200, Number(extraOpts.chunkBudgetMs) || defaultChunkBudgetMs);
 
   try {
     res.setTimeout?.(0);
@@ -8608,6 +8609,19 @@ Service Offered: ${senderSettings?.senderService || persona.defaultService}`;
 }
 
 async function readJson(req, limit = 512000) {
+  if (req && req.body !== undefined && req.body !== null) {
+    if (typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+      if (Array.isArray(req.body)) fail(400, 'Invalid form data.');
+      return req.body;
+    }
+    const raw = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : String(req.body);
+    if (Buffer.byteLength(raw, 'utf8') > limit) fail(413, 'Request is too large.');
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) fail(400, 'Invalid form data.');
+      return parsed;
+    } catch { fail(400, 'Invalid form data.'); }
+  }
   let size = 0;
   const chunks = [];
   for await (const chunk of req) {

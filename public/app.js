@@ -183,6 +183,11 @@ let b2bResults = [];
 let b2bTotalIndexed = 0;
 let b2bSelectedIds = new Set();
 let b2bLoading = false;
+let resultsQuickTagFilter = '';
+let resultsQuickStatusFilter = '';
+let dashActiveAgentRuns = 0;
+let dashAgentRunsFetchedAt = 0;
+let dashAgentRunsFetching = false;
 let campaignView = 'sequences';
 let selectedSeqId = 'audit_call_closer';
 let searchGeneration = 0;
@@ -1976,6 +1981,28 @@ function renderDashboard() {
   const contactedCount = leads.filter(l => (l.threads?.length || 0) > 0).length;
   const responseRate = contactedCount ? Math.round((repliedCount / contactedCount) * 100) : 0;
   const withEmailCount = leads.filter(l => l.email).length;
+  const convertedCount = leads.filter(l => l.classification === 'interested').length;
+  const conversionRate = leads.length ? Math.round((convertedCount / leads.length) * 100) : 0;
+  const activeSearchesTotal = (streamActive ? 1 : 0) + dashActiveAgentRuns;
+  if (currentUser?.id && !dashAgentRunsFetching && Date.now() - dashAgentRunsFetchedAt > 30_000) {
+    dashAgentRunsFetching = true;
+    const ownerAtFetch = currentUser.id;
+    api('/api/agents/runs').then(payload => {
+      if (currentUser?.id !== ownerAtFetch) return;
+      const activeRuns = Array.isArray(payload?.runs)
+        ? payload.runs.filter(r => r.status === 'queued' || r.status === 'running').length
+        : 0;
+      dashAgentRunsFetchedAt = Date.now();
+      if (activeRuns !== dashActiveAgentRuns) {
+        dashActiveAgentRuns = activeRuns;
+        if (location.hash === '#dashboard' || !location.hash || location.hash === '#') renderDashboard();
+      }
+    }).catch(() => {
+      dashAgentRunsFetchedAt = Date.now();
+    }).finally(() => {
+      dashAgentRunsFetching = false;
+    });
+  }
 
   // --- Mobile Home Layout (matches mobile-home.png on <= 640px) ---
   const mobWrap = create('div', '', 'mobile-home-wrap');
@@ -2040,7 +2067,36 @@ function renderDashboard() {
   addQuick('mail', 'Inbox', '#inbox');
   addQuick('settings', 'Settings', '#settings');
 
-  mobSheet.append(mobKpis, ctaBanner, mobQuickHead, mobQuick);
+  const mobSummaryBar = create('div', '', 'dash-summary-bar dash-summary-bar-mob');
+  const buildSummaryMetric = (icoName, label, value, sub, onClick, isLive = false, tone = '') => {
+    const item = create('button', '', `dash-summary-item${tone ? ` is-${tone}` : ''}`);
+    item.type = 'button';
+    item.setAttribute('aria-label', `${label}: ${value}. ${sub}`);
+    const head = create('div', '', 'dash-summary-head');
+    const ico = create('span', '', 'dash-summary-ico');
+    ico.append(iconEl(icoName, 16));
+    const lblWrap = create('span', '', 'dash-summary-label');
+    if (isLive) {
+      const dot = create('span', '', 'dash-live-dot');
+      dot.setAttribute('aria-hidden', 'true');
+      lblWrap.append(dot);
+    }
+    lblWrap.append(document.createTextNode(label));
+    head.append(ico, lblWrap);
+    const valRow = create('div', '', 'dash-summary-val-row');
+    valRow.append(create('strong', String(value)), create('span', sub, 'dash-summary-sub'));
+    item.append(head, valRow);
+    item.onclick = onClick;
+    return item;
+  };
+  const openActiveSearches = () => { location.hash = (!streamActive && dashActiveAgentRuns > 0) ? '#agents' : '#discover'; };
+  mobSummaryBar.append(
+    buildSummaryMetric('search', 'Active Searches', activeSearchesTotal, `${usage.searchesToday || 0} today`, openActiveSearches, activeSearchesTotal > 0, 'teal'),
+    buildSummaryMetric('trendingUp', 'Converted Leads', convertedCount, `${conversionRate}% rate`, () => jumpToLeadsFilter('Interested'), false, 'emerald'),
+    buildSummaryMetric('messageCircle', 'Avg. Response Rate', `${responseRate}%`, `${repliedCount}/${contactedCount || 0} replied`, () => { location.hash = '#inbox'; }, false, 'blue')
+  );
+
+  mobSheet.append(mobSummaryBar, mobKpis, ctaBanner, mobQuickHead, mobQuick);
   mobWrap.append(mobHero, mobSheet);
 
   // --- Desktop Dashboard Layout (matches desktop-dashboard.png) ---
@@ -2058,6 +2114,18 @@ function renderDashboard() {
   );
   headerBar.classList.add('dash-welcome');
   headerBar.append(titleWrap, rightActions);
+
+  const summaryBar = create('div', '', 'surface dash-summary-bar');
+  summaryBar.setAttribute('role', 'region');
+  summaryBar.setAttribute('aria-label', 'Summary performance metrics');
+  const activeSearchSub = activeSearchesTotal > 0
+    ? `${streamActive ? 'Live scrape running' : ''}${streamActive && dashActiveAgentRuns > 0 ? ' · ' : ''}${dashActiveAgentRuns > 0 ? `${dashActiveAgentRuns} agent run${dashActiveAgentRuns === 1 ? '' : 's'}` : ''} · ${usage.searchesToday || 0} today`
+    : `${usage.searchesToday || 0} search${(usage.searchesToday || 0) === 1 ? '' : 'es'} run today`;
+  summaryBar.append(
+    buildSummaryMetric('search', 'Total Active Searches', activeSearchesTotal, activeSearchSub, openActiveSearches, activeSearchesTotal > 0, 'teal'),
+    buildSummaryMetric('trendingUp', 'Converted Leads', convertedCount, `${conversionRate}% of ${leads.length} saved lead${leads.length === 1 ? '' : 's'}`, () => jumpToLeadsFilter('Interested'), false, 'emerald'),
+    buildSummaryMetric('messageCircle', 'Average Response Rate', `${responseRate}%`, `${repliedCount} repl${repliedCount === 1 ? 'y' : 'ies'} from ${contactedCount} contacted`, () => { location.hash = '#inbox'; }, false, 'blue')
+  );
 
   const kpiGrid = create('div', '', 'kpi-grid');
   const makeKpi = (icoName, value, label, trend, targetStatus) => {
@@ -2188,7 +2256,7 @@ function renderDashboard() {
   }
   botRow.append(sourceCard, recentCard);
 
-  deskWrap.append(headerBar, kpiGrid, midRow, botRow);
+  deskWrap.append(headerBar, summaryBar, kpiGrid, midRow, botRow);
   container.replaceChildren(mobWrap, deskWrap, renderActionQueue());
 }
 
@@ -6287,7 +6355,136 @@ function getVisibleSearchResults() {
     list = list.filter(item => ((item.detectedLandingPages?.length || 0) + (item.detectedNewsletterPages?.length || 0)) > 0);
   }
 
+  if (resultsQuickTagFilter) {
+    const customTags = getCustomTags();
+    list = list.filter(item => {
+      const saved = duplicate(item);
+      if (!saved) return resultsQuickTagFilter === '__untagged__';
+      return matchesTagFilter(saved, resultsQuickTagFilter, customTags);
+    });
+  }
+
+  if (resultsQuickStatusFilter) {
+    list = list.filter(item => getSearchResultOutreachStatus(item) === resultsQuickStatusFilter);
+  }
+
   return list;
+}
+
+function getSearchResultOutreachStatus(item) {
+  const saved = duplicate(item);
+  if (!saved) return 'Not saved';
+  return leadStatus(saved);
+}
+
+function renderResultsQuickFilters() {
+  const bar = $('#results-quick-filters');
+  if (!bar) return;
+  if (!results.length) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    return;
+  }
+  bar.hidden = false;
+  bar.replaceChildren();
+
+  const allTags = getCustomTags();
+  const validTagIds = new Set(allTags.map(t => t.id));
+  const tagCounts = new Map();
+  const statusCounts = new Map();
+  let untaggedCount = 0;
+
+  for (const item of results) {
+    const st = getSearchResultOutreachStatus(item);
+    statusCounts.set(st, (statusCounts.get(st) || 0) + 1);
+    const saved = duplicate(item);
+    const tagIds = saved ? normalizeLeadTagIds(saved.tags, validTagIds) : [];
+    if (!tagIds.length) untaggedCount++;
+    for (const id of tagIds) tagCounts.set(id, (tagCounts.get(id) || 0) + 1);
+  }
+
+  // Show all priority tags plus any other custom tag present in the current results
+  const visibleTags = allTags.filter(t => t.category === 'priority' || (tagCounts.get(t.id) || 0) > 0 || resultsQuickTagFilter === t.id);
+
+  const tagGroup = create('div', '', 'quick-filter-group');
+  tagGroup.append(create('span', 'Priority tag:', 'quick-filter-label'));
+  const makePill = (label, count, active, onClick, palette = null) => {
+    const b = create('button', '', `quick-filter-pill${active ? ' is-active' : ''}`);
+    b.type = 'button';
+    b.setAttribute('aria-pressed', active ? 'true' : 'false');
+    if (palette) {
+      b.style.setProperty('--qf-dot', palette.dot);
+      b.style.setProperty('--qf-bg', palette.bg);
+      b.style.setProperty('--qf-text', palette.text);
+      const dot = create('span', '', 'quick-filter-dot');
+      dot.setAttribute('aria-hidden', 'true');
+      b.append(dot);
+    }
+    b.append(document.createTextNode(label));
+    if (count !== null && count !== undefined) {
+      b.append(create('span', String(count), 'quick-filter-count'));
+    }
+    b.onclick = onClick;
+    return b;
+  };
+
+  tagGroup.append(makePill('All', results.length, !resultsQuickTagFilter, () => {
+    resultsQuickTagFilter = '';
+    resultsPage = 1;
+    renderResults();
+    scheduleDiscoveryPersist(true);
+  }));
+  for (const tag of visibleTags) {
+    tagGroup.append(makePill(tag.name, tagCounts.get(tag.id) || 0, resultsQuickTagFilter === tag.id, () => {
+      resultsQuickTagFilter = resultsQuickTagFilter === tag.id ? '' : tag.id;
+      resultsPage = 1;
+      renderResults();
+      scheduleDiscoveryPersist(true);
+    }, getTagPalette(tag.color)));
+  }
+  if (untaggedCount > 0 || resultsQuickTagFilter === '__untagged__') {
+    tagGroup.append(makePill('Untagged', untaggedCount, resultsQuickTagFilter === '__untagged__', () => {
+      resultsQuickTagFilter = resultsQuickTagFilter === '__untagged__' ? '' : '__untagged__';
+      resultsPage = 1;
+      renderResults();
+      scheduleDiscoveryPersist(true);
+    }));
+  }
+
+  const statusOrder = ['Not saved', 'New', 'Needs email', 'Contacted', 'Replied', 'Interested', 'Follow-up due', 'Out of office', 'Declined', 'Unsubscribed', 'Bounced'];
+  const coreStatuses = new Set(['Not saved', 'New', 'Needs email', 'Contacted', 'Replied', 'Interested']);
+  const visibleStatuses = statusOrder.filter(st => coreStatuses.has(st) || (statusCounts.get(st) || 0) > 0 || resultsQuickStatusFilter === st);
+
+  const statusGroup = create('div', '', 'quick-filter-group');
+  statusGroup.append(create('span', 'Outreach status:', 'quick-filter-label'));
+  statusGroup.append(makePill('All', results.length, !resultsQuickStatusFilter, () => {
+    resultsQuickStatusFilter = '';
+    resultsPage = 1;
+    renderResults();
+    scheduleDiscoveryPersist(true);
+  }));
+  for (const st of visibleStatuses) {
+    statusGroup.append(makePill(st, statusCounts.get(st) || 0, resultsQuickStatusFilter === st, () => {
+      resultsQuickStatusFilter = resultsQuickStatusFilter === st ? '' : st;
+      resultsPage = 1;
+      renderResults();
+      scheduleDiscoveryPersist(true);
+    }));
+  }
+
+  bar.append(tagGroup, statusGroup);
+
+  if (resultsQuickTagFilter || resultsQuickStatusFilter) {
+    const clearPillsBtn = button('Reset quick filters', () => {
+      resultsQuickTagFilter = '';
+      resultsQuickStatusFilter = '';
+      resultsPage = 1;
+      renderResults();
+      scheduleDiscoveryPersist(true);
+    }, 'quick-filter-reset');
+    clearPillsBtn.type = 'button';
+    bar.append(clearPillsBtn);
+  }
 }
 
 function saveDiscoverySession() {
@@ -6306,6 +6503,8 @@ function saveDiscoverySession() {
     results: cleanItems,
     resultsPage,
     resultsFilter: $('#results-filter')?.value || '',
+    resultsQuickTagFilter,
+    resultsQuickStatusFilter,
     activeSearchFolder: activeSearchFolder || '',
     formState: {
       industry: $('#industry-input')?.value || '',
@@ -6400,6 +6599,8 @@ function restoreDiscoverySession(userId) {
       $('#rank-mode').value = hasOpt ? fs.rankMode : 'all';
     }
     if (parsed.resultsFilter !== undefined && $('#results-filter')) $('#results-filter').value = parsed.resultsFilter;
+    resultsQuickTagFilter = typeof parsed.resultsQuickTagFilter === 'string' ? parsed.resultsQuickTagFilter : '';
+    resultsQuickStatusFilter = typeof parsed.resultsQuickStatusFilter === 'string' ? parsed.resultsQuickStatusFilter : '';
 
     renderResults();
     updateScrapeBanner();
@@ -6427,11 +6628,14 @@ function clearSearchResults() {
   results = [];
   resultsPage = 1;
   activeSearchFolder = '';
+  resultsQuickTagFilter = '';
+  resultsQuickStatusFilter = '';
   if ($('#results-filter')) $('#results-filter').value = '';
   if ($('#results-platform-filter')) $('#results-platform-filter').value = '';
   if ($('#results-confidence-filter')) $('#results-confidence-filter').value = '0';
   if ($('#results-contact-filter')) $('#results-contact-filter').value = '';
   discoverTelemetry = null;
+  renderResultsQuickFilters();
   renderDiscoverTelemetryStrip();
   if (currentUser?.id) {
     try { localStorage.removeItem(userDiscoveryKey(currentUser.id)); } catch {}
@@ -6519,6 +6723,7 @@ function buildDomainResolutionTrail(item, { mode = 'compact' } = {}) {
 }
 
 function renderResults() {
+  renderResultsQuickFilters();
   const visibleResults = getVisibleSearchResults();
   const unsavedCount = visibleResults.filter(item => !duplicate(item)).length;
   const saveAllBtn = $('#save-all');
@@ -10831,7 +11036,7 @@ function renderProfile() {
         currentUser = res.user;
         account.user = res.user;
         updateHeaderBadges();
-        renderDiscoverMetaBar();
+        syncDiscoverTierControls();
         renderProfile();
       }
       report(`Promo code ${code.toUpperCase()} redeemed! Your workspace is now on ${getActiveTier().displayLabel}.`);
@@ -11615,7 +11820,7 @@ function renderSettings() {
       }
       settings.autoEnrichDiscovery = Boolean(toggleInput.checked);
       autoSaveSettings();
-      renderDiscoverMetaBar();
+      syncDiscoverTierControls();
       renderSettings();
       report(settings.autoEnrichDiscovery
         ? 'Enabled Auto-Comb Websites during live discovery.'
@@ -13151,7 +13356,7 @@ $('#search').onsubmit = async event => {
       }
       if (currentStage === 0 && currentUser?.usage) {
         currentUser.usage.searchesToday = (currentUser.usage.searchesToday || 0) + 1;
-        renderDiscoverMetaBar();
+        syncDiscoverTierControls();
         renderProfile();
       }
 
@@ -13170,7 +13375,7 @@ $('#search').onsubmit = async event => {
           if (msg.totalStages) totalStages = msg.totalStages;
           if (msg.omnichannelCharged && currentStage === 0 && currentUser?.usage) {
             currentUser.usage.advancedSearchesToday = (currentUser.usage.advancedSearchesToday || 0) + 1;
-            renderDiscoverMetaBar();
+            syncDiscoverTierControls();
             renderProfile();
           }
         } else if (msg.type === 'status') {
