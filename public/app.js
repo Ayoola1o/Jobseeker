@@ -6021,6 +6021,7 @@ async function renderAgentStudio() {
       });
 
       const acts = create('div', '', 'actions agent-run-actions');
+      const hasRetryingTask = tasks.some(task => task.status === 'retrying');
       const hasFailedTask = tasks.some(task => task.status === 'failed' || task.status === 'cancelled' || task.status === 'skipped');
       let performSendEmail = null;
       const isDraftSent = draftRow?.status === 'sent';
