@@ -1,4 +1,4 @@
-import { CheerioCrawler, LogLevel, MemoryStorageBackend, log } from 'crawlee';
+import { CheerioCrawler, Configuration, LogLevel, MemoryStorageBackend, log } from 'crawlee';
 import { resolveCanonicalDomain } from '../public/discovery.mjs';
 
 log.setLevel(LogLevel.ERROR);
@@ -146,6 +146,12 @@ export async function crawlBusinessWebsite({
   };
 
   const crawler = new CheerioCrawler({
+    configuration: new Configuration({
+      // Vercel's Node runtime has no `ps` executable. Keep Crawlee's system
+      // monitor from spawning its process-tree probe during short serverless crawls.
+      memoryMbytes: 1024,
+      systemInfoIntervalMillis: 60_000
+    }),
     storageBackend: new MemoryStorageBackend(),
     httpClient: {
       async sendRequest(request, options = {}) {
