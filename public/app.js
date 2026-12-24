@@ -4570,6 +4570,13 @@ async function renderAgentStudio() {
   let historySearchQuery = '';
   let historyStatusFilter = 'all';
   let cachedRuns = [];
+  const expandedTasksByRun = new Map();
+  const autoSeededRuns = new Set();
+  const lastRunProgressPct = new Map();
+  const lastTaskStatusByRun = new Map();
+  const lastRunFetchAt = new Map();
+  let refreshingRunTaskKey = '';
+  let runRefreshInFlight = false;
   const AGENT_STATUS_FILTERS = [
     ['all', 'All statuses'],
     ['active', 'Active (Queued + Running)'],
@@ -5860,11 +5867,28 @@ async function renderAgentStudio() {
         main.append(titleLine, create('span', metaParts.join(' · '), 'agent-history-meta'));
 
         const progWrap = create('div', '', 'agent-history-progress');
-        const track = create('div', '', 'agent-progress-track');
+        const isRunActive = run.status === 'running' || run.status === 'queued';
+        const track = create('div', '', `agent-progress-track${isRunActive ? ' is-active' : ''}${run.status === 'failed' ? ' is-failed' : ''}`);
+        track.setAttribute('role', 'progressbar');
+        track.setAttribute('aria-valuemin', '0');
+        track.setAttribute('aria-valuemax', '100');
+        track.setAttribute('aria-valuenow', String(pct));
+        track.setAttribute('aria-label', `${run.business?.name || 'Investigation'} progress`);
         const fill = create('div', '', 'agent-progress-fill');
         fill.style.width = `${pct}%`;
         track.append(fill);
-        progWrap.append(track, create('small', `${completed}/${total} steps (${pct}%)`));
+        const miniRail = create('div', '', 'agent-mini-rail');
+        miniRail.setAttribute('aria-hidden', 'true');
+        const segCount = Math.min(Math.max(total, 1), 10);
+        for (let i = 0; i < segCount; i += 1) {
+          let segState = 'pending';
+          if (i < completed) segState = 'complete';
+          else if (i === completed && run.status === 'running') segState = 'running';
+          else if (i === completed && run.status === 'queued') segState = 'queued';
+          else if (i === completed && run.status === 'failed') segState = 'failed';
+          miniRail.append(create('span', '', `agent-mini-seg is-${segState}`));
+        }
+        progWrap.append(track, miniRail, create('small', `${completed}/${total} steps (${pct}%)`));
         main.append(progWrap);
 
         const side = create('div', '', 'agent-history-side');
@@ -5889,14 +5913,119 @@ async function renderAgentStudio() {
     historyCard.append(head, listEl);
   }
 
-  async function showRun(runId, autoAdvance = true) {
+  async function refreshRunStep(runId, taskKey = '') {
+    if (!runId || runRefreshInFlight) return;
+    runRefreshInFlight = true;
+    refreshingRunTaskKey = taskKey || '__all__';
+    const currentDetail = detailCard.querySelector('.agent-live-refresh');
+    if (currentDetail) currentDetail.classList.add('is-spinning');
+    if (taskKey) {
+      const safeKey = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(taskKey) : taskKey;
+      const targetRow = detailCard.querySelector(`.agent-task[data-task-key="${safeKey}"]`);
+      const liveHint = targetRow?.querySelector('.agent-task-live-hint');
+      if (liveHint) {
+        liveHint.hidden = false;
+        liveHint.textContent = 'Checking live progress…';
+        liveHint.classList.add('is-refreshing');
+      }
+      targetRow?.classList.add('is-refreshing');
+    }
+    try {
+      await showRun(runId, false, { focusTaskKey: taskKey });
+    } finally {
+      runRefreshInFlight = false;
+      refreshingRunTaskKey = '';
+      const btnNow = detailCard.querySelector('.agent-live-refresh');
+      if (btnNow) btnNow.classList.remove('is-spinning');
+    }
+  }
+
+  async function showRun(runId, autoAdvance = true, opts = {}) {
     selectedAgentRunId = runId;
     syncStudioViewMode();
     try {
       const info = await api(`/api/agents/runs/${encodeURIComponent(runId)}`);
       if (!detailCard.isConnected || currentUser?.id !== ownerId) return;
-      const { run, tasks = [], activity = [], dossier, opportunities = [], draft } = info;
+      lastRunFetchAt.set(runId, Date.now());
+      const { run, tasks = [], activity = [], messages = [], dossier, opportunities = [], draft } = info;
       const completedSteps = tasks.filter(task => task.status === 'complete').length;
+      const totalSteps = tasks.length || 7;
+      const pct = totalSteps ? Math.round((completedSteps / totalSteps) * 100) : 0;
+      const isRunActive = run.status === 'running' || run.status === 'queued';
+
+      // Track previous percentage & task transitions for smooth progress animation
+      const prevPct = lastRunProgressPct.has(runId) ? lastRunProgressPct.get(runId) : 0;
+      lastRunProgressPct.set(runId, pct);
+      const prevStatusMap = lastTaskStatusByRun.get(runId) || new Map();
+      const changedTaskKeys = new Set();
+      const nextStatusMap = new Map();
+      for (const task of tasks) {
+        const key = task.task_key || task.agent_key;
+        nextStatusMap.set(key, task.status);
+        if (prevStatusMap.size && prevStatusMap.get(key) !== task.status) {
+          changedTaskKeys.add(key);
+        }
+      }
+      lastTaskStatusByRun.set(runId, nextStatusMap);
+
+      // Persist expanded step drawers across polling updates
+      if (!expandedTasksByRun.has(runId)) expandedTasksByRun.set(runId, new Set());
+      const expandedSet = expandedTasksByRun.get(runId);
+      if (!autoSeededRuns.has(runId)) {
+        autoSeededRuns.add(runId);
+        const autoOpenTask = tasks.find(t => t.last_error || t.status === 'failed' || t.status === 'retrying')
+          || tasks.find(t => t.status === 'running')
+          || null;
+        if (autoOpenTask) expandedSet.add(autoOpenTask.task_key || autoOpenTask.agent_key);
+      } else {
+        for (const task of tasks) {
+          if (task.last_error && changedTaskKeys.has(task.task_key || task.agent_key)) {
+            expandedSet.add(task.task_key || task.agent_key);
+          }
+        }
+      }
+      if (opts.focusTaskKey) expandedSet.add(opts.focusTaskKey);
+
+      // Build human-readable short labels and live activity lookup per task
+      const formatStepState = st => {
+        if (st === 'complete') return 'Complete';
+        if (st === 'running') return 'Running';
+        if (st === 'retrying') return 'Retrying';
+        if (st === 'queued') return 'Queued';
+        if (st === 'failed') return 'Failed';
+        if (st === 'cancelled') return 'Cancelled';
+        if (st === 'skipped') return 'Skipped';
+        return 'Waiting';
+      };
+      const buildStepFeed = task => {
+        const key = task.task_key || task.agent_key;
+        const events = [];
+        for (const item of activity) {
+          if (item.task_key && item.task_key === key) {
+            events.push({
+              kind: item.event_type || 'activity',
+              text: item.message || String(item.event_type || 'Updated').replaceAll('_', ' '),
+              at: item.created_at || ''
+            });
+          }
+        }
+        for (const msg of messages) {
+          if (msg.task_key === key || (msg.task_id && msg.task_id === task.id)) {
+            const raw = msg.content && typeof msg.content === 'object'
+              ? (msg.content.message || msg.content.summary || '')
+              : String(msg.content || '');
+            if (!raw) continue;
+            // Avoid exact duplicates with activity lines
+            if (events.some(ev => ev.text === raw && ev.at === msg.created_at)) continue;
+            events.push({
+              kind: msg.message_type || 'message',
+              text: raw,
+              at: msg.created_at || ''
+            });
+          }
+        }
+        return events.sort((a, b) => Date.parse(b.at || 0) - Date.parse(a.at || 0));
+      };
 
       // Top nav bar with Back button
       const topNav = create('div', '', 'agent-detail-nav');
@@ -5954,14 +6083,26 @@ async function renderAgentStudio() {
       const detailTitle = create('div', '', 'stack-xs');
       detailTitle.append(
         create('h2', run.business?.name || 'Business investigation'),
-        create('p', `${run.business?.industry || 'Business'}${run.business?.city ? ` · ${run.business.city}` : ''} · Started ${fmtDate(run.created_at)} · ${completedSteps}/${tasks.length || 7} steps complete`, 'small')
+        create('p', `${run.business?.industry || 'Business'}${run.business?.city ? ` · ${run.business.city}` : ''} · Started ${fmtDate(run.created_at)} · ${completedSteps}/${totalSteps} steps complete (${pct}%)`, 'small agent-detail-subtitle')
       );
       titleRow.append(detailTitle);
 
-      const progress = create('div', '', 'agent-progress-track');
+      const progress = create('div', '', `agent-progress-track agent-progress-lg${isRunActive ? ' is-active' : ''}${run.status === 'failed' ? ' is-failed' : ''}`);
+      progress.setAttribute('role', 'progressbar');
+      progress.setAttribute('aria-valuemin', '0');
+      progress.setAttribute('aria-valuemax', '100');
+      progress.setAttribute('aria-valuenow', String(pct));
+      progress.setAttribute('aria-label', 'Investigation overall progress');
       const progressFill = create('div', '', 'agent-progress-fill');
-      progressFill.style.width = `${tasks.length ? Math.round((completedSteps / tasks.length) * 100) : 0}%`;
+      progressFill.style.width = `${prevPct}%`;
       progress.append(progressFill);
+      if (prevPct !== pct) {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            if (progressFill.isConnected) progressFill.style.width = `${pct}%`;
+          });
+        });
+      }
 
       // Resolve recipient & draft info early so we can show Ready-to-Send banner & action button clearly
       const draftRow = draft ? (draft.outreach_drafts || draft) : null;
@@ -6013,12 +6154,12 @@ async function renderAgentStudio() {
         tabBtns[key] = b;
         detailTabBar.append(b);
       };
-      addDetailTab('process', `Process (${completedSteps}/${tasks.length || 7})`);
+      addDetailTab('process', `Process (${completedSteps}/${totalSteps})`);
       addDetailTab('results', `Results & Dossier${opportunities.length ? ` (${opportunities.length})` : ''}`);
       if (draftRow) addDetailTab('email', draftRow.status === 'sent' ? 'Email (Sent)' : 'Email & Send');
       addDetailTab('activity', `Activity (${activity.length})`);
 
-      // Process Panel (expandable step rows)
+      // Process Panel (live summary strip + interactive 7-stage rail + animated expandable step rows)
       const processPanel = create('div', '', 'agent-detail-panel');
       tabPanels.process = processPanel;
       const formatTaskError = msg => {
@@ -6029,48 +6170,272 @@ async function renderAgentStudio() {
         }
         return clean;
       };
+
+      const runningTask = tasks.find(t => t.status === 'running');
+      const retryingTask = tasks.find(t => t.status === 'retrying');
+      const failedTask = tasks.find(t => t.status === 'failed');
+      const nextPendingTask = tasks.find(t => t.status === 'pending' || t.status === 'queued');
+      const focusTask = runningTask || retryingTask || failedTask || nextPendingTask || tasks[tasks.length - 1] || null;
+      const focusLabel = focusTask ? (info.agents?.[focusTask.agent_key]?.label || focusTask.agent_key.replaceAll('_', ' ')) : '';
+      const focusDesc = focusTask ? (info.agents?.[focusTask.agent_key]?.description || '') : '';
+
+      // Live summary strip showing what is being done right now
+      const liveStrip = create('div', '', `agent-live-strip is-${runningTask ? 'running' : retryingTask ? 'retrying' : failedTask ? 'failed' : run.status === 'complete' ? 'complete' : isRunActive ? 'queued' : 'idle'}`);
+      const liveCopy = create('div', '', 'agent-live-copy');
+      const liveTitleText = runningTask
+        ? `Running step ${tasks.indexOf(runningTask) + 1} of ${totalSteps}: ${focusLabel}`
+        : retryingTask
+          ? `Retry scheduled: ${focusLabel}`
+          : failedTask
+            ? `Stopped at step ${tasks.indexOf(failedTask) + 1}: ${focusLabel}`
+            : run.status === 'complete'
+              ? `All ${totalSteps} investigation steps completed`
+              : run.status === 'queued' && focusTask
+                ? `Queued — next up: ${focusLabel}`
+                : focusTask
+                  ? `Paused before ${focusLabel}`
+                  : 'Waiting to start';
+      const liveSubText = runningTask
+        ? (buildStepFeed(runningTask)[0]?.text || focusDesc || 'Working through this stage now.')
+        : retryingTask
+          ? (retryingTask.available_at && Date.parse(retryingTask.available_at) > Date.now()
+              ? `Next attempt in ${fmtDuration(Date.parse(retryingTask.available_at) - Date.now())}. Click any step below to inspect details.`
+              : 'Ready to retry. Click "Retry" below to run immediately.')
+          : failedTask
+            ? (formatTaskError(failedTask.last_error) || 'Click the failed step to inspect error details and retry.')
+            : run.status === 'complete'
+              ? 'Click any stage below to review collected findings, sources, and step logs.'
+              : 'Click any stage below to inspect what it does and check live progress.';
+      liveCopy.append(
+        create('strong', liveTitleText, 'agent-live-title'),
+        create('span', liveSubText, 'agent-live-sub')
+      );
+      const liveRight = create('div', '', 'agent-live-actions');
+      liveRight.append(create('span', `${completedSteps}/${totalSteps} · ${pct}%`, 'agent-live-count'));
+      const refreshBtn = btnWithIcon('rotateCcw', 'Refresh', async () => {
+        await refreshRunStep(run.id);
+      }, `btn-soft agent-live-refresh${runRefreshInFlight ? ' is-spinning' : ''}`, 13);
+      refreshBtn.type = 'button';
+      refreshBtn.setAttribute('aria-label', 'Refresh investigation progress');
+      liveRight.append(refreshBtn);
+      liveStrip.append(liveCopy, liveRight);
+      if (runningTask || run.status === 'queued' || retryingTask) {
+        const scanTrack = create('div', '', 'agent-live-scan');
+        scanTrack.setAttribute('aria-hidden', 'true');
+        scanTrack.append(create('span', '', 'agent-live-scan-bar'));
+        liveStrip.append(scanTrack);
+      }
+      processPanel.append(liveStrip);
+
+      // Interactive 7-stage progress rail (click a stage to jump to & expand it)
+      const stageRail = create('div', '', 'agent-stage-rail');
+      stageRail.setAttribute('role', 'group');
+      stageRail.setAttribute('aria-label', 'Investigation stages');
+      const taskRowRefs = new Map();
+
       const taskList = create('ol', '', 'agent-task-list');
       tasks.forEach((task, idx) => {
-        const row = create('li', '', `agent-task agent-task-${task.status}`);
+        const taskKey = task.task_key || task.agent_key;
         const label = info.agents?.[task.agent_key]?.label || task.agent_key.replaceAll('_', ' ');
+        const desc = info.agents?.[task.agent_key]?.description || '';
+        const stepFeed = buildStepFeed(task);
+        const isExpanded = expandedSet.has(taskKey);
+        const isJustUpdated = changedTaskKeys.has(taskKey);
+        const isRefreshingThis = refreshingRunTaskKey === taskKey;
+        const summaryLines = summarizeTaskOutput(task);
+        const checkpointEntries = task.checkpoint && typeof task.checkpoint === 'object'
+          ? Object.entries(task.checkpoint).filter(([, v]) => v !== null && v !== undefined && v !== '')
+          : [];
+
+        // Interactive rail segment
+        const railBtn = create('button', '', `agent-stage-seg is-${task.status}${isExpanded ? ' is-selected' : ''}`);
+        railBtn.type = 'button';
+        railBtn.title = `${idx + 1}. ${label} — ${formatStepState(task.status)}`;
+        railBtn.setAttribute('aria-label', `Inspect step ${idx + 1}: ${label} (${formatStepState(task.status)})`);
+        if (task.status === 'running') railBtn.setAttribute('aria-current', 'step');
+        const railBar = create('span', '', 'agent-stage-bar');
+        railBar.append(create('span', '', 'agent-stage-bar-fill'));
+        const railMeta = create('span', '', 'agent-stage-meta');
+        railMeta.append(
+          create('span', String(idx + 1), 'agent-stage-idx'),
+          create('span', label.split(' ')[0], 'agent-stage-name')
+        );
+        railBtn.append(railMeta, railBar);
+        stageRail.append(railBtn);
+
+        // Expandable step row
+        const row = create('li', '', `agent-task agent-task-${task.status}${isExpanded ? ' is-expanded' : ''}${isJustUpdated ? ' is-just-updated' : ''}${isRefreshingThis ? ' is-refreshing' : ''}`);
+        row.dataset.taskKey = taskKey;
+        if (task.status === 'running') row.setAttribute('aria-current', 'step');
+
         const headBtn = create('button', '', 'agent-task-head');
         headBtn.type = 'button';
-        headBtn.setAttribute('aria-expanded', task.last_error ? 'true' : 'false');
+        headBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+
+        const nodeEl = create('span', '', 'agent-task-num');
+        nodeEl.setAttribute('aria-hidden', 'true');
+        if (task.status === 'complete') {
+          nodeEl.append(iconEl('check', 13));
+        } else if (task.status === 'running') {
+          nodeEl.append(create('span', '', 'agent-task-spinner'));
+        } else if (task.status === 'retrying') {
+          nodeEl.append(iconEl('clock', 12));
+        } else if (task.status === 'failed' || task.status === 'cancelled') {
+          nodeEl.append(iconEl('x', 13));
+        } else {
+          nodeEl.textContent = String(idx + 1);
+        }
+
+        const titleCol = create('span', '', 'agent-task-title-col');
+        titleCol.append(create('span', label, 'agent-task-label'));
+        const previewText = task.last_error && (task.status === 'failed' || task.status === 'retrying')
+          ? formatTaskError(task.last_error)
+          : task.status === 'running'
+            ? (stepFeed[0]?.text || desc || 'Actively processing this step…')
+            : task.status === 'complete'
+              ? (summaryLines[0] || stepFeed[0]?.text || 'Completed successfully.')
+              : task.status === 'retrying'
+                ? (task.available_at && Date.parse(task.available_at) > Date.now()
+                    ? `Retry scheduled in ${fmtDuration(Date.parse(task.available_at) - Date.now())}`
+                    : 'Ready to retry now.')
+                : (desc || 'Waiting for previous steps to finish.');
+        const subEl = create('span', previewText, 'agent-task-sub');
+        titleCol.append(subEl);
+
+        const stateCol = create('span', '', 'agent-task-state-col');
+        stateCol.append(create('span', formatStepState(task.status), 'agent-task-state'));
+        const attempts = Number(task.attempts) || 0;
+        const maxAttempts = Number(task.max_attempts) || 3;
+        if (attempts > 1 || task.status === 'retrying' || task.status === 'failed') {
+          stateCol.append(create('span', `Try ${attempts}/${maxAttempts}`, 'agent-task-attempts'));
+        }
+
         const caret = create('span', '▾', 'agent-task-caret');
         caret.setAttribute('aria-hidden', 'true');
-        headBtn.append(
-          create('span', String(idx + 1), 'agent-task-num'),
-          create('span', label, 'agent-task-label'),
-          create('span', task.status, 'agent-task-state'),
-          caret
-        );
+        headBtn.append(nodeEl, titleCol, stateCol, caret);
+
+        // Per-row bottom animated progress hairline
+        const rowBar = create('div', '', `agent-task-bar is-${task.status}`);
+        rowBar.setAttribute('aria-hidden', 'true');
+        rowBar.append(create('span', '', 'agent-task-bar-fill'));
+
+        // Smooth grid-template-rows animated accordion drawer
+        const collapseWrap = create('div', '', 'agent-task-collapse');
+        collapseWrap.setAttribute('aria-hidden', isExpanded ? 'false' : 'true');
+        if (!isExpanded) collapseWrap.inert = true;
+        const collapseInner = create('div', '', 'agent-task-collapse-inner');
         const bodyBox = create('div', '', 'agent-task-body');
-        const shouldOpen = Boolean(task.last_error);
-        bodyBox.hidden = !shouldOpen;
-        if (shouldOpen) row.classList.add('is-expanded');
 
-        const summaryLines = summarizeTaskOutput(task);
-        if (task.last_error) bodyBox.append(create('p', formatTaskError(task.last_error), 'agent-task-error'));
-        if (task.status === 'retrying' && task.available_at) {
-          const waitMs = Date.parse(task.available_at) - Date.now();
-          bodyBox.append(create('p', waitMs > 0 ? `Scheduled retry in ${fmtDuration(waitMs)} — click "Retry now" to run immediately.` : 'Ready to retry now.', 'agent-task-meta'));
+        if (task.status === 'running' || task.status === 'retrying' || isRefreshingThis) {
+          const activeBox = create('div', '', `agent-task-live-box is-${task.status}`);
+          const liveHint = create(
+            'span',
+            isRefreshingThis
+              ? 'Checking live progress…'
+              : task.status === 'running'
+                ? 'In progress — updating automatically as this agent finishes work.'
+                : task.available_at && Date.parse(task.available_at) > Date.now()
+                  ? `Scheduled retry in ${fmtDuration(Date.parse(task.available_at) - Date.now())} — click "Retry" to run immediately.`
+                  : 'Ready to retry now.',
+            'agent-task-live-hint'
+          );
+          const miniTrack = create('div', '', 'agent-task-live-track');
+          miniTrack.setAttribute('aria-hidden', 'true');
+          miniTrack.append(create('span', '', 'agent-task-live-bar'));
+          activeBox.append(liveHint, miniTrack);
+          bodyBox.append(activeBox);
+        } else {
+          const hintHidden = create('span', '', 'agent-task-live-hint');
+          hintHidden.hidden = true;
+          bodyBox.append(hintHidden);
         }
+
+        if (desc) {
+          bodyBox.append(create('p', desc, 'agent-task-desc'));
+        }
+        if (task.last_error) {
+          bodyBox.append(create('p', formatTaskError(task.last_error), 'agent-task-error'));
+        }
+        if (checkpointEntries.length) {
+          const cpText = checkpointEntries.slice(0, 4).map(([k, v]) => `${k.replaceAll('_', ' ')}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`).join(' · ');
+          bodyBox.append(create('p', `Saved checkpoint — ${cpText}`, 'agent-task-meta'));
+        }
+
         if (summaryLines.length) {
-          for (const line of summaryLines) bodyBox.append(create('span', line));
-        } else if (!task.last_error) {
-          bodyBox.append(create('span', task.status === 'complete' ? 'Step completed successfully.' : 'Waiting for this step to execute.', 'small'));
+          const findings = create('ul', '', 'agent-task-findings');
+          for (const line of summaryLines) {
+            findings.append(create('li', line));
+          }
+          bodyBox.append(findings);
+        } else if (!task.last_error && task.status !== 'running' && task.status !== 'retrying') {
+          bodyBox.append(create('p', task.status === 'complete' ? 'Step completed successfully.' : 'Waiting for this step to execute.', 'agent-task-empty'));
         }
-        if (task.updated_at) bodyBox.append(create('p', `Updated ${fmtDate(task.updated_at)}`, 'agent-task-meta'));
 
-        headBtn.onclick = () => {
-          const willOpen = bodyBox.hidden;
-          bodyBox.hidden = !willOpen;
+        if (stepFeed.length) {
+          const feedWrap = create('div', '', 'agent-task-feed-wrap');
+          feedWrap.append(create('div', `Step log (${stepFeed.length})`, 'agent-task-feed-title'));
+          const feedList = create('ol', '', 'agent-task-feed');
+          for (const ev of stepFeed.slice(0, 8)) {
+            const evRow = create('li', '', `agent-task-feed-item is-${ev.kind}`);
+            evRow.append(
+              create('span', ev.text, 'agent-task-feed-text'),
+              create('time', ev.at ? fmtDate(ev.at) : '', 'agent-task-feed-time')
+            );
+            feedList.append(evRow);
+          }
+          feedWrap.append(feedList);
+          bodyBox.append(feedWrap);
+        }
+
+        const foot = create('div', '', 'agent-task-foot');
+        const metaParts = [];
+        if (task.updated_at) metaParts.push(`Updated ${fmtDate(task.updated_at)}`);
+        if (attempts > 0) metaParts.push(`Attempt ${attempts}/${maxAttempts}`);
+        foot.append(create('span', metaParts.join(' · ') || 'Not started yet', 'agent-task-meta'));
+        const updateStepBtn = button('Update status', async ev => {
+          ev.stopPropagation();
+          await refreshRunStep(run.id, taskKey);
+        }, 'agent-task-update-btn');
+        updateStepBtn.type = 'button';
+        foot.append(updateStepBtn);
+        bodyBox.append(foot);
+
+        collapseInner.append(bodyBox);
+        collapseWrap.append(collapseInner);
+
+        const toggleStep = (forceOpen = null, shouldScroll = false) => {
+          const willOpen = forceOpen === null ? !row.classList.contains('is-expanded') : forceOpen;
+          if (willOpen) expandedSet.add(taskKey);
+          else expandedSet.delete(taskKey);
           row.classList.toggle('is-expanded', willOpen);
+          railBtn.classList.toggle('is-selected', willOpen);
           headBtn.setAttribute('aria-expanded', String(willOpen));
+          collapseWrap.setAttribute('aria-hidden', willOpen ? 'false' : 'true');
+          collapseWrap.inert = !willOpen;
+          if (shouldScroll) {
+            row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          }
+          if (willOpen) {
+            const lastAt = lastRunFetchAt.get(run.id) || 0;
+            const stale = (Date.now() - lastAt) > 1500;
+            if (isRunActive || task.status === 'retrying' || stale) {
+              refreshRunStep(run.id, taskKey);
+            }
+          }
         };
-        row.append(headBtn, bodyBox);
+
+        headBtn.onclick = () => toggleStep(null, false);
+        railBtn.onclick = () => {
+          studioDetailTab = 'process';
+          syncDetailTabs();
+          toggleStep(true, true);
+        };
+
+        row.append(headBtn, rowBar, collapseWrap);
         taskList.append(row);
+        taskRowRefs.set(taskKey, { row, railBtn });
       });
+      processPanel.append(stageRail);
 
       const acts = create('div', '', 'actions agent-run-actions');
       const hasRetryingTask = tasks.some(task => task.status === 'retrying');

@@ -2438,3 +2438,35 @@ test('mobile testimonial carousel, favicon 404 caching, and resilient agent metr
   assert.ok(serverMjs.includes('const agentMetricsInFlight = new Map()'));
 });
 
+test('Agent Studio process investigation animations, stage rail, persistent step drawers, and click-to-refresh are wired cleanly', async () => {
+  const { readFile: rf } = await import('node:fs/promises');
+  const [appJs, styleCss] = await Promise.all([
+    rf(new URL('../public/app.js', import.meta.url), 'utf8'),
+    rf(new URL('../public/style.css', import.meta.url), 'utf8')
+  ]);
+
+  assert.ok(appJs.includes('expandedTasksByRun'));
+  assert.ok(appJs.includes('lastRunProgressPct'));
+  assert.ok(appJs.includes('lastTaskStatusByRun'));
+  assert.ok(appJs.includes('async function refreshRunStep'));
+  assert.ok(appJs.includes('agent-live-strip'));
+  assert.ok(appJs.includes('agent-stage-rail'));
+  assert.ok(appJs.includes('agent-stage-seg'));
+  assert.ok(appJs.includes('agent-mini-rail'));
+  assert.ok(appJs.includes('agent-task-spinner'));
+  assert.ok(appJs.includes('agent-task-bar-fill'));
+  assert.ok(appJs.includes('agent-task-collapse'));
+  assert.ok(appJs.includes('agent-task-feed'));
+  assert.ok(appJs.includes('agent-task-update-btn'));
+  assert.ok(appJs.includes('role\', \'progressbar\''));
+
+  assert.ok(styleCss.includes('@keyframes agentBarShimmer'));
+  assert.ok(styleCss.includes('@keyframes agentProgressSweep'));
+  assert.ok(styleCss.includes('@keyframes agentTaskSpin'));
+  assert.ok(styleCss.includes('@keyframes agentMiniPulse'));
+  assert.ok(styleCss.includes('@keyframes agentStepFlash'));
+  assert.ok(styleCss.includes('.agent-stage-rail'));
+  assert.ok(styleCss.includes('.agent-task-collapse'));
+  assert.ok(styleCss.includes('.agent-task.is-expanded .agent-task-collapse'));
+  assert.ok(styleCss.includes('.agent-live-strip'));
+});
