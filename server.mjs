@@ -2852,6 +2852,7 @@ const files = {
   '/admin.js': ['admin.js', 'text/javascript; charset=utf-8'],
   '/admin.css': ['admin.css', 'text/css; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/agent-worker.js': ['agent-worker.js', 'text/javascript; charset=utf-8'],
   '/gmail-auth.mjs': ['gmail-auth.mjs', 'text/javascript; charset=utf-8'],
   '/icons.mjs': ['icons.mjs', 'text/javascript; charset=utf-8'],
   '/audit.mjs': ['audit.mjs', 'text/javascript; charset=utf-8'],
@@ -10684,13 +10685,15 @@ export async function handleRequest(req, res) {
           if (supabaseConfigured) await loadFromSupabase(cacheKey);
           const workspace = getWorkspace(cacheKey);
           const owner = { user_id: `eq.${cacheKey}` };
-          const [runs, tasks, activity, messages, drafts] = await Promise.all([
+          const [runs, tasks, activity, messages, drafts, workerRows] = await Promise.all([
             discoveryRows('agent_runs', { ...owner, order: 'created_at.desc', limit: '200' }),
             discoveryRows('agent_tasks', { ...owner, order: 'updated_at.desc', limit: '1000' }),
             discoveryRows('agent_activity', { ...owner, order: 'created_at.desc', limit: '120' }),
             discoveryRows('agent_messages', { ...owner, order: 'created_at.desc', limit: '120' }),
-            discoveryRows('outreach_drafts', { ...owner, order: 'updated_at.desc', limit: '200' })
+            discoveryRows('outreach_drafts', { ...owner, order: 'updated_at.desc', limit: '200' }),
+            discoveryRows('agent_worker_status', { id: 'eq.global', limit: '1' }).catch(() => [])
           ]);
+          const workerRow = Array.isArray(workerRows) ? workerRows[0] : null;
           const metrics = computeAgentStudioMetrics({
             runs,
             tasks,
@@ -10732,10 +10735,24 @@ export async function handleRequest(req, res) {
           const payload = {
             ...metrics,
             tasksByRunId,
+            workerStatus: workerRow ? {
+              status: workerRow.status || 'idle',
+              lastStartedAt: workerRow.last_started_at || null,
+              lastCompletedAt: workerRow.last_completed_at || null,
+              runsProcessed: Number(workerRow.runs_processed) || 0,
+              tasksProcessed: Number(workerRow.tasks_processed) || 0,
+              queueDepth: Number(workerRow.queue_depth) || 0,
+              continuationSuggested: Boolean(workerRow.continuation_suggested),
+              consecutiveProviderErrors: Number(workerRow.consecutive_provider_errors) || 0,
+              cooldownUntil: workerRow.cooldown_until || null,
+              lastError: workerRow.last_error || '',
+              updatedAt: workerRow.updated_at || null
+            } : null,
             runtimeChecks: {
               geminiConfigured: resolveGeminiApiKey().configured,
               supabaseConfigured: Boolean(supabaseConfigured),
               cronConfigured: Boolean(process.env.CRON_SECRET?.trim()),
+              qstashConfigured: Boolean(process.env.QSTASH_TOKEN?.trim()),
               tavilyConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
               offerConfigured: Boolean(workspace.settings?.senderService?.trim()),
               gmailConnected: Boolean(session.mailbox),

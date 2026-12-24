@@ -2761,6 +2761,161 @@ const autoSendErrorByRunId = new Map();
 let dossierTimelineSort = 'desc';
 const dossierTimelineHydrating = new Set();
 
+// Persistent app-level Web Worker controller so Agent Studio investigations
+// keep polling and advancing even when the user switches tabs or routes.
+let agentBgWorker = null;
+let agentBgWorkerListenersBound = false;
+let agentBgWorkerSubscriber = null;
+let agentBgWorkerState = {
+  mode: typeof Worker !== 'undefined' ? 'web-worker' : 'fallback',
+  running: false,
+  ticking: false,
+  intervalMs: 4000,
+  failures: 0,
+  hasActiveRuns: false,
+  lastTickAt: 0,
+  lastError: ''
+};
+const knownAgentRunStatuses = new Map();
+let latestServerWorkerStatus = null;
+let latestCronConfigured = false;
+let latestQstashConfigured = false;
+
+function isServerCronRecentlyActive() {
+  const ts = Date.parse(latestServerWorkerStatus?.lastCompletedAt || latestServerWorkerStatus?.lastStartedAt || '');
+  return Number.isFinite(ts) && (Date.now() - ts) < 90_000;
+}
+
+function getAgentBgWorkerConfig() {
+  const isStudioVisible = location.hash === '#agents' && !document.hidden && !dialog.open;
+  const serverActive = isServerCronRecentlyActive();
+  return {
+    isStudioVisible,
+    tabHidden: Boolean(document.hidden),
+    hasActiveRuns: agentBgWorkerState.hasActiveRuns,
+    autoAdvance: !serverActive
+  };
+}
+
+function handleAgentBgRunsUpdate(runsPayload, metricsPayload, fromWorker = true) {
+  const runs = Array.isArray(runsPayload?.runs) ? runsPayload.runs : null;
+  if (runs) {
+    let completedWhileAway = null;
+    for (const r of runs) {
+      if (!r?.id) continue;
+      const prev = knownAgentRunStatuses.get(r.id);
+      if (prev && (prev === 'queued' || prev === 'running') && r.status === 'complete') {
+        if (location.hash !== '#agents' || document.hidden) {
+          completedWhileAway = r.business?.name || 'Business investigation';
+        }
+      }
+      knownAgentRunStatuses.set(r.id, r.status);
+    }
+    agentBgWorkerState.hasActiveRuns = runs.some(r => r && (r.status === 'queued' || r.status === 'running'));
+    if (completedWhileAway && typeof report === 'function') {
+      report(`Agent Studio finished investigating ${completedWhileAway}.`);
+    }
+  }
+  if (metricsPayload) {
+    latestServerWorkerStatus = metricsPayload.workerStatus || null;
+    latestCronConfigured = Boolean(metricsPayload.runtimeChecks?.cronConfigured);
+    latestQstashConfigured = Boolean(metricsPayload.runtimeChecks?.qstashConfigured);
+  }
+  if (typeof agentBgWorkerSubscriber === 'function') {
+    agentBgWorkerSubscriber({ type: 'tick', runsPayload, metricsPayload, fromWorker, state: { ...agentBgWorkerState } });
+  }
+}
+
+function bindAgentBgWorkerListeners() {
+  if (agentBgWorkerListenersBound) return;
+  agentBgWorkerListenersBound = true;
+  const pushConfig = (immediate = false) => {
+    if (!agentBgWorker) return;
+    agentBgWorker.postMessage({ type: 'configure', ...getAgentBgWorkerConfig(), immediate });
+  };
+  document.addEventListener('visibilitychange', () => pushConfig(!document.hidden && location.hash === '#agents'));
+  window.addEventListener('hashchange', () => pushConfig(location.hash === '#agents'));
+}
+
+function ensureAgentBackgroundWorker(options = {}) {
+  if (typeof options.hasActiveRuns === 'boolean') agentBgWorkerState.hasActiveRuns = options.hasActiveRuns;
+  if (typeof Worker === 'undefined') {
+    agentBgWorkerState.mode = 'fallback';
+    return null;
+  }
+  bindAgentBgWorkerListeners();
+  if (!agentBgWorker) {
+    try {
+      agentBgWorker = new Worker('/agent-worker.js');
+      agentBgWorkerState.mode = 'web-worker';
+      agentBgWorker.onmessage = event => {
+        const msg = event?.data || {};
+        if (msg.type === 'status') {
+          agentBgWorkerState.running = Boolean(msg.running);
+          agentBgWorkerState.ticking = Boolean(msg.ticking);
+          agentBgWorkerState.intervalMs = Number(msg.intervalMs) || agentBgWorkerState.intervalMs;
+          agentBgWorkerState.failures = Number(msg.failures) || 0;
+          agentBgWorkerState.hasActiveRuns = Boolean(msg.hasActiveRuns);
+          if (msg.lastTickAt) agentBgWorkerState.lastTickAt = msg.lastTickAt;
+          if (typeof agentBgWorkerSubscriber === 'function') {
+            agentBgWorkerSubscriber({ type: 'status', state: { ...agentBgWorkerState } });
+          }
+          return;
+        }
+        if (msg.type === 'tick') {
+          agentBgWorkerState.lastError = '';
+          handleAgentBgRunsUpdate(msg.runsPayload, msg.metricsPayload, true);
+          return;
+        }
+        if (msg.type === 'error') {
+          agentBgWorkerState.lastError = String(msg.message || 'Background polling error.');
+          if (typeof agentBgWorkerSubscriber === 'function') {
+            agentBgWorkerSubscriber({ type: 'error', message: agentBgWorkerState.lastError, state: { ...agentBgWorkerState } });
+          }
+          return;
+        }
+        if (msg.type === 'auth_error') {
+          stopAgentBackgroundWorker();
+        }
+      };
+      agentBgWorker.onerror = () => {
+        agentBgWorkerState.mode = 'fallback';
+        agentBgWorkerState.running = false;
+        try { agentBgWorker?.terminate(); } catch {}
+        agentBgWorker = null;
+      };
+      agentBgWorker.postMessage({ type: 'start', ...getAgentBgWorkerConfig(), immediate: Boolean(options.immediate) });
+    } catch {
+      agentBgWorkerState.mode = 'fallback';
+      agentBgWorker = null;
+      return null;
+    }
+  } else {
+    agentBgWorker.postMessage({ type: 'configure', ...getAgentBgWorkerConfig(), immediate: Boolean(options.immediate) });
+  }
+  return agentBgWorker;
+}
+
+function stopAgentBackgroundWorker() {
+  agentBgWorkerSubscriber = null;
+  knownAgentRunStatuses.clear();
+  if (agentBgWorker) {
+    try { agentBgWorker.postMessage({ type: 'stop' }); } catch {}
+    try { agentBgWorker.terminate(); } catch {}
+    agentBgWorker = null;
+  }
+  agentBgWorkerState = {
+    mode: typeof Worker !== 'undefined' ? 'web-worker' : 'fallback',
+    running: false,
+    ticking: false,
+    intervalMs: 4000,
+    failures: 0,
+    hasActiveRuns: false,
+    lastTickAt: 0,
+    lastError: ''
+  };
+}
+
 function getAutoSendDelayMinutes() {
   const raw = settings?.agentConfig?.autoSendDelayMinutes;
   const n = raw === undefined || raw === null || raw === '' ? 2 : Number(raw);
@@ -4632,9 +4787,11 @@ async function renderAgentStudio() {
   }
 
   const studioTopKpis = create('div', '', 'agent-top-kpis-slot');
+  const studioWorkerStrip = create('div', '', 'agent-worker-strip');
+  studioWorkerStrip.setAttribute('aria-live', 'polite');
   const studioFunnelStrip = create('div', '', 'agent-funnel-strip-slot');
   const studioPanel = create('div', '', 'agent-panel-stack');
-  studioPanel.append(launchCard, searchCard, studioFunnelStrip, status, body);
+  studioPanel.append(studioWorkerStrip, launchCard, searchCard, studioFunnelStrip, status, body);
 
   const metricsPanel = create('section', '', 'agent-panel-stack');
   metricsPanel.setAttribute('role', 'tabpanel');
@@ -5288,10 +5445,18 @@ async function renderAgentStudio() {
       create('p', 'Live server capability checks for automated outreach transitions. Secret values are never exposed.', 'small')
     );
     const checksGrid = create('div', '', 'agent-checks-grid');
+    const workerInfo = data.workerStatus || null;
+    const workerTickText = workerInfo?.lastCompletedAt
+      ? fmtDate(workerInfo.lastCompletedAt)
+      : (workerInfo?.lastStartedAt ? fmtDate(workerInfo.lastStartedAt) : 'Awaiting first tick');
+    const workerHealthy = workerInfo?.status === 'complete' || workerInfo?.status === 'running' || (checks.cronConfigured && !workerInfo?.lastError);
     const checkItems = [
       ['Gemini API', checks.geminiConfigured ? 'Configured' : 'Missing', Boolean(checks.geminiConfigured)],
       ['Storage backend', checks.supabaseConfigured ? 'Supabase' : 'Local file', Boolean(checks.supabaseConfigured)],
-      ['Cron worker', checks.cronConfigured ? 'Configured' : 'Missing CRON_SECRET', Boolean(checks.cronConfigured)],
+      ['Cron worker', checks.cronConfigured ? 'CRON_SECRET ready' : 'Missing CRON_SECRET', Boolean(checks.cronConfigured)],
+      ['QStash chaining', checks.qstashConfigured ? 'Enabled' : 'Optional (5m cron)', true],
+      ['Last cron tick', workerTickText, workerHealthy],
+      ['Tab Web Worker', agentBgWorkerState.mode === 'web-worker' && agentBgWorkerState.running ? 'Active (background-safe)' : 'Fallback polling', true],
       ['Tavily search', checks.tavilyConfigured ? 'Configured' : 'Bing RSS fallback', Boolean(checks.tavilyConfigured)],
       ['Service offer', checks.offerConfigured ? 'Set in Settings' : 'Missing offer', Boolean(checks.offerConfigured)],
       ['Gmail sender', checks.gmailConnected ? 'Connected' : 'Not connected', Boolean(checks.gmailConnected)],
@@ -5446,6 +5611,10 @@ async function renderAgentStudio() {
       const data = await api('/api/agents/metrics');
       if (!shell.isConnected || currentUser?.id !== ownerId) return { ok: false, skipped: true };
       latestMetrics = data;
+      latestServerWorkerStatus = data.workerStatus || null;
+      latestCronConfigured = Boolean(data.runtimeChecks?.cronConfigured);
+      latestQstashConfigured = Boolean(data.runtimeChecks?.qstashConfigured);
+      renderWorkerHeartbeatStrip();
       studioTopKpis.replaceChildren(buildAgentTopKpis(data));
       studioFunnelStrip.replaceChildren(buildFunnelStrip(data));
       renderMetricsPanel(data);
@@ -5458,6 +5627,73 @@ async function renderAgentStudio() {
       return { ok: false, retryable: isRetryable, retryAfterMs: error?.retryAfterMs || 0, status: error?.status || 0 };
     }
   }
+
+  function formatRelativeAgo(isoOrMs) {
+    const ms = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(isoOrMs || '');
+    if (!Number.isFinite(ms) || ms <= 0) return '—';
+    const diff = Math.max(0, Date.now() - ms);
+    if (diff < 8000) return 'just now';
+    if (diff < 60_000) return `${Math.round(diff / 1000)}s ago`;
+    if (diff < 3_600_000) return `${Math.round(diff / 60_000)}m ago`;
+    if (diff < 86_400_000) return `${Math.round(diff / 3_600_000)}h ago`;
+    return `${Math.round(diff / 86_400_000)}d ago`;
+  }
+
+  function renderWorkerHeartbeatStrip() {
+    if (!studioWorkerStrip.isConnected) return;
+    studioWorkerStrip.replaceChildren();
+    const isWebWorker = agentBgWorkerState.mode === 'web-worker' && agentBgWorkerState.running;
+    const activeCount = cachedRuns.filter(r => r && (r.status === 'queued' || r.status === 'running')).length;
+    const cooldownMs = Date.parse(latestServerWorkerStatus?.cooldownUntil || '') || 0;
+    const inCooldown = cooldownMs > Date.now();
+    const stripState = inCooldown || agentBgWorkerState.failures > 0
+      ? 'warn'
+      : (activeCount > 0 || agentBgWorkerState.ticking ? 'active' : 'idle');
+    studioWorkerStrip.className = `agent-worker-strip is-${stripState}`;
+
+    const infoWrap = create('div', '', 'agent-worker-info');
+    const indicator = create('span', '', `agent-worker-indicator is-${stripState}`);
+    indicator.setAttribute('aria-hidden', 'true');
+    const primaryLabel = isWebWorker
+      ? (activeCount > 0
+          ? `Background Web Worker active · ${activeCount} running`
+          : 'Background Web Worker monitoring queue')
+      : (activeCount > 0
+          ? `Standard polling active · ${activeCount} running`
+          : 'Queue idle · Monitoring for new runs');
+    const details = [];
+    if (agentBgWorkerState.lastTickAt) details.push(`Checked ${formatRelativeAgo(agentBgWorkerState.lastTickAt)}`);
+    if (agentBgWorkerState.intervalMs) details.push(`Next ${Math.max(1, Math.round(agentBgWorkerState.intervalMs / 1000))}s`);
+    if (inCooldown) {
+      details.push(`Provider cooldown (${fmtDuration(cooldownMs - Date.now())})`);
+    } else if (latestServerWorkerStatus?.lastCompletedAt) {
+      details.push(`Server cron ${formatRelativeAgo(latestServerWorkerStatus.lastCompletedAt)}`);
+    } else if (latestCronConfigured) {
+      details.push('CRON_SECRET ready');
+    }
+    if (latestQstashConfigured) details.push('QStash on');
+    if (agentBgWorkerState.failures > 0) details.push(`Backoff retry #${agentBgWorkerState.failures}`);
+
+    const textCol = create('div', '', 'agent-worker-text');
+    textCol.append(
+      create('strong', primaryLabel, 'agent-worker-title'),
+      create('span', details.join(' · ') || 'Continues automatically when you switch tabs.', 'agent-worker-meta')
+    );
+    infoWrap.append(indicator, textCol);
+
+    const syncBtn = btnWithIcon('rotateCcw', agentBgWorkerState.ticking ? 'Syncing…' : 'Sync now', () => {
+      if (agentBgWorker) {
+        agentBgWorker.postMessage({ type: 'tick_now' });
+      } else {
+        void load(false);
+        void loadMetrics(false);
+      }
+    }, `btn-soft agent-worker-sync${agentBgWorkerState.ticking ? ' is-spinning' : ''}`, 12);
+    syncBtn.type = 'button';
+    syncBtn.disabled = agentBgWorkerState.ticking;
+    studioWorkerStrip.append(infoWrap, syncBtn);
+  }
+  renderWorkerHeartbeatStrip();
 
   let simScenarios = [];
   let simSuiteResult = null;
@@ -5947,7 +6183,7 @@ async function renderAgentStudio() {
       const info = await api(`/api/agents/runs/${encodeURIComponent(runId)}`);
       if (!detailCard.isConnected || currentUser?.id !== ownerId) return;
       lastRunFetchAt.set(runId, Date.now());
-      const { run, tasks = [], activity = [], messages = [], dossier, opportunities = [], draft } = info;
+      const { run, tasks = [], activity = [], messages = [], audit = null, evidence = [], dossier, opportunities = [], draft } = info;
       const completedSteps = tasks.filter(task => task.status === 'complete').length;
       const totalSteps = tasks.length || 7;
       const pct = totalSteps ? Math.round((completedSteps / totalSteps) * 100) : 0;
@@ -6436,6 +6672,223 @@ async function renderAgentStudio() {
         taskRowRefs.set(taskKey, { row, railBtn });
       });
       processPanel.append(stageRail);
+
+      // Animated step-by-step investigation timeline derived strictly from real run artifacts
+      const buildInvestigationCrawlTimeline = () => {
+        const byKey = new Map(tasks.map(t => [t.task_key || t.agent_key, t]));
+        const researchTask = byKey.get('business_research');
+        const auditTask = byKey.get('website_audit');
+        const marketingTask = byKey.get('marketing_intelligence');
+        const compTask = byKey.get('competitor_intelligence');
+        const strategyTask = byKey.get('business_strategy');
+        const outreachTask = byKey.get('outreach');
+        const qaTask = byKey.get('quality_assurance');
+
+        const rOut = researchTask?.output || {};
+        const aOut = auditTask?.output || {};
+        const aLead = aOut.lead || audit || dossier?.audit || {};
+        const crawlPages = Array.isArray(aOut.report?.auditReport?.deepCrawl?.pages)
+          ? aOut.report.auditReport.deepCrawl.pages
+          : Array.isArray(audit?.auditReport?.deepCrawl?.pages)
+            ? audit.auditReport.deepCrawl.pages
+            : [];
+        const evidenceUrls = Array.isArray(evidence)
+          ? evidence.map(e => e?.source_url || e?.url || e?.evidence?.url || '').filter(Boolean)
+          : [];
+        const crawledUrlSet = new Set([
+          ...crawlPages.map(p => String(p?.url || '').trim()).filter(Boolean),
+          ...evidenceUrls.map(u => String(u).trim()).filter(Boolean),
+          ...(Array.isArray(rOut.sources) ? rOut.sources.map(s => String(s?.url || '').trim()).filter(Boolean) : [])
+        ]);
+        const crawledUrls = [...crawledUrlSet];
+        const pathOf = u => {
+          try { return new URL(u).pathname || '/'; } catch { return String(u || ''); }
+        };
+        const contactUrls = crawledUrls.filter(u => /(?:contact|get-in-touch|reach-us|customer-service|support)/i.test(pathOf(u)));
+        if (aLead?.contactPage && !contactUrls.includes(aLead.contactPage)) contactUrls.unshift(aLead.contactPage);
+        const aboutUrls = crawledUrls.filter(u => /(?:about|our-story|who-we-are|team|leadership|impressum)/i.test(pathOf(u)));
+
+        const emailsSet = new Set();
+        const addEmail = val => {
+          const clean = String(val || '').trim().toLowerCase();
+          if (clean && clean.includes('@')) emailsSet.add(clean);
+        };
+        addEmail(autoRecipient);
+        addEmail(rOut.contact?.email);
+        addEmail(aLead?.email);
+        addEmail(dossier?.research?.contact?.email);
+        addEmail(dossier?.audit?.email);
+        if (Array.isArray(rOut.candidateContacts)) rOut.candidateContacts.forEach(c => addEmail(c?.email));
+        if (Array.isArray(aLead?.emails)) aLead.emails.forEach(addEmail);
+        if (Array.isArray(dossier?.audit?.emails)) dossier.audit.emails.forEach(addEmail);
+        const emailCount = emailsSet.size;
+        const emailPreview = [...emailsSet].slice(0, 2).join(', ');
+
+        const pagesCount = Math.max(
+          Number(aOut.report?.auditReport?.deepCrawl?.pagesVisited) || 0,
+          Number(audit?.auditReport?.deepCrawl?.pagesVisited) || 0,
+          crawlPages.length
+        );
+        const crawlProgressEvents = activity.filter(ev => ev.event_type === 'website_crawl_progress' || /footer|page|crawl/i.test(ev.message || ''));
+        const latestCrawlMsg = crawlProgressEvents[crawlProgressEvents.length - 1]?.message || '';
+
+        const stageStateFromTask = (task, doneCondition = false) => {
+          if (doneCondition) return 'complete';
+          if (!task) return 'pending';
+          if (task.status === 'complete') return 'complete';
+          if (task.status === 'running') return 'running';
+          if (task.status === 'retrying') return 'retrying';
+          if (task.status === 'failed' || task.status === 'cancelled') return 'failed';
+          if (task.status === 'queued') return 'queued';
+          return 'pending';
+        };
+
+        const stages = [
+          {
+            key: 'website_audit',
+            title: 'Homepage & footer crawling',
+            state: stageStateFromTask(auditTask, pagesCount > 0 || auditTask?.status === 'complete'),
+            metric: pagesCount > 0 ? `${pagesCount} page${pagesCount === 1 ? '' : 's'}` : (auditTask?.status === 'running' ? 'Scanning…' : ''),
+            detail: pagesCount > 0
+              ? `Scanned homepage, navigation, and footer links across ${pagesCount} page${pagesCount === 1 ? '' : 's'}.`
+              : latestCrawlMsg || (auditTask?.status === 'running' ? 'Fetching root page and extracting footer contact links.' : 'Inspects homepage structure and queues footer contact links.')
+          },
+          {
+            key: 'website_audit',
+            title: 'Contact page inspection',
+            state: stageStateFromTask(auditTask, contactUrls.length > 0 || Boolean(aLead?.contactFormSource)),
+            metric: contactUrls.length > 0 ? `${contactUrls.length} checked` : (aLead?.contactFormSource ? 'Form found' : ''),
+            detail: contactUrls.length > 0
+              ? `Inspected ${contactUrls.slice(0, 2).map(pathOf).join(', ')}${aLead?.contactFormSource ? ' · contact form detected' : ''}.`
+              : aLead?.contactFormSource
+                ? 'Detected contact form submission path on the site.'
+                : auditTask?.status === 'complete'
+                  ? 'No dedicated /contact page found; checked homepage footer & links.'
+                  : 'Checks /contact, /contact-us, /get-in-touch, and /support pages.'
+          },
+          {
+            key: 'business_research',
+            title: 'About & team inspection',
+            state: stageStateFromTask(researchTask, aboutUrls.length > 0 || Boolean(aLead?.aboutSummary) || researchTask?.status === 'complete'),
+            metric: aboutUrls.length > 0 ? `${aboutUrls.length} page${aboutUrls.length === 1 ? '' : 's'}` : (aLead?.aboutSummary ? 'Summary ready' : ''),
+            detail: aboutUrls.length > 0
+              ? `Reviewed ${aboutUrls.slice(0, 2).map(pathOf).join(', ')} for background & team details.`
+              : aLead?.aboutSummary
+                ? 'Extracted business overview from public site metadata.'
+                : researchTask?.status === 'complete'
+                  ? `Reviewed ${rOut.sources?.length || 0} public source${rOut.sources?.length === 1 ? '' : 's'} for business context.`
+                  : 'Checks /about, /about-us, /team, and public business records.'
+          },
+          {
+            key: 'business_research',
+            title: 'Email & contact extraction',
+            state: stageStateFromTask(researchTask, emailCount > 0 || (researchTask?.status === 'complete' && auditTask?.status === 'complete')),
+            metric: emailCount > 0 ? `${emailCount} email${emailCount === 1 ? '' : 's'}` : (aLead?.phone ? 'Phone found' : ''),
+            detail: emailCount > 0
+              ? `Extracted ${emailPreview}${emailCount > 2 ? ` (+${emailCount - 2} more)` : ''}${aLead?.mxValid ? ' · MX verified' : ''}.`
+              : aLead?.phone
+                ? `Public phone found (${aLead.phone}); no verified email listed.`
+                : researchTask?.status === 'complete' && auditTask?.status === 'complete'
+                  ? 'No public email address found across crawled pages.'
+                  : 'Extracts emails from footer, mailto links, contact pages, and public sources.'
+          },
+          {
+            key: 'marketing_intelligence',
+            title: 'Website health & marketing signals',
+            state: stageStateFromTask(marketingTask, dossier?.audit?.auditReport?.overallScore !== undefined && marketingTask?.status === 'complete'),
+            metric: (aOut.report?.auditReport?.overallScore ?? dossier?.audit?.auditReport?.overallScore) !== undefined
+              ? `${aOut.report?.auditReport?.overallScore ?? dossier?.audit?.auditReport?.overallScore}/100`
+              : '',
+            detail: marketingTask?.status === 'complete'
+              ? `${(marketingTask.output?.gaps || dossier?.marketing?.gaps || []).length} marketing signal${(marketingTask.output?.gaps || dossier?.marketing?.gaps || []).length === 1 ? '' : 's'} evaluated.`
+              : marketingTask?.status === 'running'
+                ? 'Scoring website health, conversion paths, and observable signals.'
+                : 'Scores website health and summarizes conversion & SEO signals.'
+          },
+          {
+            key: 'business_strategy',
+            title: 'Competitors & opportunity mapping',
+            state: stageStateFromTask(strategyTask, opportunities.length > 0),
+            metric: opportunities.length > 0 ? `${opportunities.length} opportunit${opportunities.length === 1 ? 'y' : 'ies'}` : '',
+            detail: opportunities.length > 0
+              ? `Mapped ${opportunities.length} ranked commercial opportunit${opportunities.length === 1 ? 'y' : 'ies'}${compTask?.output?.competitors?.length ? ` across ${compTask.output.competitors.length} competitors` : ''}.`
+              : (compTask?.status === 'running' || strategyTask?.status === 'running')
+                ? 'Analyzing competitors and prioritizing actionable opportunities.'
+                : 'Finds relevant competitors and ranks commercial opportunities.'
+          },
+          {
+            key: 'quality_assurance',
+            title: 'Outreach draft & QA verification',
+            state: stageStateFromTask(qaTask, Boolean(draftRow && qaTask?.status === 'complete')),
+            metric: draftRow?.status === 'sent'
+              ? 'Sent'
+              : (qaTask?.output?.status ? String(qaTask.output.status).replaceAll('_', ' ') : (draftRow ? 'Draft ready' : '')),
+            detail: draftRow?.status === 'sent'
+              ? 'Outreach email passed checks and was delivered via Gmail.'
+              : qaTask?.status === 'complete'
+                ? `QA verdict: ${qaTask.output?.status || 'checked'}${draftRow?.subject ? ` · "${draftRow.subject}"` : ''}.`
+                : outreachTask?.status === 'running'
+                  ? 'Drafting evidence-linked outreach email.'
+                  : qaTask?.status === 'running'
+                    ? 'Verifying citations, recipient address, and draft safety.'
+                    : 'Prepares a personalized outreach draft and runs QA checks.'
+          }
+        ];
+
+        const wrap = create('section', '', 'agent-crawl-timeline');
+        const head = create('div', '', 'agent-crawl-head');
+        const doneCount = stages.filter(s => s.state === 'complete').length;
+        head.append(
+          create('h3', 'Live investigation timeline'),
+          create('span', `${doneCount}/${stages.length} stages verified`, 'agent-crawl-count')
+        );
+        const list = create('ol', '', 'agent-crawl-list');
+        stages.forEach((st, idx) => {
+          const item = create('li', '', `agent-crawl-item is-${st.state}`);
+          const btn = create('button', '', 'agent-crawl-btn');
+          btn.type = 'button';
+          btn.setAttribute('aria-label', `${st.title} — ${st.state}`);
+          btn.onclick = () => {
+            const targetRef = taskRowRefs.get(st.key);
+            if (targetRef?.row) {
+              studioDetailTab = 'process';
+              syncDetailTabs();
+              if (!targetRef.row.classList.contains('is-expanded')) {
+                targetRef.row.querySelector('.agent-task-head')?.click();
+              }
+              targetRef.row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+          };
+
+          const rail = create('span', '', 'agent-crawl-rail');
+          rail.setAttribute('aria-hidden', 'true');
+          const node = create('span', '', 'agent-crawl-node');
+          if (st.state === 'complete') node.append(iconEl('check', 11));
+          else if (st.state === 'running') node.append(create('span', '', 'agent-task-spinner'));
+          else if (st.state === 'retrying') node.append(iconEl('clock', 11));
+          else if (st.state === 'failed') node.append(iconEl('x', 11));
+          else node.textContent = String(idx + 1);
+          rail.append(node);
+          if (idx < stages.length - 1) {
+            const line = create('span', '', 'agent-crawl-line');
+            line.append(create('span', '', 'agent-crawl-line-fill'));
+            rail.append(line);
+          }
+
+          const content = create('span', '', 'agent-crawl-content');
+          const topLine = create('span', '', 'agent-crawl-top');
+          topLine.append(create('span', st.title, 'agent-crawl-title'));
+          if (st.metric) topLine.append(create('span', st.metric, 'agent-crawl-metric'));
+          content.append(topLine, create('span', st.detail, 'agent-crawl-detail'));
+
+          btn.append(rail, content);
+          item.append(btn);
+          list.append(item);
+        });
+        wrap.append(head, list);
+        return wrap;
+      };
+      processPanel.append(buildInvestigationCrawlTimeline());
 
       const acts = create('div', '', 'actions agent-run-actions');
       const hasRetryingTask = tasks.some(task => task.status === 'retrying');
@@ -6929,9 +7382,46 @@ async function renderAgentStudio() {
   const scheduleAgentPoll = (retryAfterMs = 0) => {
     clearTimeout(agentPollTimer);
     if (!shell.isConnected || currentUser?.id !== ownerId) return;
-    const isVisible = location.hash === '#agents' && !document.hidden && !dialog.open;
     const hasActiveRuns = cachedRuns.some(run => ['queued', 'running'].includes(run.status));
+    agentBgWorkerState.hasActiveRuns = hasActiveRuns;
+
+    // Prefer dedicated Web Worker so polling stays alive across tab switches & route changes
+    const worker = ensureAgentBackgroundWorker({ hasActiveRuns });
+    if (worker) {
+      agentBgWorkerSubscriber = async evt => {
+        if (!shell.isConnected || currentUser?.id !== ownerId) {
+          agentBgWorkerSubscriber = null;
+          return;
+        }
+        renderWorkerHeartbeatStrip();
+        if (evt.type === 'tick' && evt.runsPayload) {
+          cachedRuns = evt.runsPayload.runs || [];
+          if (launchMode === 'bulk') refreshBulkStats();
+          if (selectedAgentTab === 'studio') {
+            renderHistoryList(cachedRuns);
+            syncStudioViewMode();
+            if (studioViewMode === 'detail' && selectedAgentRunId && cachedRuns.some(r => r.id === selectedAgentRunId)) {
+              await showRun(selectedAgentRunId, false);
+            }
+          }
+          if (evt.metricsPayload) {
+            latestMetrics = evt.metricsPayload;
+            studioTopKpis.replaceChildren(buildAgentTopKpis(evt.metricsPayload));
+            studioFunnelStrip.replaceChildren(buildFunnelStrip(evt.metricsPayload));
+            renderMetricsPanel(evt.metricsPayload);
+            renderDiagnosticsPanel(evt.metricsPayload);
+            renderWorkerHeartbeatStrip();
+          }
+        }
+      };
+      renderWorkerHeartbeatStrip();
+      return;
+    }
+
+    // Fallback main-thread timer if Web Workers are unavailable
+    const isVisible = location.hash === '#agents' && !document.hidden && !dialog.open;
     agentPollInterval = computeNextPollDelay(isVisible, hasActiveRuns, retryAfterMs);
+    agentBgWorkerState.intervalMs = agentPollInterval;
     agentPollTimer = setTimeout(async () => {
       if (!shell.isConnected || currentUser?.id !== ownerId) return;
       const visibleNow = location.hash === '#agents' && !document.hidden && !dialog.open;
@@ -15905,6 +16395,7 @@ function applyUserSession(user, serverLeads = [], serverSettings = {}, serverMai
 }
 
 function showAuthScreen() {
+  stopAgentBackgroundWorker();
   clearGmailToken();
   if (account) account.mailbox = null;
   currentUser = null; adminOverviewData = null; leads = []; results = []; resultsPage = 1; activeBusinessId = null; selectedInboxKey = null; messages.clear();

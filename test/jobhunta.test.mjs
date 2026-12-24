@@ -2470,3 +2470,38 @@ test('Agent Studio process investigation animations, stage rail, persistent step
   assert.ok(styleCss.includes('.agent-task.is-expanded .agent-task-collapse'));
   assert.ok(styleCss.includes('.agent-live-strip'));
 });
+
+test('Agent Studio Web Worker background polling, worker heartbeat, and animated step-by-step investigation timeline are wired cleanly', async () => {
+  const { readFile: rf } = await import('node:fs/promises');
+  const [workerJs, appJs, styleCss, serverMjs] = await Promise.all([
+    rf(new URL('../public/agent-worker.js', import.meta.url), 'utf8'),
+    rf(new URL('../public/app.js', import.meta.url), 'utf8'),
+    rf(new URL('../public/style.css', import.meta.url), 'utf8'),
+    rf(new URL('../server.mjs', import.meta.url), 'utf8')
+  ]);
+
+  assert.ok(workerJs.includes('/api/agents/runs'));
+  assert.ok(workerJs.includes('computeNextDelay'));
+  assert.ok(workerJs.includes('parseRetryAfterMs'));
+  assert.ok(workerJs.includes("action: 'continue', runNow: true"));
+
+  assert.ok(serverMjs.includes("'/agent-worker.js': ['agent-worker.js', 'text/javascript; charset=utf-8']"));
+  assert.ok(serverMjs.includes("discoveryRows('agent_worker_status'"));
+  assert.ok(serverMjs.includes('workerStatus: workerRow'));
+  assert.ok(serverMjs.includes('qstashConfigured:'));
+
+  assert.ok(appJs.includes('ensureAgentBackgroundWorker'));
+  assert.ok(appJs.includes('stopAgentBackgroundWorker'));
+  assert.ok(appJs.includes("new Worker('/agent-worker.js')"));
+  assert.ok(appJs.includes('renderWorkerHeartbeatStrip'));
+  assert.ok(appJs.includes('buildInvestigationCrawlTimeline'));
+  assert.ok(appJs.includes('Homepage & footer crawling'));
+  assert.ok(appJs.includes('Contact page inspection'));
+  assert.ok(appJs.includes('Email & contact extraction'));
+
+  assert.ok(styleCss.includes('@keyframes agentCrawlDrop'));
+  assert.ok(styleCss.includes('.agent-worker-strip'));
+  assert.ok(styleCss.includes('.agent-crawl-timeline'));
+  assert.ok(styleCss.includes('.agent-crawl-line-fill'));
+});
+
