@@ -6,13 +6,54 @@ log.setLevel(LogLevel.ERROR);
 export { resolveCanonicalDomain };
 
 const SKIP_PATH = /\.(?:7z|avi|bmp|css|csv|docx?|eot|gif|gz|ico|jpe?g|js|json|m4a|mp[34]|pdf|png|pptx?|rar|rss|svg|tar|tiff?|webm|woff2?|xlsx?|xml|zip)$/i;
+const ECOMMERCE_CATALOG_PATH = /\/(?:cart|checkout|wishlist|my-account|account\/(?:login|register|orders)|products?|collections?|product-category|product-tag|shop\/page|wc-api|wp-json|wp-admin|wp-login)(?:\/|$)/i;
+const CONTACT_ABOUT_PATTERN = /(?:contact|about|team|our-story|who-we-are|impressum|get-in-touch|reach-us|customer-service|support|policies\/contact-information)/i;
 const TRACKING_PARAMS = /^(?:fbclid|gclid|mc_[ce]id|ref|utm_.+)$/i;
+const ECOMMERCE_QUERY_PARAMS = /^(?:add-to-cart|remove_item|variant|sort_by|pr_prod_strat|pr_rec_id|filter\..+)$/i;
 
-function crawlableUrl(rawUrl, origin) {
+export function detectEcommerceStorefront(html = '', urlStr = '') {
+  const cleanHtml = String(html || '');
+  const cleanUrl = String(urlStr || '').toLowerCase();
+  const signals = [];
+  if (/\.myshopify\.com\b/i.test(cleanUrl) || /cdn\.shopify\.com|Shopify\.shop\b|shopify-features/i.test(cleanHtml)) {
+    signals.push('Shopify');
+  }
+  if (/woocommerce|wc-add-to-cart|wp-content\/plugins\/woocommerce/i.test(cleanHtml)) {
+    signals.push('WooCommerce');
+  }
+  if (/bigcommerce\.com|cdn11\.bigcommerce/i.test(cleanHtml)) {
+    signals.push('BigCommerce');
+  }
+  if (/Magento_|mage\/cookies|\/checkout\/cart\//i.test(cleanHtml)) {
+    signals.push('Magento');
+  }
+  const hasCartOrCheckout = /(?:href|action)=["'][^"']*\/(?:cart|checkout)(?:\/|["'?#])/i.test(cleanHtml);
+  const hasCatalogSignal = /(?:add[-_\s]?to[-_\s]?cart|type=["']application\/ld\+json["'][\s\S]{0,1200}"@type"\s*:\s*"Product"|href=["'][^"']*\/(?:collections|products)\/)/i.test(cleanHtml);
+  if (!signals.length && hasCartOrCheckout && hasCatalogSignal) {
+    signals.push('Storefront Checkout');
+  }
+  if (!signals.length && /\/(?:products|collections)\/[^/]+/i.test(cleanUrl) && hasCartOrCheckout) {
+    signals.push('E-commerce Path');
+  }
+  return {
+    isEcommerce: signals.length > 0,
+    signals: [...new Set(signals)]
+  };
+}
+
+function crawlableUrl(rawUrl, origin, opts = {}) {
   try {
     const url = new URL(rawUrl, origin);
     if (!['http:', 'https:'].includes(url.protocol) || url.origin !== origin) return null;
     if (url.username || url.password || SKIP_PATH.test(url.pathname)) return null;
+    if (opts.skipEcommerceCatalog) {
+      for (const key of url.searchParams.keys()) {
+        if (ECOMMERCE_QUERY_PARAMS.test(key)) return null;
+      }
+      if (ECOMMERCE_CATALOG_PATH.test(url.pathname) && !CONTACT_ABOUT_PATTERN.test(url.pathname)) {
+        return null;
+      }
+    }
     url.hash = '';
     for (const key of [...url.searchParams.keys()]) {
       if (TRACKING_PARAMS.test(key)) url.searchParams.delete(key);
@@ -23,11 +64,11 @@ function crawlableUrl(rawUrl, origin) {
   }
 }
 
-function sitemapLocations(xml, origin) {
+function sitemapLocations(xml, origin, opts = {}) {
   const urls = [];
   for (const match of String(xml || '').matchAll(/<loc\b[^>]*>([\s\S]*?)<\/loc\s*>/gi)) {
     const value = match[1].replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').trim();
-    const url = crawlableUrl(value, origin);
+    const url = crawlableUrl(value, origin, opts);
     if (url && !urls.includes(url)) urls.push(url);
     if (urls.length >= 500) break;
   }
@@ -42,6 +83,7 @@ export async function crawlBusinessWebsite({
   batchSize = 16,
   maxDurationMs = 10000,
   checkpoint = null,
+  skipEcommerceCatalog = true,
   signal,
   onProgress
 } = {}) {
@@ -54,10 +96,12 @@ export async function crawlBusinessWebsite({
   const suppliedUrl = new URL(checkpoint?.origin ? `${checkpoint.origin}/` : website);
   const start = new URL('/', suppliedUrl.origin);
   const resume = Boolean(checkpoint?.visitedUrls?.length || checkpoint?.pendingUrls?.length);
+  let preloadedRootHtml = '';
   if (!resume) {
     try {
       const initialPage = await safeFetchPublicPage(start.href, { timeoutMs: 2500, maxBytes: 300000, signal });
       if (initialPage.url) start.href = initialPage.url;
+      if (initialPage.html) preloadedRootHtml = String(initialPage.html || '');
     } catch {}
   }
   const originalDiscoveredUrl = checkpoint?.discoveredUrl || website || suppliedUrl.href;
@@ -74,30 +118,53 @@ export async function crawlBusinessWebsite({
   const failedUrls = [];
   const failedSet = new Set();
   const sitemapUrls = [];
-  let seedUrls = [...new Set((checkpoint?.pendingUrls || []).map(url => crawlableUrl(url, origin)).filter(Boolean))];
+  let isEcommerceSite = Boolean(checkpoint?.isEcommerceSite);
+  let ecommerceSignals = Array.isArray(checkpoint?.ecommerceSignals) ? checkpoint.ecommerceSignals : [];
+  let ecommerceSkippedCatalog = Boolean(checkpoint?.ecommerceSkippedCatalog);
+  const urlFilterOpts = { skipEcommerceCatalog: Boolean(skipEcommerceCatalog && isEcommerceSite) };
+  let seedUrls = [...new Set((checkpoint?.pendingUrls || []).map(url => crawlableUrl(url, origin, urlFilterOpts)).filter(Boolean))];
 
   if (!resume) {
     seedUrls = [crawlableUrl(start.href, origin)].filter(Boolean);
     // Put footer contact links at the front of the initial queue. Contact and
     // about pages commonly contain public email addresses absent from headers.
     try {
-      const rootPage = await safeFetchPublicPage(start.href, { timeoutMs: 2500, maxBytes: 300000, signal });
+      const rootPage = preloadedRootHtml
+        ? { html: preloadedRootHtml, url: start.href }
+        : await safeFetchPublicPage(start.href, { timeoutMs: 2500, maxBytes: 300000, signal });
       const html = String(rootPage.html || '');
-      const footerHtml = html.match(/<footer\b[^>]*>[\s\S]*?<\/footer\s*>/gi)?.join(' ') || '';
-      const contactPattern = /(?:contact|about|team|our-story|who-we-are|impressum|get-in-touch|reach-us|customer-service|support)/i;
+      const ecom = detectEcommerceStorefront(html, rootPage.url || start.href);
+      if (ecom.isEcommerce) {
+        isEcommerceSite = true;
+        ecommerceSignals = ecom.signals;
+        if (skipEcommerceCatalog) {
+          ecommerceSkippedCatalog = true;
+          urlFilterOpts.skipEcommerceCatalog = true;
+        }
+      }
+      const footerHtml = html.match(/<footer\b[^>]*>[\s\S]*?<\/footer\s*>|<(?:div|section)\b[^>]*(?:id|class)\s*=\s*["'][^"']*\bfooter\b[^"']*["'][^>]*>[\s\S]*?<\/(?:div|section)>/gi)?.join(' ') || '';
       const rankedLinks = [];
       const addLinks = (source, priority) => {
         for (const match of source.matchAll(/<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>/gi)) {
           const href = match[1];
-          if (!contactPattern.test(href)) continue;
+          if (!CONTACT_ABOUT_PATTERN.test(href)) continue;
           const safe = crawlableUrl(href, origin);
           if (safe && !rankedLinks.some(item => item.url === safe)) rankedLinks.push({ url: safe, priority });
         }
       };
       addLinks(footerHtml, 0);
       addLinks(html, 1);
+      if (!rankedLinks.length && pageLimit > 5) {
+        for (const fallbackPath of ['/contact', '/contact-us']) {
+          const safeFallback = crawlableUrl(fallbackPath, origin);
+          if (safeFallback && !rankedLinks.some(item => item.url === safeFallback)) {
+            rankedLinks.push({ url: safeFallback, priority: 2 });
+          }
+        }
+      }
       rankedLinks.sort((a, b) => a.priority - b.priority);
-      seedUrls.push(...rankedLinks.map(item => item.url).slice(0, Math.max(0, pageLimit - 1)));
+      const maxContactSeeds = Math.max(0, Math.min(3, pageLimit - 2));
+      seedUrls.push(...rankedLinks.map(item => item.url).slice(0, maxContactSeeds));
     } catch {}
     // Sitemaps reveal valid pages that may not be linked from the homepage.
     for (const sitemapUrl of [new URL('/sitemap.xml', origin).href, new URL('/sitemap_index.xml', origin).href]) {
@@ -105,16 +172,17 @@ export async function crawlBusinessWebsite({
       try {
         const sitemap = await safeFetchPublicPage(sitemapUrl, { timeoutMs: 1400, maxBytes: 300000, signal });
         if (!sitemap.html) continue;
-        let locations = sitemapLocations(sitemap.html, origin);
+        let locations = sitemapLocations(sitemap.html, origin, urlFilterOpts);
         if (/<sitemapindex\b/i.test(sitemap.html)) {
           for (const childUrl of locations.slice(0, 2)) {
             try {
               const child = await safeFetchPublicPage(childUrl, { timeoutMs: 1000, maxBytes: 300000, signal });
-              locations.push(...sitemapLocations(child.html, origin));
+              locations.push(...sitemapLocations(child.html, origin, urlFilterOpts));
             } catch {}
           }
         }
         for (const location of locations) {
+          if (ecommerceSkippedCatalog && !CONTACT_ABOUT_PATTERN.test(location)) continue;
           if (!sitemapUrls.includes(location)) sitemapUrls.push(location);
         }
       } catch {}
@@ -235,8 +303,11 @@ export async function crawlBusinessWebsite({
       await enqueueLinks({
         strategy: 'same-hostname',
         transformRequestFunction(requestToEnqueue) {
-          const safeUrl = crawlableUrl(requestToEnqueue.url, origin);
+          const safeUrl = crawlableUrl(requestToEnqueue.url, origin, urlFilterOpts);
           if (!safeUrl) return false;
+          if (ecommerceSkippedCatalog && !CONTACT_ABOUT_PATTERN.test(safeUrl) && new URL(safeUrl).pathname !== '/') {
+            return false;
+          }
           requestToEnqueue.url = safeUrl;
           if (!priorVisited.includes(safeUrl) && !discoveredUrls.includes(safeUrl)) discoveredUrls.push(safeUrl);
           return requestToEnqueue;
@@ -293,6 +364,9 @@ export async function crawlBusinessWebsite({
     rootDomain: canonicalDomainInfo?.rootDomain || '',
     mainWebpage: canonicalDomainInfo?.canonicalDomainUrl || origin,
     canonicalDomain: canonicalDomainInfo,
+    isEcommerceSite,
+    ecommerceSignals,
+    ecommerceSkippedCatalog,
     sitemapPageCount: Number(checkpoint?.sitemapPageCount) || sitemapUrls.length,
     failedUrls: [...new Set([...(checkpoint?.failedUrls || []), ...failedUrls])].slice(0, 100),
     maxPages: pageLimit,

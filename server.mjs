@@ -56,13 +56,13 @@ import { createServer } from 'node:http';
 import { randomBytes, randomUUID, createHash, createHmac, createCipheriv, createDecipheriv, scryptSync, timingSafeEqual } from 'node:crypto';
 import { AGENT_REGISTRY } from './agents/agent-registry.mjs';
 import { planBusinessInvestigation } from './agents/task-planner.mjs';
-import { advanceAgentRun, cancelAgentRun } from './agents/orchestrator.mjs';
+import { advanceAgentRun, cancelAgentRun, pauseAgentRun } from './agents/orchestrator.mjs';
 import { createSpecialistRegistry, createEvidenceQaAgent } from './agents/specialist-agents.mjs';
 import { createModelAdapter, runGroundedSearchBrief, validateGeminiConnection, resolveGeminiApiKey } from './agents/model-adapter.mjs';
 import { createAgentRepository } from './agents/repository.mjs';
 import { computeAgentStudioMetrics } from './agents/metrics.mjs';
 import { SIMULATION_SCENARIOS, runPipelineSimulation, runAllPipelineSimulations } from './agents/simulation.mjs';
-import { crawlBusinessWebsite } from './agents/crawlee-site-crawler.mjs';
+import { crawlBusinessWebsite, detectEcommerceStorefront } from './agents/crawlee-site-crawler.mjs';
 import { rankLeadsBySemanticMatch } from './agents/semantic-match.mjs';
 import { resolveSenderIdentity, applySenderIdentityToText, applySenderIdentityToDraft } from './public/sender-identity.mjs';
 import { normalizeCustomTags, DEFAULT_STARTER_TAGS } from './public/tags.mjs';
@@ -503,7 +503,8 @@ const LEAD_ENRICHMENT_FIELDS = new Set([
   'shopifyProducts', 'facebook', 'instagram', 'twitter', 'linkedin', 'youtube', 'tiktok', 'socials', 'auditReport',
   'platformEvidence', 'platformConfidence', 'detectedPlatforms', 'platformsByCategory', 'ecommercePlatform',
   'emailMarketingCrm', 'newsletterPlatform', 'landingPagePlatform', 'detectedLandingPages', 'detectedNewsletterPages',
-  'pageTypes', 'forms', 'verificationStatus'
+  'pageTypes', 'forms', 'verificationStatus', 'isEcommerceSite', 'ecommerceRootAction', 'rootWebsiteCombed',
+  'rootFooterCombed', 'rootContactCombed'
 ]);
 
 function cleanLeadEnrichmentPatch(raw = {}) {
@@ -742,6 +743,8 @@ function createDefaultAdminState() {
         code: 'LAUNCH7',
         tier: 'gold',
         durationDays: 7,
+        discountPct: 0,
+        targetTier: 'all',
         maxUses: 100,
         usesCount: 0,
         active: true,
@@ -749,6 +752,16 @@ function createDefaultAdminState() {
         createdAt: new Date().toISOString()
       }
     ],
+    promoBanner: {
+      enabled: false,
+      badgeText: 'Seasonal Offer',
+      headline: '',
+      code: '',
+      discountPct: 25,
+      targetTier: 'all',
+      endsAt: null,
+      updatedAt: null
+    },
     pendingPaystackRefs: {},
     transactions: [],
     dailyStats: {},
@@ -774,6 +787,9 @@ function getAdminState() {
   if (!s.checkoutUrls || typeof s.checkoutUrls !== 'object') s.checkoutUrls = { silver: '', gold: '', premium: '', diamond: '' };
   if (!s.tierOverrides || typeof s.tierOverrides !== 'object') s.tierOverrides = {};
   if (!Array.isArray(s.promoCodes)) s.promoCodes = [];
+  if (!s.promoBanner || typeof s.promoBanner !== 'object') {
+    s.promoBanner = createDefaultAdminState().promoBanner;
+  }
   if (!s.pendingPaystackRefs || typeof s.pendingPaystackRefs !== 'object') s.pendingPaystackRefs = {};
   if (!Array.isArray(s.transactions)) s.transactions = [];
   if (!s.dailyStats || typeof s.dailyStats !== 'object') s.dailyStats = {};
@@ -1116,18 +1132,131 @@ export function normalizeBillingCycle(rawCycle = '') {
   return ['annual', 'annually', 'yearly', 'year'].includes(cleaned) ? 'annual' : 'monthly';
 }
 
-export function computePaystackPlanAmount(tierKey, requestedCurrency = '', catalog = getEffectiveTierCatalog(), ratesMap = null, billingCycle = 'monthly') {
+export function normalizePromoCodeString(raw = '') {
+  return String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
+}
+
+export function normalizePromoTargetTier(raw = 'all') {
+  const clean = String(raw || 'all').trim().toLowerCase();
+  if (!clean || clean === 'all') return 'all';
+  return PAID_TIER_KEYS.includes(clean) ? clean : 'all';
+}
+
+export function findValidDiscountVoucher(adminState, rawCode = '', tierKey = '', userId = '') {
+  const cleanCode = normalizePromoCodeString(rawCode);
+  if (!cleanCode || !adminState || typeof adminState !== 'object') {
+    return { valid: false, reason: 'Enter a valid promo voucher code.' };
+  }
+  const promoList = Array.isArray(adminState.promoCodes) ? adminState.promoCodes : [];
+  const promo = promoList.find(p => normalizePromoCodeString(p?.code) === cleanCode);
+  if (!promo || promo.active === false) {
+    return { valid: false, reason: 'Invalid or inactive promo code.' };
+  }
+  if (promo.expiresAt) {
+    const expMs = Date.parse(promo.expiresAt);
+    if (Number.isFinite(expMs) && expMs <= Date.now()) {
+      return { valid: false, reason: 'This promo voucher has expired.' };
+    }
+  }
+  if (promo.maxUses && (Number(promo.usesCount) || 0) >= Number(promo.maxUses)) {
+    return { valid: false, reason: 'This promo voucher has reached its redemption limit.' };
+  }
+  if (userId && Array.isArray(promo.redeemedBy) && promo.redeemedBy.includes(userId)) {
+    return { valid: false, reason: 'You have already redeemed this promo voucher.' };
+  }
+  const discountPct = Math.max(0, Math.min(90, Math.round(Number(promo.discountPct) || 0)));
+  const durationDays = Math.max(0, Number(promo.durationDays) || 0);
+  if (discountPct <= 0) {
+    return {
+      valid: false,
+      isTrialCode: true,
+      code: cleanCode,
+      tier: normalizeTierKey(promo.tier || 'gold'),
+      durationDays,
+      reason: 'This is a plan trial code — redeem it on your Profile page.'
+    };
+  }
+  const targetTier = normalizePromoTargetTier(promo.targetTier || (promo.tier && promo.tier !== 'gold' && promo.durationDays === 0 ? 'all' : 'all'));
+  const normalizedRequestedTier = tierKey ? normalizeTierKey(tierKey) : '';
+  if (normalizedRequestedTier && targetTier !== 'all' && normalizedRequestedTier !== targetTier) {
+    return {
+      valid: false,
+      reason: `Voucher ${cleanCode} applies to the ${targetTier.toUpperCase()} plan.`
+    };
+  }
+  return {
+    valid: true,
+    code: cleanCode,
+    discountPct,
+    targetTier,
+    durationDays,
+    expiresAt: promo.expiresAt || null
+  };
+}
+
+export function getPublicActivePromoBanner(adminState) {
+  const b = adminState?.promoBanner;
+  if (!b || b.enabled !== true) return null;
+  const code = normalizePromoCodeString(b.code);
+  const discountPct = Math.max(0, Math.min(90, Math.round(Number(b.discountPct) || 0)));
+  if (!code || discountPct <= 0) return null;
+  if (b.endsAt) {
+    const endsMs = Date.parse(b.endsAt);
+    if (Number.isFinite(endsMs) && endsMs <= Date.now()) return null;
+  }
+  const promoList = Array.isArray(adminState?.promoCodes) ? adminState.promoCodes : [];
+  const linked = promoList.find(p => normalizePromoCodeString(p?.code) === code);
+  if (linked && (linked.active === false || (linked.maxUses && (Number(linked.usesCount) || 0) >= Number(linked.maxUses)))) {
+    return null;
+  }
+  const targetTier = normalizePromoTargetTier(b.targetTier || 'all');
+  const defaultHeadline = targetTier === 'all'
+    ? `Save ${discountPct}% on your first Paystack subscription checkout`
+    : `Save ${discountPct}% on ${targetTier.toUpperCase()} Paystack checkout`;
+  return {
+    enabled: true,
+    badgeText: String(b.badgeText || 'Seasonal Offer').trim().slice(0, 40) || 'Seasonal Offer',
+    headline: String(b.headline || defaultHeadline).trim().slice(0, 140) || defaultHeadline,
+    code,
+    discountPct,
+    targetTier,
+    endsAt: b.endsAt || null
+  };
+}
+
+export function recordVoucherUseOnState(adminState, rawCode, userId = '') {
+  const cleanCode = normalizePromoCodeString(rawCode);
+  if (!cleanCode || !adminState || !Array.isArray(adminState.promoCodes)) return false;
+  const promo = adminState.promoCodes.find(p => normalizePromoCodeString(p?.code) === cleanCode);
+  if (!promo) return false;
+  if (!Array.isArray(promo.redeemedBy)) promo.redeemedBy = [];
+  if (userId && promo.redeemedBy.includes(userId)) return false;
+  promo.usesCount = (Number(promo.usesCount) || 0) + 1;
+  if (userId) promo.redeemedBy.push(userId);
+  return true;
+}
+
+export function computePaystackPlanAmount(tierKey, requestedCurrency = '', catalog = getEffectiveTierCatalog(), ratesMap = null, billingCycle = 'monthly', voucherDiscountPct = 0) {
   const normTier = normalizeTierKey(tierKey);
   if (!PAID_TIER_KEYS.includes(normTier)) return null;
   const plan = catalog?.[normTier];
   const monthlyUsd = Math.max(0, Number(plan?.monthlyUsd ?? DEFAULT_TIER_MONTHLY_USD[normTier] ?? 0));
   if (!Number.isFinite(monthlyUsd) || monthlyUsd <= 0) return null;
   const cycle = normalizeBillingCycle(billingCycle);
-  const effectiveMonthlyUsd = cycle === 'annual'
+  const baseEffectiveMonthlyUsd = cycle === 'annual'
     ? Math.round(monthlyUsd * (1 - ANNUAL_BILLING_DISCOUNT) * 100) / 100
     : monthlyUsd;
-  const annualUsd = Math.round(monthlyUsd * 12 * (1 - ANNUAL_BILLING_DISCOUNT) * 100) / 100;
-  const billingUsd = cycle === 'annual' ? annualUsd : monthlyUsd;
+  const baseAnnualUsd = Math.round(monthlyUsd * 12 * (1 - ANNUAL_BILLING_DISCOUNT) * 100) / 100;
+  const baseBillingUsd = cycle === 'annual' ? baseAnnualUsd : monthlyUsd;
+  const cleanVoucherPct = Math.max(0, Math.min(90, Math.round(Number(voucherDiscountPct) || 0)));
+  const voucherFactor = 1 - cleanVoucherPct / 100;
+  const billingUsd = cleanVoucherPct > 0
+    ? Math.max(1, Math.round(baseBillingUsd * voucherFactor * 100) / 100)
+    : baseBillingUsd;
+  const effectiveMonthlyUsd = cleanVoucherPct > 0
+    ? Math.max(0.09, Math.round((cycle === 'annual' ? billingUsd / 12 : billingUsd) * 100) / 100)
+    : baseEffectiveMonthlyUsd;
+  const annualUsd = cycle === 'annual' ? billingUsd : baseAnnualUsd;
   const cfg = getPaystackConfig();
   const normalizedReq = normalizePaystackCurrency(requestedCurrency);
   const currency = cfg.pinnedCurrency || normalizedReq || cfg.defaultCurrency || 'USD';
@@ -1137,14 +1266,17 @@ export function computePaystackPlanAmount(tierKey, requestedCurrency = '', catal
     ? 1
     : Number(activeRates?.[currency] || spec.fallbackRate || 1);
   const exchangeRate = Number.isFinite(rawRate) && rawRate > 0 ? rawRate : spec.fallbackRate;
-  const amountMinor = Math.round(billingUsd * exchangeRate * 100);
+  const amountMinor = Math.max(100, Math.round(billingUsd * exchangeRate * 100));
   const amountMajor = Math.round(amountMinor) / 100;
   return {
     tier: normTier,
     displayLabel: plan?.displayLabel || normTier,
     billingCycle: cycle,
     discountPct: cycle === 'annual' ? Math.round(ANNUAL_BILLING_DISCOUNT * 100) : 0,
+    promoDiscountPct: cleanVoucherPct,
     monthlyUsd,
+    originalBillingUsd: baseBillingUsd,
+    originalEffectiveMonthlyUsd: baseEffectiveMonthlyUsd,
     effectiveMonthlyUsd,
     annualUsd,
     billingUsd,
@@ -1389,6 +1521,10 @@ export async function processBillingWebhookEvent({ rawBody = '', headers = {}, p
     };
     updatedQuotas = getUserQuotaStatus(matchedUser);
     syncActiveSessionsForUser(matchedUser, updatedQuotas);
+  }
+  const usedPromoCode = normalizePromoCodeString(dataObj.metadata?.promoCode || pending?.promoCode || '');
+  if (usedPromoCode && !isRefundEvent && !skipDuplicateLedger) {
+    recordVoucherUseOnState(s, usedPromoCode, matchedUser?.id || '');
   }
   if (pending && !isRefundEvent) delete s.pendingPaystackRefs[txReference];
 
@@ -2848,6 +2984,7 @@ export async function computeAdminOverview() {
     paystackLogs: s.paystackLogs.slice(0, 200),
     pendingPaystackRefs,
     promoCodes: s.promoCodes,
+    promoBanner: s.promoBanner,
     checkoutUrls: s.checkoutUrls,
     tierCatalog: Object.values(catalog),
     tierOverrides: s.tierOverrides,
@@ -5047,7 +5184,7 @@ async function executeMultiProviderQuery(queryObj, { industry, locationContext, 
   return allItems;
 }
 
-async function inspectBatchWithConcurrency(candidates = [], { industry, locationContext, telemetry, concurrency = 4, isStopped } = {}) {
+async function inspectBatchWithConcurrency(candidates = [], { industry, locationContext, telemetry, concurrency = 4, isStopped, ecommerceRootMode = 'root_only', rankMode = 'all' } = {}) {
   const enriched = [];
   for (let i = 0; i < candidates.length; i += concurrency) {
     if (isStopped?.()) break;
@@ -5060,7 +5197,8 @@ async function inspectBatchWithConcurrency(candidates = [], { industry, location
           industry,
           searchLocation: locationContext,
           timeoutMs: 5200,
-          checkCname: false
+          checkCname: false,
+          combContactPages: true
         });
         if (!insp.inspected) {
           if (telemetry) telemetry.errorsSkipped++;
@@ -5076,19 +5214,39 @@ async function inspectBatchWithConcurrency(candidates = [], { industry, location
           telemetry.platformsDetected += (insp.detectedPlatforms || []).length;
           if (verifiedCount > 0) telemetry.businessesVerified++;
         }
+        const isEcom = Boolean(insp.isEcommerceSite || insp.ecommercePlatform);
+        const effMode = rankMode === 'shopify' ? 'root_only' : ecommerceRootMode;
+        if (effMode === 'skip' && isEcom) {
+          if (telemetry) telemetry.ecommerceSkipped = (telemetry.ecommerceSkipped || 0) + 1;
+          return { ...item, _skipEcommerce: true, isEcommerceSite: true };
+        }
+        const hierarchy = insp.websiteHierarchy || item.websiteHierarchy || null;
+        const canPromoteRoot = Boolean(
+          effMode !== 'include'
+          && !hierarchy?.isSharedPlatform
+          && insp.mainWebpage
+          && (hierarchy?.isDeepPage || hierarchy?.isSubdomain || hierarchy?.isLandingPage || isEcom)
+        );
+        const displayWebsite = canPromoteRoot ? insp.mainWebpage : (insp.website || item.website);
         return {
           ...item,
           name: insp.name || item.name,
-          website: insp.website || item.website,
+          website: displayWebsite,
           discoveredUrl: item.discoveredUrl || insp.discoveredUrl || item.source || item.website,
           mainWebpage: insp.mainWebpage || item.mainWebpage || '',
           rootDomain: insp.rootDomain || item.rootDomain || '',
           pageRelation: insp.pageRelation || item.pageRelation || '',
-          websiteHierarchy: insp.websiteHierarchy || item.websiteHierarchy || null,
+          websiteHierarchy: hierarchy,
           parentHomepageInspected: Boolean(insp.parentHomepageInspected),
-          canonicalUrl: insp.canonicalUrl || item.website,
+          rootWebsiteCombed: Boolean(insp.rootWebsiteCombed),
+          rootFooterCombed: Boolean(insp.rootFooterCombed),
+          rootContactCombed: Boolean(insp.rootContactCombed),
+          isEcommerceSite: isEcom,
+          ecommerceRootAction: isEcom && canPromoteRoot ? 'root_shown' : (canPromoteRoot ? 'root_resolved' : ''),
+          canonicalUrl: insp.canonicalUrl || displayWebsite,
           email: item.email || insp.email || '',
           emails: insp.emails || (item.email ? [item.email] : []),
+          emailSources: insp.emailSources || undefined,
           phone: item.phone || insp.phone || '',
           contactPage: insp.contactPage || item.contactPage || null,
           aboutPage: insp.aboutPage || null,
@@ -5130,7 +5288,7 @@ async function inspectBatchWithConcurrency(candidates = [], { industry, location
       }
     }));
     for (const r of settled) {
-      if (r.status === 'fulfilled' && r.value) enriched.push(r.value);
+      if (r.status === 'fulfilled' && r.value && !r.value._skipEcommerce) enriched.push(r.value);
     }
   }
   return enriched;
@@ -5315,7 +5473,9 @@ export function buildScrapeStagePlan({
             locationContext,
             telemetry,
             concurrency: 4,
-            isStopped
+            isStopped,
+            ecommerceRootMode: extraOpts.ecommerceRootMode || 'root_only',
+            rankMode
           });
 
           const byPlat = new Map();
@@ -5757,31 +5917,60 @@ export async function streamSearch(res, industry, city, rankMode = 'all', reserv
       });
     };
 
+    const effectiveEcommerceMode = rankMode === 'shopify'
+      ? 'root_only'
+      : (['root_only', 'skip', 'include'].includes(extraOpts.ecommerceRootMode) ? extraOpts.ecommerceRootMode : 'root_only');
+
     const emitBusinesses = async items => {
       const deduped = [];
       for (const item of items) {
         if (!item) continue;
-        if (seen.has(item.id)) {
+        const itemIsEcom = Boolean(
+          item.isEcommerceSite
+          || item.ecommercePlatform
+          || /Shopify|WooCommerce|BigCommerce|Magento|Etsy|Amazon|eBay/i.test(String(item.platform || ''))
+        );
+        if (effectiveEcommerceMode === 'skip' && itemIsEcom) {
+          telemetry.ecommerceSkipped = (telemetry.ecommerceSkipped || 0) + 1;
           telemetry.duplicatesRemoved++;
           continue;
         }
-        const host = item.website ? websiteIdentity(publicWebsite(item.website)) : '';
-        const dedupeKey = normalizeBusinessDedupeKey(item);
-        if (dedupeKey && emittedRecordsByKey.has(dedupeKey) && !item.redditMeta) {
-          const merged = mergeBusinessRecords(emittedRecordsByKey.get(dedupeKey), item);
+        const canPromoteItemRoot = Boolean(
+          effectiveEcommerceMode !== 'include'
+          && !item.websiteHierarchy?.isSharedPlatform
+          && item.mainWebpage
+          && (item.websiteHierarchy?.isDeepPage || item.websiteHierarchy?.isSubdomain || item.websiteHierarchy?.isLandingPage || itemIsEcom)
+        );
+        const normalizedItem = canPromoteItemRoot && item.website !== item.mainWebpage
+          ? {
+              ...item,
+              discoveredUrl: item.discoveredUrl || item.website,
+              website: item.mainWebpage,
+              isEcommerceSite: itemIsEcom || Boolean(item.isEcommerceSite),
+              ecommerceRootAction: itemIsEcom ? 'root_shown' : 'root_resolved'
+            }
+          : item;
+        if (seen.has(normalizedItem.id)) {
+          telemetry.duplicatesRemoved++;
+          continue;
+        }
+        const host = normalizedItem.website ? websiteIdentity(publicWebsite(normalizedItem.website)) : '';
+        const dedupeKey = normalizeBusinessDedupeKey(normalizedItem);
+        if (dedupeKey && emittedRecordsByKey.has(dedupeKey) && !normalizedItem.redditMeta) {
+          const merged = mergeBusinessRecords(emittedRecordsByKey.get(dedupeKey), normalizedItem);
           emittedRecordsByKey.set(dedupeKey, merged);
           telemetry.duplicatesRemoved++;
           sendEvent({ type: 'business_update', item: merged });
           continue;
         }
-        if (host && seenDomains.has(host) && !item.redditMeta) {
+        if (host && seenDomains.has(host) && !normalizedItem.redditMeta) {
           telemetry.duplicatesRemoved++;
           continue;
         }
-        seen.add(item.id);
-        if (host && !item.redditMeta) seenDomains.add(host);
-        if (dedupeKey && !item.redditMeta) emittedRecordsByKey.set(dedupeKey, item);
-        deduped.push(item);
+        seen.add(normalizedItem.id);
+        if (host && !normalizedItem.redditMeta) seenDomains.add(host);
+        if (dedupeKey && !normalizedItem.redditMeta) emittedRecordsByKey.set(dedupeKey, normalizedItem);
+        deduped.push(normalizedItem);
       }
       if (closed || !deduped.length) return 0;
       let granted;
@@ -7207,39 +7396,73 @@ async function collectResearchEvidence(business, budgetSignal, options = {}) {
 
   const siteRequest = (async () => {
     if (!primary) return [];
+    const primaryHierarchy = resolveMainWebpage(primary.href);
+    const rootPageHref = (
+      primaryHierarchy
+      && !primaryHierarchy.isSharedPlatform
+      && (primaryHierarchy.isDeepPage || primaryHierarchy.isSubdomain || primaryHierarchy.isLandingPage)
+      && primaryHierarchy.mainWebpage
+      && primaryHierarchy.mainWebpage.replace(/\/+$/, '').toLowerCase() !== primary.origin.replace(/\/+$/, '').toLowerCase()
+    ) ? primaryHierarchy.mainWebpage : (primary.pathname !== '/' && !primaryHierarchy?.isSharedPlatform ? primary.origin : '');
+
     const home = await readResearchPage(primary.href, signal);
-    if (!home) return [];
-    pagesScanned = 1;
+    const rootHome = rootPageHref
+      ? await readResearchPage(rootPageHref, signal).catch(() => null)
+      : null;
+    if (!home && !rootHome) return [];
+    const seedPages = [rootHome, home].filter(Boolean);
+    pagesScanned = seedPages.length;
+    const primarySitePage = rootHome || home;
     try {
-      const tech = detectPlatformAndTech(home.html, home.url);
-      const socials = extractSocialsFromHtml(home.html);
+      const tech = detectPlatformAndTech(primarySitePage.html, primarySitePage.url);
+      const socials = extractSocialsFromHtml(primarySitePage.html);
+      const ecomInfo = detectEcommerceWebsite({
+        url: primarySitePage.url,
+        html: primarySitePage.html,
+        platform: tech?.platform || ''
+      });
       siteSignals = {
         platform: tech?.platform || '',
         techStack: Array.isArray(tech?.techStack) ? tech.techStack.slice(0, 12) : [],
-        socials
+        socials,
+        rootWebsite: rootPageHref || primarySitePage.url,
+        isEcommerceSite: ecomInfo.isEcommerce,
+        ecommercePlatform: ecomInfo.platform || ''
       };
     } catch {}
 
     const links = new Map();
-    for (const match of home.html.matchAll(/href\s*=\s*["']([^"'#]+)["']/gi)) {
-      let link;
-      try { link = new URL(decodeHtmlEntities(match[1]), home.url); } catch { continue; }
-      if (link.origin !== new URL(home.url).origin || link.pathname === '/' || ignoredExtensions.test(link.pathname)) continue;
-      const priority = /contact|get-in-touch|reach-us|book/i.test(link.pathname) ? 0
-        : /about|team|leadership|founder|company|who-we-are/i.test(link.pathname) ? 1
-        : /service|product|solution|pricing|case-stud|portfolio|work/i.test(link.pathname) ? 2
-        : /news|blog|press|career|job|faq|review|testimonial/i.test(link.pathname) ? 3
-        : -1;
-      if (priority < 0) continue;
-      link.search = '';
-      if (!links.has(link.href) || links.get(link.href) > priority) links.set(link.href, priority);
-      if (links.size >= 90) break;
+    for (const sp of seedPages) {
+      const spExtracted = extractFooterAndContactCandidates(sp.html, sp.url);
+      for (const fEmail of spExtracted.footerEmails) {
+        if (!sp.emails.includes(fEmail)) sp.emails.unshift(fEmail);
+      }
+      for (const linkItem of spExtracted.contactLinks) {
+        if (!links.has(linkItem.url) || links.get(linkItem.url) > linkItem.priority) {
+          links.set(linkItem.url, linkItem.priority);
+        }
+      }
+      for (const match of sp.html.matchAll(/href\s*=\s*["']([^"'#]+)["']/gi)) {
+        let link;
+        try { link = new URL(decodeHtmlEntities(match[1]), sp.url); } catch { continue; }
+        const spOrigin = new URL(sp.url).origin;
+        if (link.origin !== spOrigin || link.pathname === '/' || ignoredExtensions.test(link.pathname)) continue;
+        const priority = /contact|get-in-touch|reach-us|book|policies\/contact/i.test(link.pathname) ? 0
+          : /about|team|leadership|founder|company|who-we-are/i.test(link.pathname) ? 1
+          : /service|product|solution|pricing|case-stud|portfolio|work/i.test(link.pathname) ? 2
+          : /news|blog|press|career|job|faq|review|testimonial/i.test(link.pathname) ? 3
+          : -1;
+        if (priority < 0) continue;
+        link.search = '';
+        if (!links.has(link.href) || links.get(link.href) > priority) links.set(link.href, priority);
+        if (links.size >= 90) break;
+      }
     }
     const urls = [...links].sort((a, b) => a[1] - b[1]).slice(0, maxInternalLinks);
     const pages = await Promise.allSettled(urls.map(([url]) => readResearchPage(url, signal)));
     const fulfilledPages = pages.flatMap(result => result.status === 'fulfilled' && result.value ? [result.value] : []);
     pagesScanned += fulfilledPages.length;
-    const allSitePages = [home, ...fulfilledPages];
+    const allSitePages = [...seedPages, ...fulfilledPages];
     externalCandidates = allSitePages.flatMap(p => (p.externalEmails || []).map(email => ({
       email,
       url: p.url,
@@ -8604,6 +8827,235 @@ export async function safeFetchPublicPage(rawUrl, opts = {}) {
   };
 }
 
+export function detectEcommerceWebsite({
+  url = '',
+  html = '',
+  platformResult = null,
+  detectedPlatforms = [],
+  ecommercePlatform = null,
+  platform = ''
+} = {}) {
+  const ecomPlatFromByCat = platformResult?.byCategory?.ecommerce?.[0]?.name || '';
+  const explicitPlat = ecommercePlatform || ecomPlatFromByCat || (
+    /Shopify|WooCommerce|BigCommerce|Magento|PrestaShop|OpenCart|Shopware|Squarespace Commerce|Wix Stores|Ecwid|Volusion|Shift4Shop|Square Online|Etsy|Amazon|eBay|Big Cartel/i.test(String(platform || ''))
+      ? platform
+      : ''
+  );
+  if (explicitPlat) {
+    return { isEcommerce: true, platform: explicitPlat, reason: `Detected ${explicitPlat} platform` };
+  }
+  const byDetected = (Array.isArray(detectedPlatforms) ? detectedPlatforms : []).find(p =>
+    p?.category === 'ecommerce' || /Shopify|WooCommerce|BigCommerce|Magento|PrestaShop|OpenCart|Squarespace Commerce|Wix Stores/i.test(String(p?.name || ''))
+  );
+  if (byDetected) {
+    return { isEcommerce: true, platform: byDetected.name || 'E-commerce', reason: `Detected ${byDetected.name}` };
+  }
+  const storefront = detectEcommerceStorefront(html, url);
+  if (storefront.isEcommerce) {
+    return { isEcommerce: true, platform: storefront.signals[0] || 'E-commerce', reason: `Detected ${storefront.signals.join(', ')}` };
+  }
+  return { isEcommerce: false, platform: '', reason: '' };
+}
+
+export function extractFooterAndContactCandidates(html = '', baseHref = '') {
+  const cleanHtml = String(html || '');
+  let baseOrigin = '';
+  let hostname = '';
+  try {
+    const u = new URL(baseHref);
+    baseOrigin = u.origin;
+    hostname = u.hostname;
+  } catch {
+    return { footerEmails: [], contactLinks: [] };
+  }
+
+  const footerBlocks = [
+    ...(cleanHtml.match(/<footer\b[^>]*>[\s\S]*?<\/footer\s*>/gi) || []),
+    ...(cleanHtml.match(/<(?:div|section)\b[^>]*(?:id|class)\s*=\s*["'][^"']*\b(?:footer|site-footer|page-footer|main-footer)\b[^"']*["'][^>]*>[\s\S]*?<\/(?:div|section)>/gi) || [])
+  ];
+  const footerHtml = footerBlocks.join('\n');
+  const footerEmails = footerHtml ? extractEmailsFromHtml(footerHtml, hostname) : [];
+
+  const contactPattern = /(?:contact(?:-us)?|get-in-touch|reach-us|about(?:-us)?|our-story|who-we-are|team|impressum|support|help|pages\/contact|policies\/contact-information)/i;
+  const linkMap = new Map();
+  const addFromSource = (src, basePriority) => {
+    for (const match of String(src || '').matchAll(/<a\b[^>]*href\s*=\s*["']([^"'#]+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+      const rawHref = decodeHtmlEntities(match[1]).trim();
+      if (!rawHref || /^(?:mailto:|tel:|javascript:|data:)/i.test(rawHref)) continue;
+      const anchorText = htmlToPlain(match[2] || '');
+      const isContactHref = /contact|get-in-touch|reach-us|impressum|policies\/contact/i.test(rawHref)
+        || /\bcontact\b/i.test(anchorText);
+      const isAboutHref = contactPattern.test(rawHref) || /\b(about|support|team)\b/i.test(anchorText);
+      if (!isContactHref && !isAboutHref) continue;
+      try {
+        const u = new URL(rawHref, baseHref);
+        if (u.origin !== baseOrigin || !['http:', 'https:'].includes(u.protocol) || u.pathname === '/') continue;
+        u.hash = '';
+        const priority = basePriority + (isContactHref ? 0 : 1);
+        if (!linkMap.has(u.href) || linkMap.get(u.href) > priority) {
+          linkMap.set(u.href, priority);
+        }
+      } catch {}
+    }
+  };
+  if (footerHtml) addFromSource(footerHtml, 0);
+  addFromSource(cleanHtml, 2);
+
+  for (const stdPath of ['/contact', '/contact-us', '/pages/contact', '/policies/contact-information', '/about', '/about-us']) {
+    try {
+      const u = new URL(stdPath, baseOrigin);
+      if (!linkMap.has(u.href)) linkMap.set(u.href, stdPath.includes('about') ? 5 : 4);
+    } catch {}
+  }
+
+  const contactLinks = [...linkMap.entries()]
+    .map(([url, priority]) => ({ url, priority }))
+    .sort((a, b) => a.priority - b.priority)
+    .slice(0, 8);
+
+  return { footerEmails, contactLinks };
+}
+
+export async function combRootWebsiteDetails(rootUrlStr, opts = {}) {
+  const fetchPageFn = opts.fetchPageFn || safeFetchPublicPage;
+  const maxContactPages = Math.max(0, Math.min(4, Number(opts.maxContactPages ?? 2)));
+  const emails = [...(Array.isArray(opts.seedEmails) ? opts.seedEmails : [])];
+  const emailSources = { ...(opts.seedEmailSources || {}) };
+  let rootHtml = opts.existingRootHtml || '';
+  let resolvedRootUrl = rootUrlStr;
+  let rootFetched = false;
+  let footerCombed = false;
+  let contactCombed = false;
+  let contactPage = '';
+  let aboutPage = '';
+  let phone = '';
+  let brandName = '';
+  let canonicalUrl = '';
+  const socials = {};
+
+  if (!rootHtml && rootUrlStr) {
+    try {
+      const rp = await fetchPageFn(rootUrlStr, {
+        timeoutMs: Math.min(3500, opts.timeoutMs || 3500),
+        maxBytes: opts.maxBytes || 512 * 1024,
+        checkRobots: opts.checkRobots !== false,
+        fetchFn: opts.fetchFn,
+        lookupFn: opts.lookupFn
+      });
+      if (rp?.html) {
+        rootHtml = rp.html;
+        resolvedRootUrl = rp.url || rootUrlStr;
+        rootFetched = true;
+      }
+    } catch {}
+  }
+
+  if (!rootHtml) {
+    return {
+      rootFetched: false,
+      footerCombed: false,
+      contactCombed: false,
+      rootUrl: resolvedRootUrl,
+      rootHtml: '',
+      emails,
+      emailSources,
+      contactPage,
+      aboutPage,
+      phone,
+      brandName,
+      canonicalUrl,
+      socials
+    };
+  }
+
+  const rootHost = new URL(resolvedRootUrl).hostname;
+  const extracted = extractFooterAndContactCandidates(rootHtml, resolvedRootUrl);
+  if (extracted.footerEmails.length) {
+    footerCombed = true;
+    for (const fe of extracted.footerEmails) {
+      if (!emails.includes(fe)) emails.push(fe);
+      emailSources[fe] ||= `${resolvedRootUrl} (Footer)`;
+    }
+  } else if (/<footer\b|class=["'][^"']*footer/i.test(rootHtml)) {
+    footerCombed = true;
+  }
+
+  const structured = extractStructuredBusinessData(rootHtml, resolvedRootUrl, opts.searchLocation || {});
+  const insights = extractWebsiteInsights(rootHtml, resolvedRootUrl);
+  for (const he of extractEmailsFromHtml(rootHtml, rootHost)) {
+    if (!emails.includes(he)) emails.push(he);
+    emailSources[he] ||= resolvedRootUrl;
+  }
+  if (structured.jsonLdEmail && !emails.includes(structured.jsonLdEmail)) {
+    emails.push(structured.jsonLdEmail);
+    emailSources[structured.jsonLdEmail] ||= resolvedRootUrl;
+  }
+  const rs = extractSocialsFromHtml(rootHtml);
+  Object.assign(socials, rs);
+  const tel = rootHtml.match(/href\s*=\s*["']tel:([+\d().\s-]{7,35})["']/i)?.[1]?.trim() || structured.jsonLdPhone || '';
+  if (tel && tel.replace(/\D/g, '').length >= 7) phone = tel;
+  contactPage = structured.contactPage || '';
+  aboutPage = structured.aboutPage || '';
+  brandName = structured.jsonLdName || insights.brandName || '';
+  canonicalUrl = structured.canonicalUrl || '';
+
+  // Follow priority Contact Us / About pages from footer & navigation when we still need emails or linked contact pages
+  const contactCandidates = (!emails.length ? extracted.contactLinks : extracted.contactLinks.filter(c => c.priority < 4))
+    .slice(0, maxContactPages);
+  if (maxContactPages > 0 && contactCandidates.length && (!emails.length || !contactPage)) {
+    const candidates = contactCandidates;
+    const subResults = await Promise.allSettled(
+      candidates.map(c =>
+        fetchPageFn(c.url, {
+          timeoutMs: Math.min(2400, opts.timeoutMs || 2400),
+          maxBytes: 300 * 1024,
+          checkRobots: opts.checkRobots !== false,
+          fetchFn: opts.fetchFn,
+          lookupFn: opts.lookupFn
+        })
+      )
+    );
+    for (const res of subResults) {
+      if (res.status !== 'fulfilled' || !res.value?.html) continue;
+      contactCombed = true;
+      const subUrl = res.value.url || '';
+      const subHtml = res.value.html;
+      if (!contactPage && /contact|get-in-touch|reach-us|impressum/i.test(subUrl)) contactPage = subUrl;
+      if (!aboutPage && /about|our-story|who-we-are|team/i.test(subUrl)) aboutPage = subUrl;
+      for (const se of extractEmailsFromHtml(subHtml, rootHost)) {
+        if (!emails.includes(se)) emails.push(se);
+        emailSources[se] ||= subUrl || resolvedRootUrl;
+      }
+      if (!phone) {
+        const sTel = subHtml.match(/href\s*=\s*["']tel:([+\d().\s-]{7,35})["']/i)?.[1]?.trim() || '';
+        if (sTel && sTel.replace(/\D/g, '').length >= 7) phone = sTel;
+      }
+      const subSocials = extractSocialsFromHtml(subHtml);
+      for (const key of ['facebook', 'instagram', 'linkedin', 'twitter']) {
+        if (!socials[key] && subSocials[key]) socials[key] = subSocials[key];
+      }
+    }
+  }
+
+  return {
+    rootFetched,
+    footerCombed,
+    contactCombed,
+    rootUrl: resolvedRootUrl,
+    rootHtml,
+    emails,
+    emailSources,
+    contactPage,
+    aboutPage,
+    phone,
+    brandName,
+    canonicalUrl,
+    socials,
+    aboutSummary: insights.aboutSummary || '',
+    platform: insights.platform || ''
+  };
+}
+
 export async function inspectBusinessWebsite(rawUrl, opts = {}) {
   const cleanUrl = String(rawUrl || '').trim();
   const parsed = publicWebsite(cleanUrl);
@@ -8633,6 +9085,10 @@ export async function inspectBusinessWebsite(rawUrl, opts = {}) {
       pageRelation: initialHierarchy?.relation || '',
       websiteHierarchy: initialHierarchy,
       parentHomepageInspected: false,
+      rootWebsiteCombed: false,
+      rootFooterCombed: false,
+      rootContactCombed: false,
+      isEcommerceSite: false,
       inspected: false,
       status: page.status || 0,
       skippedReason: page.skippedReason || 'empty_html',
@@ -8666,8 +9122,21 @@ export async function inspectBusinessWebsite(rawUrl, opts = {}) {
   const structured = extractStructuredBusinessData(page.html, page.url, opts.searchLocation || {});
   const insights = extractWebsiteInsights(page.html, page.url);
   const hostname = new URL(page.url).hostname;
-  const emails = extractEmailsFromHtml(page.html, hostname);
-  if (structured.jsonLdEmail && !emails.includes(structured.jsonLdEmail)) emails.push(structured.jsonLdEmail);
+  const emailSources = {};
+  const emails = [];
+  const initFooter = extractFooterAndContactCandidates(page.html, page.url);
+  for (const fe of initFooter.footerEmails) {
+    if (!emails.includes(fe)) emails.push(fe);
+    emailSources[fe] ||= `${page.url} (Footer)`;
+  }
+  for (const he of extractEmailsFromHtml(page.html, hostname)) {
+    if (!emails.includes(he)) emails.push(he);
+    emailSources[he] ||= page.url;
+  }
+  if (structured.jsonLdEmail && !emails.includes(structured.jsonLdEmail)) {
+    emails.push(structured.jsonLdEmail);
+    emailSources[structured.jsonLdEmail] ||= page.url;
+  }
   const socials = extractSocialsFromHtml(page.html);
   const telMatch = page.html.match(/href\s*=\s*["']tel:([+\d().\s-]{7,35})["']/i)?.[1]?.trim() || structured.jsonLdPhone || '';
   let phone = telMatch && telMatch.replace(/\D/g, '').length >= 7 ? telMatch : '';
@@ -8677,55 +9146,98 @@ export async function inspectBusinessWebsite(rawUrl, opts = {}) {
   let aboutSummary = insights.aboutSummary || '';
   let canonicalUrl = structured.canonicalUrl || page.url;
   let parentHomepageInspected = false;
+  let rootWebsiteCombed = false;
+  let rootFooterCombed = initFooter.footerEmails.length > 0;
+  let rootContactCombed = false;
+  let rootHtmlForEcom = '';
 
-  // When an independent business is found via a landing page, deep path, or subdomain,
-  // also inspect its main root webpage once to backfill missing brand and contact info.
-  if (
+  const needsRootFetch = Boolean(
     initialHierarchy
     && !initialHierarchy.isSharedPlatform
-    && (initialHierarchy.isSubdomain || initialHierarchy.isDeepPage)
+    && (initialHierarchy.isSubdomain || initialHierarchy.isDeepPage || initialHierarchy.isLandingPage)
     && initialHierarchy.mainWebpage
     && initialHierarchy.mainWebpage.replace(/\/+$/, '') !== String(page.url || '').replace(/\/+$/, '')
     && opts.fetchParentHomepage !== false
-  ) {
+  );
+
+  // When an independent business is found via a deep path, subdomain, or landing page,
+  // inspect the root website AND comb its footer + Contact Us pages for emails.
+  if (needsRootFetch || (opts.combContactPages !== false && (!emails.length || !contactPage))) {
     try {
-      const parentPage = await fetchPageFn(initialHierarchy.mainWebpage, {
-        timeoutMs: Math.min(3500, opts.timeoutMs || 3500),
-        maxBytes: opts.maxBytes || 512 * 1024,
-        checkRobots: opts.checkRobots !== false,
+      const combTarget = needsRootFetch ? initialHierarchy.mainWebpage : (initialHierarchy?.mainWebpage || page.url);
+      const combed = await combRootWebsiteDetails(combTarget, {
+        fetchPageFn,
+        existingRootHtml: needsRootFetch ? '' : page.html,
+        seedEmails: emails,
+        seedEmailSources: emailSources,
+        searchLocation: opts.searchLocation || {},
+        maxContactPages: opts.combContactPages === false ? 0 : 2,
+        timeoutMs: opts.timeoutMs,
+        maxBytes: opts.maxBytes,
+        checkRobots: opts.checkRobots,
         fetchFn: opts.fetchFn,
         lookupFn: opts.lookupFn
       });
-      if (parentPage?.html) {
-        parentHomepageInspected = true;
-        const parentHost = new URL(parentPage.url || initialHierarchy.mainWebpage).hostname;
-        const parentStructured = extractStructuredBusinessData(parentPage.html, parentPage.url || initialHierarchy.mainWebpage, opts.searchLocation || {});
-        const parentInsights = extractWebsiteInsights(parentPage.html, parentPage.url || initialHierarchy.mainWebpage);
-        for (const pe of extractEmailsFromHtml(parentPage.html, parentHost)) {
-          if (!emails.includes(pe)) emails.push(pe);
-        }
-        if (parentStructured.jsonLdEmail && !emails.includes(parentStructured.jsonLdEmail)) emails.push(parentStructured.jsonLdEmail);
-        const parentSocials = extractSocialsFromHtml(parentPage.html);
-        for (const key of ['facebook', 'instagram', 'linkedin', 'twitter']) {
-          if (!socials[key] && parentSocials[key]) socials[key] = parentSocials[key];
-        }
-        if (!phone) {
-          const pTel = parentPage.html.match(/href\s*=\s*["']tel:([+\d().\s-]{7,35})["']/i)?.[1]?.trim() || parentStructured.jsonLdPhone || '';
-          if (pTel && pTel.replace(/\D/g, '').length >= 7) phone = pTel;
-        }
-        if (!contactPage && parentStructured.contactPage) contactPage = parentStructured.contactPage;
-        if (!aboutPage && parentStructured.aboutPage) aboutPage = parentStructured.aboutPage;
-        if (!aboutSummary && parentInsights.aboutSummary) aboutSummary = parentInsights.aboutSummary;
-        if (parentStructured.jsonLdName && (!structured.jsonLdName || brandName.toLowerCase() === hostname.replace(/^www\./, '').toLowerCase())) {
-          brandName = parentStructured.jsonLdName;
-        }
-        if (!structured.canonicalUrl && parentStructured.canonicalUrl) canonicalUrl = parentStructured.canonicalUrl;
+      if (combed.rootFetched) parentHomepageInspected = true;
+      rootWebsiteCombed = Boolean(combed.rootFetched || combed.footerCombed || combed.contactCombed);
+      rootFooterCombed = Boolean(rootFooterCombed || combed.footerCombed);
+      rootContactCombed = Boolean(combed.contactCombed);
+      if (combed.rootHtml) rootHtmlForEcom = combed.rootHtml;
+      for (const ce of combed.emails || []) {
+        if (!emails.includes(ce)) emails.push(ce);
       }
+      Object.assign(emailSources, combed.emailSources || {});
+      for (const key of ['facebook', 'instagram', 'linkedin', 'twitter']) {
+        if (!socials[key] && combed.socials?.[key]) socials[key] = combed.socials[key];
+      }
+      if (!phone && combed.phone) phone = combed.phone;
+      if (!contactPage && combed.contactPage) contactPage = combed.contactPage;
+      if (!aboutPage && combed.aboutPage) aboutPage = combed.aboutPage;
+      if (!aboutSummary && combed.aboutSummary) aboutSummary = combed.aboutSummary;
+      if (combed.brandName && brandName.toLowerCase() === hostname.replace(/^www\./, '').toLowerCase()) {
+        brandName = combed.brandName;
+      }
+      if (!structured.canonicalUrl && combed.canonicalUrl) canonicalUrl = combed.canonicalUrl;
     } catch {}
   }
 
-  const primaryPlatform = platformResult.detectedPlatforms[0]?.name || insights.platform || 'Custom / Website';
-  const topConfidence = platformResult.detectedPlatforms[0]?.confidence || 0;
+  const rootPlatResult = rootHtmlForEcom
+    ? inspectHtmlForPlatforms(rootHtmlForEcom, initialHierarchy?.mainWebpage || page.url, {})
+    : null;
+  const ecomFromPage = detectEcommerceWebsite({
+    url: page.url,
+    html: page.html,
+    platformResult,
+    detectedPlatforms: platformResult.detectedPlatforms,
+    ecommercePlatform: platformResult.byCategory.ecommerce[0]?.name || null,
+    platform: platformResult.detectedPlatforms[0]?.name || insights.platform || ''
+  });
+  const ecomFromRoot = rootHtmlForEcom
+    ? detectEcommerceWebsite({
+        url: initialHierarchy?.mainWebpage || page.url,
+        html: rootHtmlForEcom,
+        platformResult: rootPlatResult,
+        detectedPlatforms: rootPlatResult?.detectedPlatforms || [],
+        ecommercePlatform: rootPlatResult?.byCategory?.ecommerce?.[0]?.name || null,
+        platform: rootPlatResult?.detectedPlatforms?.[0]?.name || ''
+      })
+    : { isEcommerce: false, platform: '', reason: '' };
+  const isEcommerceSite = Boolean(ecomFromPage.isEcommerce || ecomFromRoot.isEcommerce);
+  const resolvedEcommercePlatform = platformResult.byCategory.ecommerce[0]?.name
+    || rootPlatResult?.byCategory?.ecommerce?.[0]?.name
+    || ecomFromRoot.platform
+    || ecomFromPage.platform
+    || null;
+
+  const primaryPlatform = platformResult.detectedPlatforms[0]?.name
+    || rootPlatResult?.detectedPlatforms?.[0]?.name
+    || insights.platform
+    || resolvedEcommercePlatform
+    || 'Custom / Website';
+  const topConfidence = Math.max(
+    platformResult.detectedPlatforms[0]?.confidence || 0,
+    rootPlatResult?.detectedPlatforms?.[0]?.confidence || 0
+  );
   const businessSnapshot = {
     name: brandName,
     website: page.url,
@@ -8735,6 +9247,11 @@ export async function inspectBusinessWebsite(rawUrl, opts = {}) {
     pageRelation: initialHierarchy?.relation || '',
     websiteHierarchy: initialHierarchy,
     parentHomepageInspected,
+    rootWebsiteCombed,
+    rootFooterCombed,
+    rootContactCombed,
+    isEcommerceSite,
+    ecommerceReason: ecomFromRoot.reason || ecomFromPage.reason || '',
     canonicalUrl,
     industry: opts.industry || '',
     country: opts.searchLocation?.country || '',
@@ -8746,6 +9263,7 @@ export async function inspectBusinessWebsite(rawUrl, opts = {}) {
     locationEvidence: structured.locationEvidence,
     email: emails[0] || '',
     emails,
+    emailSources,
     phone,
     contactPage,
     aboutPage,
@@ -8758,7 +9276,7 @@ export async function inspectBusinessWebsite(rawUrl, opts = {}) {
     platformConfidenceScore: topConfidence,
     detectedPlatforms: platformResult.detectedPlatforms,
     platformsByCategory: platformResult.byCategory,
-    ecommercePlatform: platformResult.byCategory.ecommerce[0]?.name || null,
+    ecommercePlatform: resolvedEcommercePlatform,
     emailMarketingCrm: platformResult.byCategory.email_crm[0]?.name || null,
     newsletterPlatform: platformResult.byCategory.newsletter[0]?.name || null,
     landingPagePlatform: platformResult.byCategory.landing_funnel[0]?.name || null,
@@ -9340,24 +9858,24 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
     homepageHtml
     && sourceHierarchy
     && !sourceHierarchy.isSharedPlatform
-    && (sourceHierarchy.isLandingPage || sourceHierarchy.isSubdomain)
+    && (sourceHierarchy.isLandingPage || sourceHierarchy.isSubdomain || sourceHierarchy.isDeepPage)
     && sourceHierarchy.mainWebpage
     && sourceHierarchy.mainWebpage.replace(/\/+$/, '').toLowerCase() !== base.origin.replace(/\/+$/, '').toLowerCase()
   ) {
-    // Custom-domain promo/landing page or landing subdomain (e.g. lp.acme.com/offer -> acme.com)
-    await traceToStandaloneUrl(sourceHierarchy.mainWebpage, sourceHierarchy.relation || 'landing_page', [], [
+    // Independent deep page, subdomain, or landing page -> trace & investigate root website
+    await traceToStandaloneUrl(sourceHierarchy.mainWebpage, sourceHierarchy.relation || 'deep_page', [], [
       { url: sourceHierarchy.mainWebpage, origin: sourceHierarchy.mainWebpage, hostname: sourceHierarchy.rootDomain, score: 100, reasons: ['same_root_domain'] }
     ]);
   } else if (
     homepageHtml
     && sourceHierarchy
     && !sourceHierarchy.isSharedPlatform
-    && sourceHierarchy.isLandingPage
+    && (sourceHierarchy.isLandingPage || sourceHierarchy.isDeepPage)
     && base.pathname
     && base.pathname !== '/'
   ) {
-    // Same-origin deep landing page (e.g. acme.com/lp/offer -> acme.com/)
-    await traceToStandaloneUrl(sourceHierarchy.mainWebpage, 'landing_page', [], [
+    // Same-origin deep URL or landing page (e.g. acme.com/products/widget -> acme.com/) -> investigate root homepage
+    await traceToStandaloneUrl(sourceHierarchy.mainWebpage, sourceHierarchy.relation || 'deep_page', [], [
       { url: sourceHierarchy.mainWebpage, origin: sourceHierarchy.mainWebpage, hostname: sourceHierarchy.rootDomain, score: 100, reasons: ['same_origin_root'] }
     ]);
   }
@@ -9465,7 +9983,8 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
         maxPages: options.maxCrawlPages || 25,
         maxDurationMs: options.crawlMaxDurationMs || 10000,
         checkpoint: savedCrawl,
-        signal: options.signal,
+        skipEcommerceCatalog: options.skipEcommerceCatalog !== false,
+        signal,
         onProgress: options.onProgress
       });
       for (const page of crawled.newPages) {
@@ -9691,9 +10210,26 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
     linkedin: socials.linkedin
   });
 
+  const ecomSummary = detectEcommerceWebsite({
+    url: resolvedSiteUrl,
+    html: homepageHtml,
+    platformResult: multiPlat,
+    detectedPlatforms: multiPlat.detectedPlatforms,
+    ecommercePlatform: multiPlat.byCategory.ecommerce[0]?.name || null,
+    platform: detectedPlat
+  });
+
   return {
     website: resolvedSiteUrl,
     channelResolution,
+    discoveredUrl: sourceHierarchy?.discoveredUrl || base.href,
+    mainWebpage: sourceHierarchy?.mainWebpage || resolvedSiteUrl,
+    rootDomain: sourceHierarchy?.rootDomain || '',
+    pageRelation: sourceHierarchy?.relation || '',
+    websiteHierarchy: sourceHierarchy,
+    rootWebsiteCombed: Boolean(sourceHierarchy?.isDeepPage || sourceHierarchy?.isSubdomain || sourceHierarchy?.isLandingPage),
+    isEcommerceSite: Boolean(ecomSummary.isEcommerce),
+    ecommerceReason: ecomSummary.reason || '',
     brandName: resolvedBrand,
     mxValid: mxCheck.mxValid,
     mxHost: mxCheck.mxHost || '',
@@ -9738,7 +10274,7 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
     locationEvidence: structuredData.locationEvidence,
     detectedPlatforms: multiPlat.detectedPlatforms,
     platformsByCategory: multiPlat.byCategory,
-    ecommercePlatform: multiPlat.byCategory.ecommerce[0]?.name || null,
+    ecommercePlatform: multiPlat.byCategory.ecommerce[0]?.name || ecomSummary.platform || null,
     emailMarketingCrm: multiPlat.byCategory.email_crm[0]?.name || null,
     newsletterPlatform: multiPlat.byCategory.newsletter[0]?.name || null,
     landingPagePlatform: multiPlat.byCategory.landing_funnel[0]?.name || null,
@@ -10677,6 +11213,7 @@ export async function handleRequest(req, res) {
         billing: {
           checkoutUrls: adm.checkoutUrls || {},
           acceptPromoCodes: true,
+          activePromoBanner: getPublicActivePromoBanner(adm),
           annualDiscountPct: Math.round(ANNUAL_BILLING_DISCOUNT * 100),
           paystackEnabled: paystackCfg.enabled,
           paystackCurrency: detected.currency,
@@ -11548,13 +12085,23 @@ export async function handleRequest(req, res) {
       if (!runId) fail(400, 'Choose an agent run.');
       const run = await repository.getRun(runId);
       if (!run) fail(404, 'Agent run not found.');
-      if (input.action === 'cancel') {
+      if (input.action === 'pause') {
+        if (['complete', 'failed', 'cancelled'].includes(run.status)) {
+          fail(409, 'Only a queued or running investigation can be paused.');
+        }
+        const updated = await pauseAgentRun(runId, repository);
+        return json({ ok: true, run: updated, outcome: 'paused' });
+      }
+      if (input.action === 'cancel' || input.action === 'stop') {
+        if (['complete', 'failed', 'cancelled'].includes(run.status)) {
+          return json({ ok: true, run, outcome: run.status });
+        }
         const updated = await cancelAgentRun(runId, repository);
-        return json({ ok: true, run: updated });
+        return json({ ok: true, run: updated, outcome: 'cancelled' });
       }
       if (input.action === 'retry_failed') {
-        if (!['failed', 'cancelled', 'running', 'queued'].includes(run.status)) {
-          fail(409, 'Only an unfinished, failed, or cancelled investigation can be retried.');
+        if (!['failed', 'cancelled', 'paused', 'running', 'queued'].includes(run.status)) {
+          fail(409, 'Only an unfinished, failed, paused, or stopped investigation can be retried.');
         }
         const tasks = await repository.listTasks(runId);
         const retryable = tasks.filter(task => ['failed', 'skipped', 'retrying', 'cancelled'].includes(task.status));
@@ -11632,44 +12179,6 @@ export async function handleRequest(req, res) {
         }
         return json({ ok: true, run: updated, outcome: 'queued' });
       }
-      if (input.action === 'continue') {
-        if (['complete', 'cancelled'].includes(run.status)) fail(409, 'This investigation is already finished.');
-        if (run.status === 'failed') {
-          const tasks = await repository.listTasks(runId);
-          const resumable = tasks.filter(task => ['failed', 'skipped'].includes(task.status));
-          if (!resumable.length) fail(409, 'This investigation has no unfinished step to continue.');
-          const continuedAt = new Date().toISOString();
-          for (const task of resumable) {
-            await repository.updateTask(task.id, {
-              status: 'pending', attempts: 0, lease_until: null, last_error: null,
-              available_at: continuedAt, updated_at: continuedAt, completed_at: null
-            });
-          }
-          const updated = await repository.updateRun(runId, {
-            status: 'queued', cancellation_requested: false, completed_at: null,
-            updated_at: continuedAt,
-            progress: { total: tasks.length, completed: tasks.filter(task => task.status === 'complete').length, failed: 0 }
-          });
-          await repository.appendActivity(runId, {
-            type: 'run_continued',
-            message: 'Investigation continued from its last saved progress and checkpoints.',
-            created_at: continuedAt
-          });
-          return json({ ok: true, run: updated, outcome: 'continued' });
-        }
-        if (!resolveGeminiApiKey().configured) fail(503, 'Set CUSTOM_GEMINI_API_KEY or GEMINI_API_KEY in Settings > Secrets to continue agent tasks.');
-        if (!run.started_at) {
-          const config = normalizeAgentConfig(workspace.settings?.agentConfig);
-          const timeZone = normalizeResearchConfig(workspace.settings?.researchConfig).timeZone;
-          const runsToday = await countAgentRunsStartedToday(repository, timeZone);
-          if (runsToday >= config.dailyRunLimit) {
-            return json({ ok: true, run, outcome: 'deferred_daily_cap', dailyRunLimit: config.dailyRunLimit });
-          }
-          await repository.updateRun(runId, { started_at: new Date().toISOString(), updated_at: new Date().toISOString() });
-        }
-        const result = await advanceAgentRunForUser(runId, session.userId, account, workspace, { forceDue: true });
-        return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome });
-      }
       if (input.action === 'save_draft') {
         const senderIdentity = resolveSenderIdentity({ settings: workspace.settings, account });
         const to = String(input.to || '').trim().toLowerCase();
@@ -11715,7 +12224,7 @@ export async function handleRequest(req, res) {
         const result = await advanceAgentRunForUser(runId, session.userId, account, workspace, { forceDue });
         return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome });
       }
-      fail(400, 'Choose start, advance, retry_now, retry_failed, continue, or cancel.');
+      fail(400, 'Choose start, advance, pause, stop, cancel, retry_now, retry_failed, or continue.');
     }
     if (path === '/api/research/jobs' && ['GET', 'POST'].includes(req.method)) {
       if (!session.userId) fail(401, 'Sign in to use the Research Queue.');
@@ -12530,7 +13039,10 @@ export async function handleRequest(req, res) {
             launchMode: param('launchMode') || 'both',
             redditPack: param('redditPack') || 'hiring',
             redditIntent: param('redditIntent') || 'all_buyers',
-            subreddits: param('subreddits') || ''
+            subreddits: param('subreddits') || '',
+            ecommerceRootMode: ['root_only', 'skip', 'include'].includes(param('ecommerceRootMode'))
+              ? param('ecommerceRootMode')
+              : 'root_only'
           }
         );
       }
@@ -12799,18 +13311,24 @@ export async function handleRequest(req, res) {
       return json({ ok: true });
     }
     if (req.method === 'GET' && path === '/api/billing/rates') {
+      await loadAdminState().catch(() => {});
+      const adm = getAdminState();
       const tzHint = url.searchParams.get('tz') || '';
       const localeHint = url.searchParams.get('locale') || '';
       const countryHint = url.searchParams.get('country') || '';
+      const promoHint = url.searchParams.get('promo') || '';
       const billingCycle = normalizeBillingCycle(url.searchParams.get('cycle') || 'monthly');
       const explicitCurrency = normalizePaystackCurrency(url.searchParams.get('currency') || '');
       const detected = detectUserCurrency(req, { country: countryHint, timezone: tzHint, locale: localeHint });
       const fx = await getLiveUsdExchangeRates().catch(() => getCachedFxSnapshot());
       const activeCurrency = detected.pinned ? detected.currency : (explicitCurrency || detected.currency);
       const catalog = getEffectiveTierCatalog();
+      const voucherCheck = promoHint ? findValidDiscountVoucher(adm, promoHint, '', session.userId || '') : null;
+      const voucherPct = voucherCheck?.valid ? voucherCheck.discountPct : 0;
       const plans = {};
       for (const tKey of PAID_TIER_KEYS) {
-        plans[tKey] = computePaystackPlanAmount(tKey, activeCurrency, catalog, fx.rates, billingCycle);
+        const tierVoucherPct = voucherPct > 0 && (voucherCheck.targetTier === 'all' || voucherCheck.targetTier === tKey) ? voucherPct : 0;
+        plans[tKey] = computePaystackPlanAmount(tKey, activeCurrency, catalog, fx.rates, billingCycle, tierVoucherPct);
       }
       return json({
         country: detected.country,
@@ -12818,6 +13336,13 @@ export async function handleRequest(req, res) {
         currency: activeCurrency,
         billingCycle,
         annualDiscountPct: Math.round(ANNUAL_BILLING_DISCOUNT * 100),
+        activePromoBanner: getPublicActivePromoBanner(adm),
+        appliedPromo: voucherCheck?.valid ? {
+          code: voucherCheck.code,
+          discountPct: voucherCheck.discountPct,
+          targetTier: voucherCheck.targetTier,
+          expiresAt: voucherCheck.expiresAt
+        } : null,
         pinned: detected.pinned,
         source: detected.source,
         rates: fx.rates,
@@ -12836,21 +13361,48 @@ export async function handleRequest(req, res) {
         plans
       });
     }
+    if (req.method === 'GET' && path === '/api/billing/promo') {
+      await loadAdminState();
+      const s = getAdminState();
+      const rawCode = url.searchParams.get('code') || '';
+      const reqTier = url.searchParams.get('tier') || '';
+      const check = findValidDiscountVoucher(s, rawCode, reqTier, session.userId || '');
+      if (!check.valid) {
+        fail(check.isTrialCode ? 409 : 404, check.reason || 'Invalid or expired promo voucher.');
+      }
+      return json({
+        valid: true,
+        code: check.code,
+        discountPct: check.discountPct,
+        targetTier: check.targetTier,
+        expiresAt: check.expiresAt
+      });
+    }
     if (req.method === 'POST' && path === '/api/billing/paystack/initialize') {
       if (!session.userId) fail(401, 'Sign in to upgrade your plan with Paystack.');
       const userRecord = await findUserById(session.userId);
       if (!userRecord || !validEmail(userRecord.email)) fail(404, 'Account not found.');
 
-      const { tier = '', billingCycle = 'monthly', currency = '', timezone = '', locale = '', country = '' } = await readJson(req);
+      const { tier = '', billingCycle = 'monthly', currency = '', timezone = '', locale = '', country = '', promoCode = '' } = await readJson(req);
       const cycle = normalizeBillingCycle(billingCycle);
       const detected = detectUserCurrency(req, { country, timezone, locale });
       const fx = await getLiveUsdExchangeRates().catch(() => getCachedFxSnapshot());
       const targetCurrency = detected.pinned ? detected.currency : (normalizePaystackCurrency(currency) || detected.currency);
       await loadAdminState();
-      const quote = computePaystackPlanAmount(tier, targetCurrency, getEffectiveTierCatalog(), fx.rates, cycle);
+      const s = getAdminState();
+      const normTierCheck = normalizeTierKey(tier);
+      let appliedVoucher = null;
+      if (String(promoCode || '').trim()) {
+        const check = findValidDiscountVoucher(s, promoCode, normTierCheck, userRecord.id);
+        if (!check.valid) {
+          fail(400, check.reason || 'Invalid or expired discount voucher.');
+        }
+        appliedVoucher = check;
+      }
+      const voucherPct = appliedVoucher ? appliedVoucher.discountPct : 0;
+      const quote = computePaystackPlanAmount(tier, targetCurrency, getEffectiveTierCatalog(), fx.rates, cycle, voucherPct);
       if (!quote) fail(400, 'Select a valid paid plan (Silver, Gold, Premium, or Diamond).');
 
-      const s = getAdminState();
       const paystackCfg = getPaystackConfig();
       if (!paystackCfg.enabled) {
         const manualUrl = s.checkoutUrls?.[quote.tier] || '';
@@ -12861,6 +13413,9 @@ export async function handleRequest(req, res) {
             tier: quote.tier,
             billingCycle: quote.billingCycle,
             amountUsd: quote.billingUsd,
+            originalAmountUsd: quote.originalBillingUsd,
+            promoCode: appliedVoucher?.code || '',
+            promoDiscountPct: voucherPct,
             currency: quote.currency,
             exchangeRate: quote.exchangeRate
           });
@@ -12882,7 +13437,10 @@ export async function handleRequest(req, res) {
           billingCycle: quote.billingCycle,
           planLabel: quote.displayLabel,
           expectedUsd: quote.billingUsd,
+          originalUsd: quote.originalBillingUsd,
           monthlyUsd: quote.monthlyUsd,
+          promoCode: appliedVoucher?.code || '',
+          promoDiscountPct: voucherPct,
           exchangeRate: quote.exchangeRate,
           detectedCurrency: detected.detectedCurrency,
           cancel_action: `${reqOrigin}/app#profile`
@@ -12917,6 +13475,9 @@ export async function handleRequest(req, res) {
         billingCycle: quote.billingCycle,
         amountMinor: quote.amountMinor,
         amountUsd: quote.billingUsd,
+        originalUsd: quote.originalBillingUsd,
+        promoCode: appliedVoucher?.code || '',
+        promoDiscountPct: voucherPct,
         monthlyEquivUsd: quote.effectiveMonthlyUsd,
         currency: quote.currency,
         exchangeRate: quote.exchangeRate,
@@ -12936,13 +13497,13 @@ export async function handleRequest(req, res) {
         name: userRecord.name || '',
         currentTier: normalizeTierKey(userRecord.tier, userRecord.email),
         targetTier: quote.tier,
-        featureTitle: `Paystack ${quote.billingCycle === 'annual' ? 'Annual (20% off)' : 'Monthly'} (${quote.currency} @ ${quote.exchangeRate})`,
+        featureTitle: `Paystack ${quote.billingCycle === 'annual' ? 'Annual (20% off)' : 'Monthly'}${appliedVoucher ? ` + ${appliedVoucher.code} (-${voucherPct}%)` : ''} (${quote.currency} @ ${quote.exchangeRate})`,
         time: new Date().toISOString()
       });
       if (s.upgradeIntents.length > 100) s.upgradeIntents.length = 100;
       recordPlatformTelemetry('upgradeClicks', 1, {
         actor: userRecord.email,
-        eventSummary: `${userRecord.email} started Paystack ${quote.billingCycle} checkout for ${quote.displayLabel} (${quote.currency})`
+        eventSummary: `${userRecord.email} started Paystack ${quote.billingCycle} checkout for ${quote.displayLabel}${appliedVoucher ? ` with ${appliedVoucher.code}` : ''} (${quote.currency})`
       });
       logPaystackEvent({
         kind: 'checkout_init',
@@ -12958,7 +13519,7 @@ export async function handleRequest(req, res) {
         currency: quote.currency,
         exchangeRate: quote.exchangeRate,
         source: 'user_checkout',
-        message: `Initialized Paystack ${quote.billingCycle} checkout for ${quote.displayLabel} (${quote.currency})`
+        message: `Initialized Paystack ${quote.billingCycle} checkout for ${quote.displayLabel}${appliedVoucher ? ` · Voucher ${appliedVoucher.code} (-${voucherPct}%)` : ''} (${quote.currency})`
       });
       await saveAdminState(true);
 
@@ -12972,6 +13533,9 @@ export async function handleRequest(req, res) {
         currency: quote.currency,
         exchangeRate: quote.exchangeRate,
         amountUsd: quote.billingUsd,
+        originalAmountUsd: quote.originalBillingUsd,
+        promoCode: appliedVoucher?.code || '',
+        promoDiscountPct: voucherPct,
         monthlyUsd: quote.monthlyUsd,
         effectiveMonthlyUsd: quote.effectiveMonthlyUsd,
         amountMinor: quote.amountMinor
@@ -13069,7 +13633,13 @@ export async function handleRequest(req, res) {
       const ratesForCheck = pending?.exchangeRate && verifiedCurrency === pending?.currency
         ? { ...fx.rates, [verifiedCurrency]: pending.exchangeRate }
         : fx.rates;
-      const expectedQuote = computePaystackPlanAmount(resolvedTier, verifiedCurrency, getEffectiveTierCatalog(), ratesForCheck, billingCycle);
+      const expectedQuote = computePaystackPlanAmount(resolvedTier, verifiedCurrency, getEffectiveTierCatalog(), ratesForCheck, billingCycle, (() => {
+        if (pending && Number(pending.promoDiscountPct) > 0) return Number(pending.promoDiscountPct);
+        const metaCode = normalizePromoCodeString(psData.metadata?.promoCode || '');
+        if (!metaCode) return 0;
+        const foundPromo = (s.promoCodes || []).find(p => normalizePromoCodeString(p?.code) === metaCode && p.active !== false);
+        return foundPromo ? Math.max(0, Math.min(90, Number(foundPromo.discountPct) || 0)) : 0;
+      })());
       const paidMinor = Number(psData.amount || 0);
       if (!expectedQuote || !Number.isFinite(paidMinor) || paidMinor < Math.floor(expectedQuote.amountMinor * 0.96)) {
         fail(400, 'Verified payment amount is lower than the selected plan price.');
@@ -13093,6 +13663,10 @@ export async function handleRequest(req, res) {
         lastPaymentRef: cleanRef,
         lastVerifiedAt: new Date().toISOString()
       };
+      const verifiedPromoCode = normalizePromoCodeString(psData.metadata?.promoCode || pending?.promoCode || '');
+      if (verifiedPromoCode) {
+        recordVoucherUseOnState(s, verifiedPromoCode, userRecord.id);
+      }
       delete s.pendingPaystackRefs[cleanRef];
 
       const verifiedTx = {
@@ -13545,7 +14119,14 @@ export async function handleRequest(req, res) {
       if (!PAID_TIER_KEYS.includes(resolvedTier)) {
         fail(400, 'Could not map this Paystack payment to a paid plan tier.');
       }
-      const expectedQuote = computePaystackPlanAmount(resolvedTier, verifiedCurrency, getEffectiveTierCatalog(), ratesForCheck, billingCycle);
+      const adminVoucherPct = (() => {
+        if (pending && Number(pending.promoDiscountPct) > 0) return Number(pending.promoDiscountPct);
+        const metaCode = normalizePromoCodeString(psData.metadata?.promoCode || '');
+        if (!metaCode) return 0;
+        const foundPromo = (s.promoCodes || []).find(p => normalizePromoCodeString(p?.code) === metaCode && p.active !== false);
+        return foundPromo ? Math.max(0, Math.min(90, Number(foundPromo.discountPct) || 0)) : 0;
+      })();
+      const expectedQuote = computePaystackPlanAmount(resolvedTier, verifiedCurrency, getEffectiveTierCatalog(), ratesForCheck, billingCycle, adminVoucherPct);
       if (!expectedQuote || !Number.isFinite(paidMinor) || paidMinor < Math.floor(expectedQuote.amountMinor * 0.96)) {
         fail(400, 'Paystack payment amount is lower than the expected plan price.');
       }
@@ -13565,6 +14146,10 @@ export async function handleRequest(req, res) {
           lastPaymentRef: cleanRef,
           lastVerifiedAt: new Date().toISOString()
         };
+      }
+      const adminPromoCode = normalizePromoCodeString(psData.metadata?.promoCode || pending?.promoCode || '');
+      if (adminPromoCode) {
+        recordVoucherUseOnState(s, adminPromoCode, matchedUser?.id || '');
       }
       if (pending) delete s.pendingPaystackRefs[cleanRef];
 
@@ -13677,14 +14262,22 @@ export async function handleRequest(req, res) {
         }
       }
       if (body.addPromo && typeof body.addPromo === 'object') {
-        const cleanCode = String(body.addPromo.code || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
+        const cleanCode = normalizePromoCodeString(body.addPromo.code);
         if (!cleanCode) fail(400, 'Enter a valid alphanumeric promo code.');
-        s.promoCodes = s.promoCodes.filter(p => String(p.code || '').toUpperCase() !== cleanCode);
+        const discountPct = Math.max(0, Math.min(90, Math.round(Number(body.addPromo.discountPct) || 0)));
+        const targetTier = normalizePromoTargetTier(body.addPromo.targetTier || 'all');
+        const expiresAt = body.addPromo.expiresAt && !Number.isNaN(Date.parse(body.addPromo.expiresAt))
+          ? new Date(body.addPromo.expiresAt).toISOString()
+          : null;
+        s.promoCodes = s.promoCodes.filter(p => normalizePromoCodeString(p.code) !== cleanCode);
         s.promoCodes.unshift({
           code: cleanCode,
           tier: Object.hasOwn(USER_TIERS, body.addPromo.tier) ? body.addPromo.tier : 'gold',
-          durationDays: Math.max(0, Number(body.addPromo.durationDays) || 0),
+          targetTier,
+          discountPct,
+          durationDays: discountPct > 0 ? 0 : Math.max(0, Number(body.addPromo.durationDays) || 0),
           maxUses: Math.max(1, Number(body.addPromo.maxUses) || 50),
+          expiresAt,
           usesCount: 0,
           active: true,
           redeemedBy: [],
@@ -13692,17 +14285,72 @@ export async function handleRequest(req, res) {
         });
       }
       if (body.deletePromoCode) {
-        const del = String(body.deletePromoCode).toUpperCase();
-        s.promoCodes = s.promoCodes.filter(p => String(p.code || '').toUpperCase() !== del);
+        const del = normalizePromoCodeString(body.deletePromoCode);
+        s.promoCodes = s.promoCodes.filter(p => normalizePromoCodeString(p.code) !== del);
+        if (normalizePromoCodeString(s.promoBanner?.code) === del) {
+          s.promoBanner = { ...createDefaultAdminState().promoBanner, enabled: false };
+        }
       }
       if (body.togglePromoCode) {
-        const tog = String(body.togglePromoCode).toUpperCase();
-        const found = s.promoCodes.find(p => String(p.code || '').toUpperCase() === tog);
+        const tog = normalizePromoCodeString(body.togglePromoCode);
+        const found = s.promoCodes.find(p => normalizePromoCodeString(p.code) === tog);
         if (found) found.active = !found.active;
       }
-      logAdminAudit(adminRecord.email, 'billing_config', '', body.resetTierOverrides ? 'Reset tier overrides to defaults' : 'Updated monetization checkout links, tier limits, or promo codes');
+      if (body.promoBanner && typeof body.promoBanner === 'object') {
+        const b = body.promoBanner;
+        const enabled = Boolean(b.enabled);
+        const cleanCode = normalizePromoCodeString(b.code || s.promoBanner?.code || '');
+        const discountPct = Math.max(1, Math.min(90, Math.round(Number(b.discountPct ?? s.promoBanner?.discountPct ?? 25) || 25)));
+        if (enabled && !cleanCode) {
+          fail(400, 'Enter an alphanumeric promo voucher code before activating the seasonal banner.');
+        }
+        const targetTier = normalizePromoTargetTier(b.targetTier ?? s.promoBanner?.targetTier ?? 'all');
+        const endsAt = b.endsAt && !Number.isNaN(Date.parse(b.endsAt))
+          ? new Date(b.endsAt).toISOString()
+          : null;
+        s.promoBanner = {
+          enabled,
+          badgeText: String(b.badgeText ?? s.promoBanner?.badgeText ?? 'Seasonal Offer').trim().slice(0, 40) || 'Seasonal Offer',
+          headline: String(b.headline ?? s.promoBanner?.headline ?? '').trim().slice(0, 140),
+          code: cleanCode,
+          discountPct,
+          targetTier,
+          endsAt,
+          updatedAt: new Date().toISOString()
+        };
+        if (cleanCode) {
+          const existingVoucher = s.promoCodes.find(p => normalizePromoCodeString(p.code) === cleanCode);
+          if (existingVoucher) {
+            existingVoucher.discountPct = discountPct;
+            existingVoucher.targetTier = targetTier;
+            if (endsAt) existingVoucher.expiresAt = endsAt;
+            if (enabled) existingVoucher.active = true;
+          } else {
+            s.promoCodes.unshift({
+              code: cleanCode,
+              tier: targetTier === 'all' ? 'gold' : targetTier,
+              targetTier,
+              discountPct,
+              durationDays: 0,
+              maxUses: Math.max(1, Number(b.maxUses) || 500),
+              expiresAt: endsAt,
+              usesCount: 0,
+              active: true,
+              redeemedBy: [],
+              createdAt: new Date().toISOString()
+            });
+          }
+        }
+      }
+      logAdminAudit(adminRecord.email, 'billing_config', '', body.resetTierOverrides ? 'Reset tier overrides to defaults' : body.promoBanner ? `Seasonal banner ${s.promoBanner.enabled ? 'activated' : 'updated'} (${s.promoBanner.code || 'no code'})` : 'Updated monetization checkout links, tier limits, or promo codes');
       await saveAdminState(true);
-      return json({ ok: true, checkoutUrls: s.checkoutUrls, promoCodes: s.promoCodes, tierCatalog: Object.values(getEffectiveTierCatalog()) });
+      return json({
+        ok: true,
+        checkoutUrls: s.checkoutUrls,
+        promoCodes: s.promoCodes,
+        promoBanner: s.promoBanner,
+        tierCatalog: Object.values(getEffectiveTierCatalog())
+      });
     }
     if (req.method === 'GET' && path === '/api/broadcasts/active') {
       const s = getAdminState();

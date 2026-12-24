@@ -127,8 +127,16 @@ import {
   processBillingWebhookEvent,
   ANNUAL_BILLING_DISCOUNT,
   normalizeBillingCycle,
-  logPaystackEvent
+  logPaystackEvent,
+  findValidDiscountVoucher,
+  getPublicActivePromoBanner,
+  recordVoucherUseOnState,
+  detectEcommerceWebsite,
+  extractFooterAndContactCandidates
 } from '../server.mjs';
+import { advanceAgentRun, pauseAgentRun, cancelAgentRun } from '../agents/orchestrator.mjs';
+import { detectEcommerceStorefront, crawlBusinessWebsite } from '../agents/crawlee-site-crawler.mjs';
+import { planBusinessInvestigation } from '../agents/task-planner.mjs';
 
 test('research receipts restore confirmed sends and leave unrelated drafts ready', () => {
   const created = '2026-11-30T06:00:00Z';
@@ -2651,3 +2659,280 @@ test('Broadcast Center houses Global Notification Broadcast and Broadcast Mail w
   assert.ok(eventsSection.includes('eventQuery') && eventsSection.includes('eventSeverityFilter'));
   assert.ok(adminCss.includes('.broadcast-transport-bar'));
 });
+
+test('Pricing section includes interactive Outreach ROI Calculator wired to plan quotas and billing cycles', async () => {
+  const { readFile: rf } = await import('node:fs/promises');
+  const [indexHtml, siteCss] = await Promise.all([
+    rf(new URL('../public/index.html', import.meta.url), 'utf8'),
+    rf(new URL('../public/site.css', import.meta.url), 'utf8')
+  ]);
+
+  const pricingIdx = indexHtml.indexOf('id="pricing"');
+  const testimonialsIdx = indexHtml.indexOf('id="testimonials"');
+  const calcIdx = indexHtml.indexOf('id="roi-calculator"');
+  assert.ok(pricingIdx > 0 && calcIdx > pricingIdx && testimonialsIdx > calcIdx);
+
+  assert.ok(indexHtml.includes('data-roi-preset="agency"'));
+  assert.ok(indexHtml.includes('data-roi-preset="freelancer"'));
+  assert.ok(indexHtml.includes('data-roi-plan="gold"'));
+  assert.ok(indexHtml.includes('id="roi-daily-emails"'));
+  assert.ok(indexHtml.includes('id="roi-reply-rate"'));
+  assert.ok(indexHtml.includes('id="roi-close-rate"'));
+  assert.ok(indexHtml.includes('id="roi-deal-value"'));
+  assert.ok(indexHtml.includes('id="roi-active-days"'));
+  assert.ok(indexHtml.includes('id="roi-monthly-revenue"'));
+  assert.ok(indexHtml.includes('id="roi-start-cta"'));
+  assert.ok(indexHtml.includes("jh:billing-cycle-change"));
+
+  assert.ok(siteCss.includes('.roi-calculator'));
+  assert.ok(siteCss.includes('.roi-results-panel'));
+  assert.ok(siteCss.includes('.roi-plan-tabs'));
+});
+
+test('Seasonal promo code banner & discount vouchers validate server-side and apply to Paystack, landing pricing, and ROI calculator', async () => {
+  const { readFile: rf } = await import('node:fs/promises');
+  const mockAdminState = {
+    promoBanner: {
+      enabled: true,
+      badgeText: 'Spring Special',
+      headline: 'Save 25% on any paid plan',
+      code: 'SPRING25',
+      discountPct: 25,
+      targetTier: 'all',
+      endsAt: '2026-12-31'
+    },
+    promoCodes: [
+      {
+        code: 'SPRING25',
+        tier: 'gold',
+        days: 7,
+        discountPct: 25,
+        targetTier: 'all',
+        maxUses: 10,
+        usesCount: 0,
+        redeemedBy: [],
+        active: true,
+        expiresAt: '2099-12-31T00:00:00.000Z'
+      },
+      {
+        code: 'GOLDONLY40',
+        tier: 'gold',
+        days: 7,
+        discountPct: 40,
+        targetTier: 'gold',
+        maxUses: 5,
+        usesCount: 0,
+        redeemedBy: [],
+        active: true,
+        expiresAt: '2099-12-31T00:00:00.000Z'
+      }
+    ]
+  };
+
+  const banner = getPublicActivePromoBanner(mockAdminState);
+  assert.ok(banner && banner.enabled);
+  assert.equal(banner.code, 'SPRING25');
+  assert.equal(banner.discountPct, 25);
+
+  const validAll = findValidDiscountVoucher(mockAdminState, 'spring25', 'silver', 'user-1');
+  assert.equal(validAll.valid, true);
+  assert.equal(validAll.discountPct, 25);
+
+  const mismatchTier = findValidDiscountVoucher(mockAdminState, 'GOLDONLY40', 'silver', 'user-1');
+  assert.equal(mismatchTier.valid, false);
+  assert.ok(mismatchTier.reason.toLowerCase().includes('gold'));
+
+  assert.equal(recordVoucherUseOnState(mockAdminState, 'SPRING25', 'user-1'), true);
+  assert.equal(mockAdminState.promoCodes[0].usesCount, 1);
+  assert.equal(findValidDiscountVoucher(mockAdminState, 'SPRING25', 'silver', 'user-1').valid, false);
+
+  const discountedQuote = computePaystackPlanAmount('gold', 'USD', getEffectiveTierCatalog(), { USD: 1 }, 'monthly', 25);
+  assert.equal(discountedQuote.promoDiscountPct, 25);
+  assert.equal(discountedQuote.billingUsd, 59.25);
+  assert.equal(discountedQuote.amountMinor, 5925);
+
+  const [indexHtml, siteCss, adminJs, appJs, serverMjs] = await Promise.all([
+    rf(new URL('../public/index.html', import.meta.url), 'utf8'),
+    rf(new URL('../public/site.css', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.js', import.meta.url), 'utf8'),
+    rf(new URL('../public/app.js', import.meta.url), 'utf8'),
+    rf(new URL('../server.mjs', import.meta.url), 'utf8')
+  ]);
+
+  assert.ok(indexHtml.includes('id="seasonal-promo-banner-shell"'));
+  assert.ok(indexHtml.includes('id="promo-banner-dismiss"'));
+  assert.ok(indexHtml.includes('id="pricing-voucher-form"'));
+  assert.ok(indexHtml.includes('jh:promo-voucher-change'));
+  assert.ok(siteCss.includes('.promo-banner-shell'));
+  assert.ok(siteCss.includes('.pricing-price-old'));
+  assert.ok(adminJs.includes('Seasonal Promo Banner (Above Pricing)'));
+  assert.ok(adminJs.includes('Feature in Banner'));
+  assert.ok(appJs.includes('applyCheckoutVoucherCode'));
+  assert.ok(appJs.includes('promo-checkout-box'));
+  assert.ok(serverMjs.includes("path === '/api/billing/promo'"));
+});
+
+test('Agent Studio Pause, Stop, Resume controls and button audit work cleanly without duplicate handlers', async () => {
+  const { readFile: rf } = await import('node:fs/promises');
+  let nowMs = 1_700_000_000_000;
+  const planned = planBusinessInvestigation({
+    runId: 'run-pause-test',
+    userId: 'u-pause-test',
+    business: { name: 'Pause Test Bakery', industry: 'Bakery', city: 'Austin' },
+    now: new Date(nowMs).toISOString()
+  });
+  const tasks = structuredClone(planned.tasks);
+  const activity = [];
+  const messages = [];
+  const repo = {
+    run: structuredClone(planned.run),
+    tasks,
+    activity,
+    messages,
+    async getRun() { return this.run; },
+    async listTasks() { return tasks; },
+    async listMessages() { return messages; },
+    async updateRun(_id, patch) { this.run = { ...this.run, ...patch }; return this.run; },
+    async updateTask(id, patch) {
+      const idx = tasks.findIndex(t => t.id === id);
+      tasks[idx] = { ...tasks[idx], ...patch };
+      return tasks[idx];
+    },
+    async claimTask(id, lease) {
+      const t = tasks.find(item => item.id === id);
+      if (!t || (!['pending', 'retrying'].includes(t.status) && !(t.status === 'running' && Date.parse(t.lease_until) <= nowMs))) return null;
+      t.status = 'running';
+      t.attempts++;
+      t.lease_until = lease.leaseUntil;
+      return t;
+    },
+    async appendMessage(_runId, msg) { messages.push(msg); },
+    async appendActivity(_runId, ev) { activity.push(ev); }
+  };
+
+  // Complete first task using advanceAgentRun, then pause mid-run
+  const step1 = await advanceAgentRun({
+    runId: repo.run.id,
+    repository: repo,
+    clock: () => (nowMs += 1000),
+    registry: {
+      business_research: async () => ({ summary: 'Researched root & footer', candidateContacts: [] })
+    }
+  });
+  assert.equal(step1.outcome, 'completed');
+
+  const paused = await pauseAgentRun(repo.run.id, repo, () => (nowMs += 1000));
+  assert.equal(paused.status, 'paused');
+
+  // Advancing while paused must remain paused and not run remaining tasks
+  const whilePaused = await advanceAgentRun({
+    runId: repo.run.id,
+    repository: repo,
+    clock: () => (nowMs += 1000),
+    registry: {
+      website_audit: async () => {
+        throw new Error('Should not execute while paused');
+      }
+    }
+  });
+  assert.equal(whilePaused.outcome, 'paused');
+
+  // Stop/cancel must mark run cancelled and cancel remaining tasks immediately
+  const stopped = await cancelAgentRun(repo.run.id, repo, () => (nowMs += 1000));
+  assert.equal(stopped.status, 'cancelled');
+  assert.equal(tasks[0].status, 'complete');
+  assert.ok(tasks.slice(1).every(t => t.status === 'cancelled'));
+
+  const [appJs, styleCss, serverMjs] = await Promise.all([
+    rf(new URL('../public/app.js', import.meta.url), 'utf8'),
+    rf(new URL('../public/style.css', import.meta.url), 'utf8'),
+    rf(new URL('../server.mjs', import.meta.url), 'utf8')
+  ]);
+
+  assert.ok(appJs.includes('agent-pause-btn'));
+  assert.ok(appJs.includes('agent-stop-btn'));
+  assert.ok(appJs.includes("action: 'pause'"));
+  assert.ok(appJs.includes("action: 'stop'"));
+  assert.ok(appJs.includes("run.status === 'paused' ? 'Resume'"));
+  assert.equal(appJs.match(/'Send email manually'/g)?.length || 0, 2); // primary action + readyBanner shortcut (duplicate removed)
+  assert.ok(styleCss.includes('.agent-status-paused'));
+  assert.ok(styleCss.includes('.agent-live-strip.is-paused'));
+  assert.equal(serverMjs.match(/input\.action === 'continue'/g)?.length || 0, 1);
+  assert.ok(serverMjs.includes("input.action === 'pause'"));
+  assert.ok(serverMjs.includes("input.action === 'cancel' || input.action === 'stop'"));
+});
+
+test('Deep root website inspection combs footer/contact emails and handles e-commerce storefronts cleanly', async () => {
+  const { readFile: rf } = await import('node:fs/promises');
+  const rootHtml = `
+    <html>
+      <head>
+        <title>Aura Roasters</title>
+        <meta name="generator" content="Shopify" />
+        <script src="https://cdn.shopify.com/s/files/1/shop.js"></script>
+      </head>
+      <body>
+        <main><a href="/products/espresso-blend">Espresso Blend</a><a href="/cart">Cart (0)</a></main>
+        <footer>
+          <a href="/contact-us">Contact Us</a>
+          <a href="/policies/contact-information">Contact Information</a>
+          <a href="mailto:wholesale@auraroasters.com">wholesale@auraroasters.com</a>
+        </footer>
+      </body>
+    </html>
+  `;
+  const contactHtml = `
+    <html><head><title>Contact Aura</title></head><body><h1>Contact Aura Roasters</h1><p>Email support@auraroasters.com or call +1 (512) 555-0199.</p></body></html>
+  `;
+
+  const ecomDetect = detectEcommerceWebsite({ html: rootHtml, urlStr: 'https://auraroasters.com/products/espresso-blend', platform: 'Shopify' });
+  assert.equal(ecomDetect.isEcommerce, true);
+
+  const storefront = detectEcommerceStorefront(rootHtml, 'https://auraroasters.com');
+  assert.equal(storefront.isEcommerce, true);
+
+  const rootCandidates = extractFooterAndContactCandidates(rootHtml, 'https://auraroasters.com/products/espresso-blend');
+  assert.ok(rootCandidates.footerEmails.includes('wholesale@auraroasters.com'));
+  assert.ok(rootCandidates.contactLinks.some(u => u.url.endsWith('/contact-us')));
+
+  const sitePages = {
+    'https://auraroasters.com/': rootHtml,
+    'https://auraroasters.com/contact-us': contactHtml,
+    'https://auraroasters.com/policies/contact-information': contactHtml
+  };
+
+  const crawlRes = await crawlBusinessWebsite({
+    website: 'https://auraroasters.com/products/espresso-blend',
+    maxPages: 5,
+    batchSize: 5,
+    skipEcommerceCatalog: true,
+    safeFetchPublicPage: async targetUrl => sitePages[targetUrl]
+      ? { url: targetUrl, status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, html: sitePages[targetUrl] }
+      : { url: targetUrl, status: 404, headers: { 'content-type': 'text/html; charset=utf-8' }, html: '' },
+    isRobotsAllowed: async () => true
+  });
+  assert.equal(crawlRes.isEcommerceSite, true);
+  assert.equal(crawlRes.ecommerceSkippedCatalog, true);
+  const visitedUrls = crawlRes.pages.map(p => p.url);
+  assert.ok(visitedUrls.includes('https://auraroasters.com/'));
+  assert.ok(!visitedUrls.some(u => u.includes('/products/') || u.includes('/cart')));
+  assert.ok(visitedUrls.some(u => u.includes('contact')));
+  const combinedEmails = crawlRes.newPages.flatMap(p => extractEmailsFromHtml(p.html || '', 'auraroasters.com'));
+  assert.ok(combinedEmails.includes('wholesale@auraroasters.com'));
+  assert.ok(combinedEmails.includes('support@auraroasters.com'));
+
+  const [appHtml, appJs, serverMjs] = await Promise.all([
+    rf(new URL('../public/app.html', import.meta.url), 'utf8'),
+    rf(new URL('../public/app.js', import.meta.url), 'utf8'),
+    rf(new URL('../server.mjs', import.meta.url), 'utf8')
+  ]);
+
+  assert.ok(appHtml.includes('id="ecommerce-root-mode"'));
+  assert.ok(appJs.includes('ecommerceRootMode'));
+  assert.ok(appJs.includes('isEcommerceSite'));
+  assert.ok(serverMjs.includes('combRootWebsiteDetails'));
+  assert.ok(serverMjs.includes('ecommerceRootMode'));
+  assert.ok(serverMjs.includes('sourceHierarchy.isDeepPage'));
+});
+
+

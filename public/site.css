@@ -2413,3 +2413,577 @@ a {
     transform: none;
   }
 }
+
+/* Interactive Agency & Freelancer ROI Calculator */
+.roi-calculator {
+  margin-top: 48px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  padding: 32px;
+  display: grid;
+  gap: 28px;
+}
+
+.roi-calc-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+
+.roi-calc-header h3 {
+  margin: 4px 0 0;
+  font-family: var(--font-display);
+  font-size: clamp(1.35rem, 2.2vw, 1.75rem);
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+  color: var(--ink);
+  text-wrap: balance;
+}
+
+.roi-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--surface-alt);
+}
+
+.roi-mode-btn {
+  min-height: 40px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: var(--font-sans, var(--font-body));
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 180ms var(--ease), color 180ms var(--ease), box-shadow 180ms var(--ease);
+}
+
+.roi-mode-btn:hover {
+  color: var(--ink);
+}
+
+.roi-mode-btn.is-active {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+}
+
+.roi-calc-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+  gap: 28px;
+  align-items: stretch;
+}
+
+.roi-controls-panel {
+  display: grid;
+  gap: 22px;
+  align-content: start;
+}
+
+.roi-plan-picker-wrap {
+  display: grid;
+  gap: 10px;
+}
+
+.roi-field-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.roi-field-label {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.roi-field-meta {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.roi-field-output {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.roi-plan-tabs {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-alt);
+}
+
+.roi-plan-tab {
+  min-height: 40px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 180ms var(--ease), color 180ms var(--ease), box-shadow 180ms var(--ease);
+}
+
+.roi-plan-tab:hover {
+  color: var(--ink);
+}
+
+.roi-plan-tab.is-active {
+  background: var(--accent);
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(15, 118, 110, 0.22);
+}
+
+.roi-slider-group {
+  display: grid;
+  gap: 18px;
+}
+
+.roi-field {
+  display: grid;
+  gap: 8px;
+}
+
+.roi-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent) 0%, var(--accent) var(--range-pct, 50%), var(--surface-alt) var(--range-pct, 50%), var(--surface-alt) 100%);
+  border: 1px solid var(--line);
+  cursor: pointer;
+}
+
+.roi-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 2.5px solid var(--accent);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.18);
+  transition: transform 140ms var(--ease);
+}
+
+.roi-range::-moz-range-thumb {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 2.5px solid var(--accent);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.18);
+}
+
+.roi-range:hover::-webkit-slider-thumb {
+  transform: scale(1.1);
+}
+
+.roi-range:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+
+.roi-field-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+#roi-quota-fit-note.is-over {
+  color: var(--status-warn);
+  font-weight: 600;
+}
+
+.roi-numeric-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+}
+
+.roi-input-box {
+  display: grid;
+  gap: 7px;
+}
+
+.roi-currency-wrap {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  padding: 0 12px;
+  gap: 6px;
+}
+
+.roi-currency-wrap:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.roi-currency-prefix,
+.roi-days-suffix {
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink-subtle);
+}
+
+.roi-number-input {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+
+.roi-results-panel {
+  border-radius: var(--radius-md);
+  background: var(--deep);
+  border: 1px solid var(--deep-line);
+  color: var(--deep-ink);
+  padding: 28px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 22px;
+}
+
+.roi-result-kicker {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--deep-muted);
+}
+
+.roi-revenue-figure {
+  display: block;
+  margin-top: 6px;
+  font-family: var(--font-display);
+  font-size: clamp(2.1rem, 3.6vw, 2.85rem);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.05;
+  color: #ffffff;
+  font-variant-numeric: tabular-nums;
+}
+
+.roi-annual-line {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: var(--deep-muted);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+}
+
+.roi-breakdown-list {
+  margin: 0;
+  display: grid;
+  gap: 0;
+  border-top: 1px solid var(--deep-line);
+}
+
+.roi-breakdown-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--deep-line);
+  font-size: 13.5px;
+}
+
+.roi-breakdown-row dt {
+  color: var(--deep-muted);
+}
+
+.roi-breakdown-row dd {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: #ffffff;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.roi-funnel-bar {
+  display: grid;
+  gap: 8px;
+}
+
+.roi-funnel-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--deep-surface);
+  overflow: hidden;
+}
+
+.roi-funnel-fill {
+  display: block;
+  height: 100%;
+  width: 24%;
+  border-radius: 999px;
+  background: #2dd4bf;
+  transition: width 220ms var(--ease);
+}
+
+.roi-funnel-caption {
+  margin: 0;
+  font-size: 12px;
+  color: var(--deep-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.roi-cta-row {
+  display: grid;
+  gap: 10px;
+}
+
+.roi-cta-btn {
+  width: 100%;
+  min-height: 44px;
+  justify-content: center;
+}
+
+.roi-disclaimer {
+  margin: 0;
+  font-size: 12px;
+  color: var(--deep-muted);
+  text-align: center;
+}
+
+@media (max-width: 960px) {
+  .roi-calc-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .roi-calculator {
+    padding: 20px;
+  }
+  .roi-plan-tabs {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .roi-numeric-row {
+    grid-template-columns: 1fr;
+  }
+  .roi-results-panel {
+    padding: 22px 18px;
+  }
+}
+
+/* Seasonal Promo Banner & Discount Voucher Bar */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.promo-banner-shell {
+  padding-top: clamp(20px, 3vw, 32px);
+}
+
+.promo-banner-shell[hidden] {
+  display: none !important;
+}
+
+.promo-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px 24px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--accent);
+  background: linear-gradient(100deg, var(--accent-soft) 0%, var(--surface) 75%);
+  box-shadow: var(--shadow-card);
+}
+
+.promo-banner-copy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.promo-banner-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #ffffff;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.promo-banner-headline {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.4;
+}
+
+.promo-banner-ends {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-subtle);
+  white-space: nowrap;
+}
+
+.promo-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.promo-banner-code {
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px dashed var(--accent);
+  background: var(--surface);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  user-select: all;
+}
+
+.promo-banner-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink-muted);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 160ms var(--ease), color 160ms var(--ease);
+}
+
+.promo-banner-dismiss:hover {
+  background: var(--surface-alt);
+  color: var(--ink);
+}
+
+.pricing-voucher-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pricing-voucher-form input {
+  width: 170px;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.pricing-voucher-form input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-color: var(--accent);
+}
+
+.pricing-voucher-status {
+  flex: 1 0 100%;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--status-good);
+}
+
+.pricing-voucher-status.is-error {
+  color: var(--status-bad);
+}
+
+.pricing-price-old {
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--ink-subtle);
+  text-decoration: line-through;
+  margin-right: 4px;
+}
+
+@media (max-width: 640px) {
+  .promo-banner {
+    padding: 14px;
+  }
+  .pricing-voucher-form {
+    width: 100%;
+  }
+  .pricing-voucher-form input {
+    flex: 1 1 140px;
+    width: auto;
+  }
+}
+
+

@@ -1978,35 +1978,154 @@ function renderCurrentPage() {
     const urlFoot = el('div', '', 'actions'); urlFoot.append(saveUrlsBtn);
     checkoutCard.append(chHead, whBanner, urlGrid, urlFoot);
 
+    // Seasonal Promo Banner & Checkout Voucher Configurator
+    const bannerCfg = d.promoBanner || {};
+    const bannerCard = el('section', '', 'card stack');
+    bannerCard.style.marginBottom = '18px';
+    const bHead = el('div', '', 'card-head');
+    const bCopy = el('div');
+    bCopy.append(
+      el('h2', 'Seasonal Promo Banner (Above Pricing)'),
+      el('p', 'Activate a dismissible discount banner above the Pricing section so visitors can apply vouchers straight into Paystack checkout.', 'card-sub')
+    );
+    const bStatusPill = el(
+      'span',
+      bannerCfg.enabled && bannerCfg.code ? `Live: ${bannerCfg.code} (${bannerCfg.discountPct || 25}% Off)` : 'Hidden (Inactive)',
+      bannerCfg.enabled && bannerCfg.code ? 'pill paid' : 'pill neutral'
+    );
+    bHead.append(bCopy, bStatusPill);
+
+    const bForm = el('form', '', 'stack');
+    const bGrid = el('div', '', 'grid-3');
+    const bActiveW = el('label'); bActiveW.append(el('span', 'Banner Visibility'));
+    const bActiveSel = el('select');
+    bActiveSel.append(new Option('Active — Show on Pricing Page', 'on'), new Option('Off — Hidden from Visitors', 'off'));
+    bActiveSel.value = bannerCfg.enabled ? 'on' : 'off';
+    bActiveW.append(bActiveSel);
+
+    const bCode = field('Voucher Code', 'bannerCode', bannerCfg.code || 'SEASON25', { placeholder: 'e.g. SPRING25', required: 'true', maxlength: '24' });
+    bCode.lastChild.style.textTransform = 'uppercase';
+    const bDisc = field('Paystack Discount (%)', 'discountPct', bannerCfg.discountPct || 25, { type: 'number', min: 1, max: 90, required: 'true' });
+
+    const bBadge = field('Badge Label', 'badgeText', bannerCfg.badgeText || 'Seasonal Offer', { placeholder: 'e.g. Spring Promo', maxlength: '40' });
+    const bTierW = el('label'); bTierW.append(el('span', 'Eligible Plan'));
+    const bTierSel = el('select');
+    for (const [val, lbl] of [['all', 'All Paid Plans'], ['silver', 'Silver Only'], ['gold', 'Gold Only'], ['premium', 'Premium Only'], ['diamond', 'Diamond Only']]) {
+      bTierSel.append(new Option(lbl, val));
+    }
+    bTierSel.value = bannerCfg.targetTier || 'all';
+    bTierW.append(bTierSel);
+    const bEnds = field('Ends On (Optional)', 'endsAt', bannerCfg.endsAt ? String(bannerCfg.endsAt).slice(0, 10) : '', { type: 'date' });
+    bGrid.append(bActiveW, bCode, bDisc, bBadge, bTierW, bEnds);
+
+    const bHeadline = field('Banner Headline', 'headline', bannerCfg.headline || 'Save 25% on your first Paystack subscription checkout', {
+      placeholder: 'e.g. Save 25% on your first Paystack subscription checkout',
+      maxlength: '140'
+    });
+
+    const bActs = el('div', '', 'actions');
+    const bSaveBtn = btn(bannerCfg.enabled ? 'Update Active Banner' : 'Save & Activate Banner', null, 'btn-primary', 'check');
+    bSaveBtn.type = 'submit';
+    bActs.append(bSaveBtn);
+    if (bannerCfg.enabled) {
+      bActs.append(btn('Deactivate Banner', async () => {
+        try {
+          await api('/api/admin/billing/config', {
+            promoBanner: {
+              ...bannerCfg,
+              enabled: false
+            }
+          });
+          toast('Seasonal promo banner hidden from pricing page.');
+          loadOverview(false);
+        } catch (err) { toast(err.message, true); }
+      }, 'btn-secondary'));
+    }
+    bForm.append(bGrid, bHeadline, bActs);
+    bForm.onsubmit = async e => {
+      e.preventDefault();
+      const rawCode = bCode.lastChild.value.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+      const isEnabled = bActiveSel.value === 'on';
+      const pct = Math.max(1, Math.min(90, Math.round(Number(bDisc.lastChild.value) || 25)));
+      const endDateStr = bEnds.lastChild.value.trim();
+      const endsAtIso = endDateStr ? new Date(`${endDateStr}T23:59:59Z`).toISOString() : null;
+      if (isEnabled && !rawCode) {
+        toast('Enter an alphanumeric voucher code before activating.', true);
+        return;
+      }
+      bSaveBtn.disabled = true;
+      try {
+        await api('/api/admin/billing/config', {
+          promoBanner: {
+            enabled: isEnabled,
+            code: rawCode,
+            discountPct: pct,
+            badgeText: bBadge.lastChild.value.trim() || 'Seasonal Offer',
+            headline: bHeadline.lastChild.value.trim(),
+            targetTier: bTierSel.value,
+            endsAt: endsAtIso
+          }
+        });
+        toast(isEnabled ? `Activated seasonal banner (${rawCode} · ${pct}% off)!` : 'Saved seasonal banner settings (hidden).');
+        loadOverview(false);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        bSaveBtn.disabled = false;
+      }
+    };
+    bannerCard.append(bHead, bForm);
+
     const mid = el('div', '', 'grid-2');
 
-    // Promo Codes
+    // Promo Codes & Discount Vouchers
     const promoCard = el('section', '', 'card stack');
-    promoCard.append(el('h2', 'Promo & Trial Codes'), el('p', 'Create, pause, or track redemptions on customer promo codes.', 'card-sub'));
+    promoCard.append(el('h2', 'Promo & Discount Vouchers'), el('p', 'Create Paystack checkout % discount vouchers or quota trial unlock codes.', 'card-sub'));
     const pForm = el('form', '', 'grid-2');
     pForm.style.marginBottom = '0';
-    const pCode = field('Promo Code', 'code', '', { placeholder: 'e.g. LAUNCH7', required: 'true' });
-    const pTierW = el('label'); pTierW.append(el('span', 'Unlocks Plan'));
+    const pCode = field('Promo Code', 'code', '', { placeholder: 'e.g. SPRING25', required: 'true', maxlength: '24' });
+    pCode.lastChild.style.textTransform = 'uppercase';
+    const pDisc = field('Paystack Discount % (0 = Trial)', 'discountPct', 25, { type: 'number', min: 0, max: 90 });
+    const pTargetW = el('label'); pTargetW.append(el('span', 'Voucher Applies To'));
+    const pTarget = el('select');
+    for (const [tv, tl] of [['all', 'All Paid Plans'], ['silver', 'Silver'], ['gold', 'Gold'], ['premium', 'Premium'], ['diamond', 'Diamond']]) {
+      pTarget.append(new Option(tl, tv));
+    }
+    pTarget.value = 'all';
+    pTargetW.append(pTarget);
+    const pTierW = el('label'); pTierW.append(el('span', 'Trial Unlock Plan'));
     const pTier = el('select');
     for (const tk of ['silver', 'gold', 'premium', 'diamond']) pTier.append(new Option(tk.toUpperCase(), tk));
     pTier.value = 'gold';
     pTierW.append(pTier);
-    const pDays = field('Trial Days (0 = Permanent)', 'days', 7, { type: 'number', min: 0 });
-    const pMax = field('Max Redemptions', 'max', 100, { type: 'number', min: 1 });
-    const pSubmit = btn('Create Promo Code', null, 'btn-soft', 'plus'); pSubmit.type = 'submit';
-    pForm.append(pCode, pTierW, pDays, pMax, pSubmit);
+    const pDays = field('Trial Days (if 0% Disc.)', 'days', 0, { type: 'number', min: 0 });
+    const pMax = field('Max Redemptions', 'max', 200, { type: 'number', min: 1 });
+    const syncPromoModeFields = () => {
+      const hasDisc = Number(pDisc.lastChild.value || 0) > 0;
+      pTargetW.style.display = hasDisc ? '' : 'none';
+      pTierW.style.display = hasDisc ? 'none' : '';
+      pDays.style.display = hasDisc ? 'none' : '';
+    };
+    pDisc.lastChild.addEventListener('input', syncPromoModeFields);
+    syncPromoModeFields();
+
+    const pSubmit = btn('Create Voucher / Promo', null, 'btn-soft', 'plus'); pSubmit.type = 'submit';
+    pForm.append(pCode, pDisc, pTargetW, pTierW, pDays, pMax, pSubmit);
     pForm.onsubmit = async e => {
       e.preventDefault();
       try {
+        const discVal = Math.max(0, Math.min(90, Math.round(Number(pDisc.lastChild.value) || 0)));
         await api('/api/admin/billing/config', {
           addPromo: {
             code: pCode.lastChild.value.trim(),
-            tier: pTier.value,
-            durationDays: Number(pDays.lastChild.value) || 0,
+            discountPct: discVal,
+            targetTier: discVal > 0 ? pTarget.value : 'all',
+            tier: discVal > 0 ? (pTarget.value === 'all' ? 'gold' : pTarget.value) : pTier.value,
+            durationDays: discVal > 0 ? 0 : (Number(pDays.lastChild.value) || 0),
             maxUses: Number(pMax.lastChild.value) || 50
           }
         });
-        toast('Created promo code!');
+        toast(discVal > 0 ? `Created ${discVal}% Paystack discount voucher!` : 'Created promo unlock code!');
         loadOverview(false);
       } catch (err) { toast(err.message, true); }
     };
@@ -2019,16 +2138,40 @@ function renderCurrentPage() {
     pSearchBar.append(pSearchIn);
 
     const pFeed = el('div', '', 'feed-list');
-    const filteredPromos = (d.promoCodes || []).filter(pr => !promoQuery.trim() || `${pr.code} ${pr.tier}`.toLowerCase().includes(promoQuery.trim().toLowerCase()));
+    const filteredPromos = (d.promoCodes || []).filter(pr => !promoQuery.trim() || `${pr.code} ${pr.tier} ${pr.targetTier || ''} ${pr.discountPct || 0}`.toLowerCase().includes(promoQuery.trim().toLowerCase()));
     if (filteredPromos.length) {
       for (const pr of filteredPromos) {
         const r = el('div', '', 'feed-row');
         const leftBox = el('div', '', 'actions');
+        const hasDisc = Number(pr.discountPct || 0) > 0;
+        const summaryText = hasDisc
+          ? `${pr.code} → ${pr.discountPct}% OFF Paystack (${!pr.targetTier || pr.targetTier === 'all' ? 'All paid plans' : pr.targetTier.toUpperCase()}) · ${pr.usesCount || 0}/${pr.maxUses} used`
+          : `${pr.code} → ${pr.tier.toUpperCase()} (${pr.durationDays ? pr.durationDays + 'd trial' : 'Permanent'}) · ${pr.usesCount || 0}/${pr.maxUses} used`;
         leftBox.append(
           el('span', pr.active !== false ? 'Active' : 'Paused', pr.active !== false ? 'pill paid' : 'pill neutral'),
-          el('span', `${pr.code} → ${pr.tier.toUpperCase()} (${pr.durationDays ? pr.durationDays + 'd trial' : 'Permanent'}) · ${pr.usesCount || 0}/${pr.maxUses} used`)
+          el('span', summaryText)
         );
         const rActs = el('div', '', 'actions');
+        if (hasDisc) {
+          const isFeaturedBanner = bannerCfg.enabled && String(bannerCfg.code || '').toUpperCase() === String(pr.code || '').toUpperCase();
+          rActs.append(
+            btn(isFeaturedBanner ? 'Live in Banner' : 'Feature in Banner', async () => {
+              await api('/api/admin/billing/config', {
+                promoBanner: {
+                  enabled: true,
+                  code: pr.code,
+                  discountPct: pr.discountPct,
+                  targetTier: pr.targetTier || 'all',
+                  badgeText: bannerCfg.badgeText || 'Seasonal Offer',
+                  headline: bannerCfg.headline || `Save ${pr.discountPct}% on your first Paystack subscription checkout`,
+                  endsAt: pr.expiresAt || bannerCfg.endsAt || null
+                }
+              });
+              toast(`Featured ${pr.code} in pricing promo banner.`);
+              loadOverview(false);
+            }, isFeaturedBanner ? 'btn-soft btn-sm' : 'btn-secondary btn-sm')
+          );
+        }
         rActs.append(
           btn(pr.active !== false ? 'Pause' : 'Resume', async () => {
             await api('/api/admin/billing/config', { togglePromoCode: pr.code });
@@ -2183,7 +2326,7 @@ function renderCurrentPage() {
     }
     intCard.append(intHead, intFeed);
 
-    main.replaceChildren(head, kpis, psCard, checkoutCard, mid, intCard);
+    main.replaceChildren(head, kpis, psCard, checkoutCard, bannerCard, mid, intCard);
     return;
   }
 

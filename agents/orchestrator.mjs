@@ -11,13 +11,19 @@ export async function advanceAgentRun({
   let tasks = await repository.listTasks(runId);
   const at = isoNow(clock);
 
-  if (run.cancellation_requested) {
-    for (const task of tasks.filter(item => ['pending', 'retrying'].includes(item.status))) {
+  if (run.cancellation_requested || run.status === 'cancelled') {
+    const alreadyCancelled = run.status === 'cancelled';
+    for (const task of tasks.filter(item => ['pending', 'retrying', 'running'].includes(item.status))) {
       await repository.updateTask(task.id, { status: 'cancelled', updated_at: at, lease_until: null });
     }
-    run = await repository.updateRun(runId, { status: 'cancelled', updated_at: at, completed_at: at });
-    await repository.appendActivity(runId, { type: 'run_cancelled', message: 'Investigation cancelled by the user.', created_at: at });
+    if (!alreadyCancelled) {
+      run = await repository.updateRun(runId, { status: 'cancelled', cancellation_requested: true, updated_at: at, completed_at: run.completed_at || at });
+      await repository.appendActivity(runId, { type: 'run_cancelled', message: 'Investigation stopped by the user.', created_at: at });
+    }
     return { run, task: null, outcome: 'cancelled' };
+  }
+  if (run.status === 'paused') {
+    return { run, task: null, outcome: 'paused' };
   }
   if (signal?.aborted) throw signal.reason || new Error('Agent run interrupted.');
   if (deadline - clock() < minimumTaskBudgetMs) return { run, task: null, outcome: 'deferred_budget' };
@@ -156,10 +162,53 @@ export async function advanceAgentRun({
   return { run, task: outcomes[0]?.task || null, outcome: outcomes.length === 1 ? outcomes[0].outcome : 'batch_completed', tasks: outcomes.map(item => item.task), taskOutcomes: outcomes };
 }
 
-export async function cancelAgentRun(runId, repository) {
+export async function pauseAgentRun(runId, repository, clock = Date.now) {
   const run = await repository.getRun(runId);
   if (!run) return null;
   if (['complete', 'failed', 'cancelled'].includes(run.status)) return run;
-  return repository.updateRun(runId, { cancellation_requested: true, updated_at: new Date().toISOString() });
+  if (run.status === 'paused') return run;
+  const at = isoNow(clock);
+  const tasks = typeof repository.listTasks === 'function' ? await repository.listTasks(runId) : [];
+  for (const task of tasks) {
+    if (task.status === 'running') {
+      await repository.updateTask(task.id, { status: 'pending', lease_until: null, updated_at: at });
+    } else if (task.lease_until) {
+      await repository.updateTask(task.id, { lease_until: null, updated_at: at });
+    }
+  }
+  const updated = await repository.updateRun(runId, { status: 'paused', cancellation_requested: false, updated_at: at });
+  if (typeof repository.appendActivity === 'function') {
+    await repository.appendActivity(runId, {
+      type: 'run_paused',
+      message: 'Investigation paused by the user. Saved progress and checkpoints are preserved.',
+      created_at: at
+    });
+  }
+  return updated;
+}
+
+export async function cancelAgentRun(runId, repository, clock = Date.now) {
+  const run = await repository.getRun(runId);
+  if (!run) return null;
+  if (['complete', 'failed', 'cancelled'].includes(run.status)) return run;
+  const at = isoNow(clock);
+  const tasks = typeof repository.listTasks === 'function' ? await repository.listTasks(runId) : [];
+  for (const task of tasks.filter(item => ['pending', 'retrying', 'running'].includes(item.status))) {
+    await repository.updateTask(task.id, { status: 'cancelled', updated_at: at, lease_until: null });
+  }
+  const updated = await repository.updateRun(runId, {
+    status: 'cancelled',
+    cancellation_requested: true,
+    updated_at: at,
+    completed_at: at
+  });
+  if (typeof repository.appendActivity === 'function') {
+    await repository.appendActivity(runId, {
+      type: 'run_cancelled',
+      message: 'Investigation stopped by the user.',
+      created_at: at
+    });
+  }
+  return updated;
 }
 

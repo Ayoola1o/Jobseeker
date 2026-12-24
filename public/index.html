@@ -228,6 +228,23 @@
       </div>
     </section>
 
+    <div id="seasonal-promo-banner-shell" class="promo-banner-shell" hidden>
+      <div class="site-container">
+        <div class="promo-banner" role="region" aria-label="Seasonal promotional offer">
+          <div class="promo-banner-copy">
+            <span id="promo-banner-badge" class="promo-banner-badge">Seasonal Offer</span>
+            <p id="promo-banner-headline" class="promo-banner-headline"></p>
+            <span id="promo-banner-ends" class="promo-banner-ends" hidden></span>
+          </div>
+          <div class="promo-banner-actions">
+            <span id="promo-banner-code" class="promo-banner-code"></span>
+            <button type="button" id="promo-banner-apply" class="btn btn-primary btn-sm">Apply Voucher</button>
+            <button type="button" id="promo-banner-dismiss" class="promo-banner-dismiss" aria-label="Dismiss seasonal promo banner">&times;</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <section id="pricing" class="section" aria-labelledby="pricing-title">
       <div class="site-container">
         <div class="section-head">
@@ -247,7 +264,14 @@
               <span class="billing-discount-badge">Save 20%</span>
             </button>
           </div>
+          <form id="pricing-voucher-form" class="pricing-voucher-form" autocomplete="off">
+            <label for="pricing-voucher-input" class="sr-only">Discount voucher code</label>
+            <input id="pricing-voucher-input" name="code" type="text" maxlength="24" placeholder="Promo voucher code">
+            <button type="submit" id="pricing-voucher-submit" class="btn btn-secondary btn-sm">Apply</button>
+            <button type="button" id="pricing-voucher-clear" class="btn btn-secondary btn-sm" hidden>Remove</button>
+          </form>
           <button type="button" id="open-comparison-modal" class="btn btn-secondary btn-sm" aria-haspopup="dialog">Compare All Capabilities Side-by-Side</button>
+          <p id="pricing-voucher-status" class="pricing-voucher-status" role="status" hidden></p>
           <p id="pricing-fx-note" class="pricing-fx-note" hidden></p>
         </div>
 
@@ -471,6 +495,135 @@
         </div>
 
         <p class="pricing-footnote">All paid upgrades process securely through Paystack (cards, bank transfer, USSD, and mobile money) with automatic currency detection and live USD conversion for NGN, GHS, KES, ZAR, EGP, XOF, and USD.</p>
+
+        <div id="roi-calculator" class="roi-calculator" aria-labelledby="roi-calc-title">
+          <div class="roi-calc-header">
+            <div>
+              <p class="bento-index">Outreach Pipeline Calculator · Agency &amp; Freelancer Estimator</p>
+              <h3 id="roi-calc-title">Estimate monthly outreach revenue from your daily quota</h3>
+            </div>
+            <div class="roi-mode-switch" role="group" aria-label="Choose business model preset">
+              <button type="button" class="roi-mode-btn is-active" data-roi-preset="agency" aria-pressed="true">Outbound Agency</button>
+              <button type="button" class="roi-mode-btn" data-roi-preset="freelancer" aria-pressed="false">Freelancer</button>
+            </div>
+          </div>
+
+          <div class="roi-calc-grid">
+            <div class="roi-controls-panel">
+              <div class="roi-plan-picker-wrap">
+                <div class="roi-field-head">
+                  <span class="roi-field-label">Select Plan Quota Baseline</span>
+                  <span id="roi-plan-quota-meta" class="roi-field-meta">Gold · 1,000 leads/day · 500 emails/day</span>
+                </div>
+                <div class="roi-plan-tabs" role="group" aria-label="Select plan tier baseline">
+                  <button type="button" class="roi-plan-tab" data-roi-plan="basic">Basic</button>
+                  <button type="button" class="roi-plan-tab" data-roi-plan="silver">Silver</button>
+                  <button type="button" class="roi-plan-tab is-active" data-roi-plan="gold">Gold</button>
+                  <button type="button" class="roi-plan-tab" data-roi-plan="premium">Premium</button>
+                  <button type="button" class="roi-plan-tab" data-roi-plan="diamond">Diamond</button>
+                </div>
+              </div>
+
+              <div class="roi-slider-group">
+                <label class="roi-field" for="roi-daily-emails">
+                  <div class="roi-field-head">
+                    <span class="roi-field-label">Daily Prospects Contacted</span>
+                    <output id="roi-daily-emails-val" class="roi-field-output" for="roi-daily-emails">500 / day</output>
+                  </div>
+                  <input id="roi-daily-emails" type="range" min="25" max="1000" step="25" value="500" class="roi-range">
+                  <div class="roi-field-foot">
+                    <span>25 / day</span>
+                    <span id="roi-quota-fit-note">Fits within Gold daily quota (500 emails/day)</span>
+                    <span>1,000 / day</span>
+                  </div>
+                </label>
+
+                <label class="roi-field" for="roi-reply-rate">
+                  <div class="roi-field-head">
+                    <span class="roi-field-label">Positive Reply Rate</span>
+                    <output id="roi-reply-rate-val" class="roi-field-output" for="roi-reply-rate">2.5%</output>
+                  </div>
+                  <input id="roi-reply-rate" type="range" min="0.5" max="15" step="0.5" value="2.5" class="roi-range">
+                  <div class="roi-field-foot">
+                    <span>0.5% broad cold</span>
+                    <span>3% audited outreach</span>
+                    <span>15% warm niche</span>
+                  </div>
+                </label>
+
+                <label class="roi-field" for="roi-close-rate">
+                  <div class="roi-field-head">
+                    <span class="roi-field-label">Call-to-Client Close Rate</span>
+                    <output id="roi-close-rate-val" class="roi-field-output" for="roi-close-rate">10%</output>
+                  </div>
+                  <input id="roi-close-rate" type="range" min="5" max="40" step="1" value="10" class="roi-range">
+                  <div class="roi-field-foot">
+                    <span>5%</span>
+                    <span>15% typical B2B</span>
+                    <span>40%</span>
+                  </div>
+                </label>
+              </div>
+
+              <div class="roi-numeric-row">
+                <label class="roi-input-box" for="roi-deal-value">
+                  <span class="roi-field-label">Avg Client Deal / Retainer ($ USD)</span>
+                  <div class="roi-currency-wrap">
+                    <span class="roi-currency-prefix" aria-hidden="true">$</span>
+                    <input id="roi-deal-value" type="number" min="100" max="50000" step="50" value="1500" class="roi-number-input">
+                  </div>
+                </label>
+
+                <label class="roi-input-box" for="roi-active-days">
+                  <span class="roi-field-label">Active Outreach Days / Month</span>
+                  <div class="roi-currency-wrap">
+                    <input id="roi-active-days" type="number" min="5" max="30" step="1" value="22" class="roi-number-input roi-days-input">
+                    <span class="roi-days-suffix" aria-hidden="true">days</span>
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            <div class="roi-results-panel" aria-live="polite">
+              <div class="roi-hero-metric">
+                <p class="roi-result-kicker">Estimated Monthly Outreach Revenue</p>
+                <strong id="roi-monthly-revenue" class="roi-revenue-figure">$111,375</strong>
+                <p id="roi-annual-projection" class="roi-annual-line">$1,336,500 projected annual pipeline · Net +$111,296/mo after plan cost</p>
+              </div>
+
+              <dl class="roi-breakdown-list">
+                <div class="roi-breakdown-row">
+                  <dt>Monthly prospects reached</dt>
+                  <dd id="roi-out-prospects">11,000 prospects</dd>
+                </div>
+                <div class="roi-breakdown-row">
+                  <dt>Qualified positive replies</dt>
+                  <dd id="roi-out-replies">495 replies</dd>
+                </div>
+                <div class="roi-breakdown-row">
+                  <dt>Estimated closed clients</dt>
+                  <dd id="roi-out-clients">74.3 clients / mo</dd>
+                </div>
+                <div class="roi-breakdown-row">
+                  <dt id="roi-out-plan-label">Recommended plan cost (Gold)</dt>
+                  <dd id="roi-out-roi-multiple">$79/mo · 1,409× return</dd>
+                </div>
+              </dl>
+
+              <div class="roi-funnel-bar" aria-hidden="true">
+                <div class="roi-funnel-track">
+                  <span class="roi-funnel-fill" id="roi-funnel-fill"></span>
+                </div>
+                <p id="roi-funnel-caption" class="roi-funnel-caption">Based on 500 emails/day across 22 active workdays · Formulas update live as you adjust sliders</p>
+              </div>
+
+              <div class="roi-cta-row">
+                <a id="roi-start-cta" href="/app?mode=signup&plan=gold&cycle=monthly" class="btn btn-light roi-cta-btn">Start on Gold ($79/mo)</a>
+                <p class="roi-disclaimer">Projections are illustrative estimates based on your inputs, not guaranteed earnings.</p>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -1006,8 +1159,28 @@
       const toggleButtons = document.querySelectorAll('[data-billing-cycle]');
       const planCards = document.querySelectorAll('[data-plan-card]');
       const tablePriceLabel = document.getElementById('pricing-table-price-label');
+
+      const bannerShell = document.getElementById('seasonal-promo-banner-shell');
+      const bannerBadge = document.getElementById('promo-banner-badge');
+      const bannerHeadline = document.getElementById('promo-banner-headline');
+      const bannerEnds = document.getElementById('promo-banner-ends');
+      const bannerCodeEl = document.getElementById('promo-banner-code');
+      const bannerApplyBtn = document.getElementById('promo-banner-apply');
+      const bannerDismissBtn = document.getElementById('promo-banner-dismiss');
+
+      const voucherForm = document.getElementById('pricing-voucher-form');
+      const voucherInput = document.getElementById('pricing-voucher-input');
+      const voucherSubmitBtn = document.getElementById('pricing-voucher-submit');
+      const voucherClearBtn = document.getElementById('pricing-voucher-clear');
+      const voucherStatus = document.getElementById('pricing-voucher-status');
+
       let currentCycle = 'monthly';
       let fxSnapshot = null;
+      let activeBanner = null;
+      let appliedVoucher = null;
+
+      const DISMISS_PREFIX = 'jh_dismissed_promo_';
+      const APPLIED_VOUCHER_KEY = 'jh_applied_promo_voucher';
 
       const syncTogglePill = () => {
         if (!toggleGroup || !togglePill) return;
@@ -1024,6 +1197,106 @@
         return Number.isInteger(num) ? `$${num}` : `$${num.toFixed(2)}`;
       };
 
+      const isPlanEligibleForVoucher = (planKey, voucher) => {
+        if (!voucher || !voucher.discountPct) return false;
+        const t = String(voucher.targetTier || 'all').toLowerCase();
+        return t === 'all' || t === String(planKey || '').toLowerCase();
+      };
+
+      const setVoucherFeedback = (msg, isError = false) => {
+        if (!voucherStatus) return;
+        if (!msg) {
+          voucherStatus.textContent = '';
+          voucherStatus.hidden = true;
+          voucherStatus.classList.remove('is-error', 'is-valid');
+          return;
+        }
+        voucherStatus.textContent = msg;
+        voucherStatus.hidden = false;
+        voucherStatus.classList.toggle('is-error', isError);
+        voucherStatus.classList.toggle('is-valid', !isError);
+      };
+
+      const renderPromoBanner = () => {
+        if (!bannerShell || !activeBanner || !activeBanner.enabled || !activeBanner.code) {
+          if (bannerShell) bannerShell.hidden = true;
+          return;
+        }
+        let dismissed = false;
+        try { dismissed = localStorage.getItem(`${DISMISS_PREFIX}${activeBanner.code}`) === '1'; } catch {}
+        if (dismissed) {
+          bannerShell.hidden = true;
+          return;
+        }
+        if (bannerBadge) bannerBadge.textContent = activeBanner.badgeText || 'Seasonal Offer';
+        if (bannerHeadline) bannerHeadline.textContent = activeBanner.headline || '';
+        if (bannerCodeEl) bannerCodeEl.textContent = activeBanner.code;
+        if (bannerEnds) {
+          if (activeBanner.endsAt) {
+            bannerEnds.textContent = `Ends ${activeBanner.endsAt}`;
+            bannerEnds.hidden = false;
+          } else {
+            bannerEnds.hidden = true;
+          }
+        }
+        const isAlreadyApplied = appliedVoucher && appliedVoucher.code === activeBanner.code;
+        if (bannerApplyBtn) {
+          bannerApplyBtn.textContent = isAlreadyApplied
+            ? `Applied (${appliedVoucher.discountPct}% Off)`
+            : `Apply ${activeBanner.discountPct}% Off`;
+          bannerApplyBtn.classList.toggle('is-applied', Boolean(isAlreadyApplied));
+          bannerApplyBtn.disabled = Boolean(isAlreadyApplied);
+        }
+        bannerShell.hidden = false;
+      };
+
+      const applyValidatedVoucher = async rawCode => {
+        const code = String(rawCode || '').trim().toUpperCase();
+        if (!code) return false;
+        if (voucherSubmitBtn) voucherSubmitBtn.disabled = true;
+        try {
+          const resp = await fetch(`/api/billing/promo?code=${encodeURIComponent(code)}`);
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data?.valid) {
+            setVoucherFeedback(data?.error || 'Voucher code not found or expired.', true);
+            return false;
+          }
+          if (!(Number(data.discountPct) > 0)) {
+            setVoucherFeedback(`Code ${data.code} is a trial upgrade code — enter it inside your workspace Profile tab.`, false);
+            return false;
+          }
+          appliedVoucher = {
+            code: data.code,
+            discountPct: Math.min(90, Math.max(0, Number(data.discountPct) || 0)),
+            targetTier: data.targetTier || 'all',
+            label: data.label || `${data.discountPct}% Paystack discount`
+          };
+          try { localStorage.setItem(APPLIED_VOUCHER_KEY, appliedVoucher.code); } catch {}
+          if (voucherInput) voucherInput.value = appliedVoucher.code;
+          if (voucherClearBtn) voucherClearBtn.hidden = false;
+          const scopeLabel = appliedVoucher.targetTier === 'all' ? 'all paid plans' : `${appliedVoucher.targetTier} plan`;
+          setVoucherFeedback(`Voucher ${appliedVoucher.code} applied: ${appliedVoucher.discountPct}% off ${scopeLabel} at Paystack checkout.`, false);
+          renderPromoBanner();
+          renderPricingCycle();
+          return true;
+        } catch {
+          setVoucherFeedback('Could not validate voucher code right now. Please try again.', true);
+          return false;
+        } finally {
+          if (voucherSubmitBtn) voucherSubmitBtn.disabled = false;
+        }
+      };
+
+      const clearAppliedVoucher = () => {
+        appliedVoucher = null;
+        try { localStorage.removeItem(APPLIED_VOUCHER_KEY); } catch {}
+        if (voucherInput) voucherInput.value = '';
+        if (voucherClearBtn) voucherClearBtn.hidden = true;
+        setVoucherFeedback('');
+        renderPromoBanner();
+        renderPricingCycle();
+      };
+
       const renderPricingCycle = () => {
         const isAnnual = currentCycle === 'annual';
         toggleButtons.forEach(btn => {
@@ -1036,17 +1309,43 @@
         planCards.forEach(card => {
           const planKey = card.getAttribute('data-plan-card');
           const monthlyUsd = Number(card.getAttribute('data-monthly-usd') || 0);
-          const effectiveMonthly = isAnnual ? Math.round(monthlyUsd * 0.8 * 100) / 100 : monthlyUsd;
-          const annualTotal = Math.round(monthlyUsd * 12 * 0.8 * 100) / 100;
-          const savingsUsd = Math.round((monthlyUsd * 12 - annualTotal) * 100) / 100;
+          const baseMonthly = isAnnual ? Math.round(monthlyUsd * 0.8 * 100) / 100 : monthlyUsd;
+          const baseBillUsd = isAnnual ? Math.round(monthlyUsd * 12 * 0.8 * 100) / 100 : monthlyUsd;
+          const eligible = isPlanEligibleForVoucher(planKey, appliedVoucher);
+          const vMult = eligible ? (1 - appliedVoucher.discountPct / 100) : 1;
+          const effectiveMonthly = Math.round(baseMonthly * vMult * 100) / 100;
+          const billUsd = Math.round(baseBillUsd * vMult * 100) / 100;
+          const savingsUsd = Math.round((monthlyUsd * (isAnnual ? 12 : 1) - billUsd) * 100) / 100;
 
+          const priceWrap = card.querySelector('.pricing-price');
           const priceNode = card.querySelector('[data-usd-price]');
-          if (priceNode) priceNode.textContent = fmtUsd(effectiveMonthly);
+          if (priceNode) {
+            priceNode.textContent = fmtUsd(effectiveMonthly);
+          }
+          if (priceWrap) {
+            let oldStrike = priceWrap.querySelector('.pricing-price-old');
+            if (eligible && effectiveMonthly < baseMonthly) {
+              if (!oldStrike) {
+                oldStrike = document.createElement('s');
+                oldStrike.className = 'pricing-price-old';
+                priceWrap.insertBefore(oldStrike, priceNode);
+              }
+              oldStrike.textContent = fmtUsd(baseMonthly);
+            } else if (oldStrike) {
+              oldStrike.remove();
+            }
+          }
 
           const cycleNote = card.querySelector('[data-cycle-note]');
           if (cycleNote) {
-            if (isAnnual) {
-              cycleNote.textContent = `Billed ${fmtUsd(annualTotal)}/yr · Save ${fmtUsd(savingsUsd)}`;
+            if (eligible && isAnnual) {
+              cycleNote.textContent = `Billed ${fmtUsd(billUsd)}/yr with ${appliedVoucher.code} (${appliedVoucher.discountPct}% off) · Save ${fmtUsd(savingsUsd)}`;
+              cycleNote.hidden = false;
+            } else if (eligible) {
+              cycleNote.textContent = `${appliedVoucher.code} saves ${appliedVoucher.discountPct}% (${fmtUsd(savingsUsd)}/mo off)`;
+              cycleNote.hidden = false;
+            } else if (isAnnual) {
+              cycleNote.textContent = `Billed ${fmtUsd(billUsd)}/yr · Save ${fmtUsd(savingsUsd)}`;
               cycleNote.hidden = false;
             } else {
               cycleNote.hidden = true;
@@ -1055,14 +1354,15 @@
 
           const cta = card.querySelector(`[data-plan-cta="${planKey}"]`);
           if (cta) {
-            cta.setAttribute('href', `/app?mode=signup&plan=${planKey}&cycle=${currentCycle}`);
+            const promoQuery = eligible ? `&promo=${encodeURIComponent(appliedVoucher.code)}` : '';
+            cta.setAttribute('href', `/app?mode=signup&plan=${planKey}&cycle=${currentCycle}${promoQuery}`);
           }
 
           const tblCell = document.querySelector(`[data-table-price="${planKey}"]`);
           if (tblCell) {
             tblCell.textContent = isAnnual
-              ? `${fmtUsd(effectiveMonthly)}/mo (${fmtUsd(annualTotal)}/yr)`
-              : `${fmtUsd(monthlyUsd)}/mo`;
+              ? `${fmtUsd(effectiveMonthly)}/mo (${fmtUsd(billUsd)}/yr)${eligible ? ` · ${appliedVoucher.discountPct}% off` : ''}`
+              : `${fmtUsd(effectiveMonthly)}/mo${eligible ? ` · ${appliedVoucher.discountPct}% off` : ''}`;
           }
         });
 
@@ -1081,8 +1381,11 @@
               const card = document.querySelector(`[data-plan-card="${planKey}"]`);
               const monthlyUsd = Number(card?.getAttribute('data-monthly-usd') || 0);
               const quote = fxSnapshot.plans[planKey];
-              const billUsd = isAnnual ? Math.round(monthlyUsd * 12 * 0.8 * 100) / 100 : monthlyUsd;
-              const converted = quote && currentCycle === (fxSnapshot.billingCycle || 'monthly')
+              const eligible = isPlanEligibleForVoucher(planKey, appliedVoucher);
+              const vMult = eligible ? (1 - appliedVoucher.discountPct / 100) : 1;
+              const baseUsd = isAnnual ? Math.round(monthlyUsd * 12 * 0.8 * 100) / 100 : monthlyUsd;
+              const billUsd = Math.round(baseUsd * vMult * 100) / 100;
+              const converted = !eligible && quote && currentCycle === (fxSnapshot.billingCycle || 'monthly')
                 ? Number(quote.amountMajor)
                 : Math.round(billUsd * rateNum * 100) / 100;
               if (!converted) return;
@@ -1100,7 +1403,32 @@
             }
           }
         }
+        window.dispatchEvent(new CustomEvent('jh:billing-cycle-change', { detail: { cycle: currentCycle } }));
+        window.dispatchEvent(new CustomEvent('jh:promo-voucher-change', { detail: appliedVoucher ? { ...appliedVoucher } : null }));
       };
+
+      if (bannerApplyBtn) {
+        bannerApplyBtn.addEventListener('click', () => {
+          if (activeBanner?.code) applyValidatedVoucher(activeBanner.code);
+        });
+      }
+      if (bannerDismissBtn) {
+        bannerDismissBtn.addEventListener('click', () => {
+          if (activeBanner?.code) {
+            try { localStorage.setItem(`${DISMISS_PREFIX}${activeBanner.code}`, '1'); } catch {}
+          }
+          if (bannerShell) bannerShell.hidden = true;
+        });
+      }
+      if (voucherForm) {
+        voucherForm.addEventListener('submit', e => {
+          e.preventDefault();
+          applyValidatedVoucher(voucherInput?.value || '');
+        });
+      }
+      if (voucherClearBtn) {
+        voucherClearBtn.addEventListener('click', clearAppliedVoucher);
+      }
 
       toggleButtons.forEach(btn => {
         btn.addEventListener('click', () => {
@@ -1116,7 +1444,14 @@
       }
       requestAnimationFrame(syncTogglePill);
 
-      if (!localNodes.length) return;
+      const urlParams = new URLSearchParams(window.location.search);
+      const urlPromo = (urlParams.get('promo') || '').trim();
+      let storedPromo = '';
+      try { storedPromo = (localStorage.getItem(APPLIED_VOUCHER_KEY) || '').trim(); } catch {}
+      if (urlPromo || storedPromo) {
+        applyValidatedVoucher(urlPromo || storedPromo);
+      }
+
       let tz = '';
       try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch {}
       const locale = navigator.language || '';
@@ -1128,9 +1463,237 @@
         .then(data => {
           if (!data || !data.plans) return;
           fxSnapshot = data;
+          activeBanner = data.activePromoBanner || null;
+          renderPromoBanner();
           renderPricingCycle();
         })
         .catch(() => {});
+    })();
+
+    // Interactive Agency & Freelancer ROI Calculator
+    (() => {
+      const root = document.getElementById('roi-calculator');
+      if (!root) return;
+
+      const ROI_PLANS = {
+        basic: { label: 'Basic', monthlyUsd: 0, dailyLeads: 50, dailyEmails: 150, leadsText: '50 leads/day' },
+        silver: { label: 'Silver', monthlyUsd: 29, dailyLeads: 300, dailyEmails: 300, leadsText: '300 leads/day' },
+        gold: { label: 'Gold', monthlyUsd: 79, dailyLeads: 1000, dailyEmails: 500, leadsText: '1,000 leads/day' },
+        premium: { label: 'Premium', monthlyUsd: 199, dailyLeads: 4000, dailyEmails: 700, leadsText: '4,000 leads/day' },
+        diamond: { label: 'Diamond', monthlyUsd: 499, dailyLeads: null, dailyEmails: 1000, leadsText: 'Unlimited leads' }
+      };
+
+      const ROI_PRESETS = {
+        agency: { dailyEmails: 500, replyRate: 2.5, closeRate: 10, dealValue: 1500, activeDays: 20, plan: 'gold' },
+        freelancer: { dailyEmails: 150, replyRate: 3.5, closeRate: 12, dealValue: 850, activeDays: 20, plan: 'basic' }
+      };
+
+      const emailSlider = document.getElementById('roi-daily-emails');
+      const replySlider = document.getElementById('roi-reply-rate');
+      const closeSlider = document.getElementById('roi-close-rate');
+      const dealInput = document.getElementById('roi-deal-value');
+      const daysInput = document.getElementById('roi-active-days');
+
+      const emailValOut = document.getElementById('roi-daily-emails-val');
+      const replyValOut = document.getElementById('roi-reply-rate-val');
+      const closeValOut = document.getElementById('roi-close-rate-val');
+      const planQuotaMeta = document.getElementById('roi-plan-quota-meta');
+      const quotaFitNote = document.getElementById('roi-quota-fit-note');
+
+      const revOut = document.getElementById('roi-monthly-revenue');
+      const annOut = document.getElementById('roi-annual-projection');
+      const prospectsOut = document.getElementById('roi-out-prospects');
+      const repliesOut = document.getElementById('roi-out-replies');
+      const clientsOut = document.getElementById('roi-out-clients');
+      const planLabelOut = document.getElementById('roi-out-plan-label');
+      const roiMultipleOut = document.getElementById('roi-out-roi-multiple');
+      const funnelFill = document.getElementById('roi-funnel-fill');
+      const funnelCaption = document.getElementById('roi-funnel-caption');
+      const startCta = document.getElementById('roi-start-cta');
+
+      const modeButtons = root.querySelectorAll('[data-roi-preset]');
+      const planTabs = root.querySelectorAll('[data-roi-plan]');
+
+      let selectedPlan = 'gold';
+      let billingCycle = 'monthly';
+      let activeVoucher = null;
+
+      const findFittingPlan = dailyEmails => {
+        const ordered = ['basic', 'silver', 'gold', 'premium', 'diamond'];
+        return ordered.find(key => dailyEmails <= ROI_PLANS[key].dailyEmails) || 'diamond';
+      };
+
+      const isRoiPlanDiscounted = planKey => {
+        if (!activeVoucher || !activeVoucher.discountPct) return false;
+        const target = String(activeVoucher.targetTier || 'all').toLowerCase();
+        return target === 'all' || target === planKey;
+      };
+
+      const computeEffectiveRoiCost = (planKey, monthlyUsd) => {
+        const afterCycle = billingCycle === 'annual' ? monthlyUsd * 0.8 : monthlyUsd;
+        const mult = isRoiPlanDiscounted(planKey) ? (1 - Number(activeVoucher.discountPct) / 100) : 1;
+        return Math.round(afterCycle * mult * 100) / 100;
+      };
+
+      const syncRangeFill = input => {
+        if (!input) return;
+        const min = Number(input.min || 0);
+        const max = Number(input.max || 100);
+        const val = Number(input.value || 0);
+        const pct = max > min ? ((val - min) / (max - min)) * 100 : 0;
+        input.style.setProperty('--range-pct', `${Math.max(0, Math.min(100, pct)).toFixed(1)}%`);
+      };
+
+      const formatMoney = value => {
+        const rounded = Math.round(Number(value) || 0);
+        return `$${rounded.toLocaleString()}`;
+      };
+
+      const updateRoi = () => {
+        const dailyEmails = Math.max(25, Math.min(1000, Number(emailSlider?.value || 500)));
+        const replyRate = Math.max(0.5, Math.min(15, Number(replySlider?.value || 2.5)));
+        const closeRate = Math.max(5, Math.min(40, Number(closeSlider?.value || 10)));
+        const dealValue = Math.max(50, Math.min(100000, Number(dealInput?.value || 1500)));
+        const activeDays = Math.max(5, Math.min(30, Number(daysInput?.value || 20)));
+
+        syncRangeFill(emailSlider);
+        syncRangeFill(replySlider);
+        syncRangeFill(closeSlider);
+
+        const plan = ROI_PLANS[selectedPlan] || ROI_PLANS.gold;
+        const fittingKey = findFittingPlan(dailyEmails);
+        const fittingPlan = ROI_PLANS[fittingKey];
+        const isOverPlanQuota = dailyEmails > plan.dailyEmails;
+
+        const monthlyProspects = Math.round(dailyEmails * activeDays);
+        const positiveReplies = monthlyProspects * (replyRate / 100);
+        const closedClients = positiveReplies * (closeRate / 100);
+        const grossRevenue = closedClients * dealValue;
+        const effectivePlanCost = computeEffectiveRoiCost(selectedPlan, plan.monthlyUsd);
+        const netRevenue = Math.max(0, grossRevenue - effectivePlanCost);
+        const roiMultiple = effectivePlanCost > 0 ? grossRevenue / effectivePlanCost : 0;
+
+        if (emailValOut) emailValOut.textContent = `${dailyEmails.toLocaleString()} / day`;
+        if (replyValOut) replyValOut.textContent = `${replyRate.toFixed(1).replace(/\.0$/, '')}%`;
+        if (closeValOut) closeValOut.textContent = `${Math.round(closeRate)}%`;
+
+        if (planQuotaMeta) {
+          planQuotaMeta.textContent = `${plan.label} · ${plan.leadsText} · ${plan.dailyEmails.toLocaleString()} emails/day`;
+        }
+        if (quotaFitNote) {
+          quotaFitNote.textContent = isOverPlanQuota
+            ? `Exceeds ${plan.label} (${plan.dailyEmails}/day) — fits ${fittingPlan.label}`
+            : `Fits within ${plan.label} daily quota (${plan.dailyEmails.toLocaleString()}/day)`;
+          quotaFitNote.classList.toggle('is-over', isOverPlanQuota);
+        }
+
+        if (revOut) revOut.textContent = formatMoney(grossRevenue);
+        if (annOut) {
+          annOut.textContent = `${formatMoney(grossRevenue * 12)} projected annual pipeline · Net ${formatMoney(netRevenue)}/mo after plan cost`;
+        }
+        if (prospectsOut) prospectsOut.textContent = `${monthlyProspects.toLocaleString()} prospects`;
+        if (repliesOut) {
+          const formattedReplies = positiveReplies >= 10
+            ? Math.round(positiveReplies).toLocaleString()
+            : positiveReplies.toFixed(1);
+          repliesOut.textContent = `${formattedReplies} replies`;
+        }
+        if (clientsOut) {
+          const formattedClients = closedClients >= 10
+            ? closedClients.toFixed(1)
+            : closedClients.toFixed(2).replace(/0$/, '');
+          clientsOut.textContent = `${formattedClients} clients / mo`;
+        }
+
+        const ctaPlanKey = isOverPlanQuota ? fittingKey : selectedPlan;
+        const ctaPlan = ROI_PLANS[ctaPlanKey] || plan;
+        const ctaEligible = isRoiPlanDiscounted(ctaPlanKey);
+        const ctaCost = computeEffectiveRoiCost(ctaPlanKey, ctaPlan.monthlyUsd);
+        const costText = ctaCost > 0 ? `$${Number.isInteger(ctaCost) ? ctaCost : ctaCost.toFixed(2)}/mo` : 'Free';
+
+        if (planLabelOut) {
+          planLabelOut.textContent = `${plan.label} plan (${billingCycle === 'annual' ? 'annual rate' : 'monthly'}${isRoiPlanDiscounted(selectedPlan) ? ` · ${activeVoucher.code}` : ''})`;
+        }
+        if (roiMultipleOut) {
+          roiMultipleOut.textContent = effectivePlanCost > 0
+            ? `$${Number.isInteger(effectivePlanCost) ? effectivePlanCost : effectivePlanCost.toFixed(2)}/mo · ${Math.max(1, Math.round(roiMultiple)).toLocaleString()}× return`
+            : '$0/mo · Infinite return';
+        }
+        if (funnelFill) {
+          const conversionPct = Math.min(100, Math.max(8, (replyRate * closeRate) / 4));
+          funnelFill.style.width = `${conversionPct.toFixed(1)}%`;
+        }
+        if (funnelCaption) {
+          funnelCaption.textContent = `${dailyEmails.toLocaleString()} emails/day × ${activeDays} days = ${monthlyProspects.toLocaleString()} contacts · Recommended tier: ${ctaPlan.label}`;
+        }
+        if (startCta) {
+          const promoQs = ctaEligible ? `&promo=${encodeURIComponent(activeVoucher.code)}` : '';
+          startCta.setAttribute('href', `/app?mode=signup&plan=${ctaPlanKey}&cycle=${billingCycle}${promoQs}`);
+          startCta.textContent = ctaPlan.monthlyUsd > 0
+            ? `Start on ${ctaPlan.label} (${costText}${ctaEligible ? ` · ${activeVoucher.discountPct}% Off` : ''})`
+            : 'Start Free on Basic';
+        }
+
+        planTabs.forEach(tab => {
+          const isSelected = tab.getAttribute('data-roi-plan') === selectedPlan;
+          tab.classList.toggle('is-active', isSelected);
+          tab.setAttribute('aria-pressed', String(isSelected));
+        });
+      };
+
+      const applyPreset = presetName => {
+        const p = ROI_PRESETS[presetName] || ROI_PRESETS.agency;
+        modeButtons.forEach(b => {
+          const active = b.getAttribute('data-roi-preset') === presetName;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-pressed', String(active));
+        });
+        selectedPlan = p.plan;
+        if (emailSlider) emailSlider.value = String(p.dailyEmails);
+        if (replySlider) replySlider.value = String(p.replyRate);
+        if (closeSlider) closeSlider.value = String(p.closeRate);
+        if (dealInput) dealInput.value = String(p.dealValue);
+        if (daysInput) daysInput.value = String(p.activeDays);
+        updateRoi();
+      };
+
+      modeButtons.forEach(btn => {
+        btn.addEventListener('click', () => applyPreset(btn.getAttribute('data-roi-preset')));
+      });
+
+      planTabs.forEach(tab => {
+        tab.addEventListener('click', () => {
+          const nextPlan = tab.getAttribute('data-roi-plan');
+          if (!ROI_PLANS[nextPlan]) return;
+          selectedPlan = nextPlan;
+          if (emailSlider) emailSlider.value = String(ROI_PLANS[nextPlan].dailyEmails);
+          updateRoi();
+        });
+      });
+
+      [emailSlider, replySlider, closeSlider].forEach(el => {
+        if (el) el.addEventListener('input', () => {
+          if (el === emailSlider) {
+            selectedPlan = findFittingPlan(Number(emailSlider.value || 500));
+          }
+          updateRoi();
+        });
+      });
+      [dealInput, daysInput].forEach(el => {
+        if (el) el.addEventListener('input', updateRoi);
+      });
+
+      window.addEventListener('jh:billing-cycle-change', e => {
+        billingCycle = e?.detail?.cycle === 'annual' ? 'annual' : 'monthly';
+        updateRoi();
+      });
+
+      window.addEventListener('jh:promo-voucher-change', e => {
+        activeVoucher = e?.detail && e.detail.code ? e.detail : null;
+        updateRoi();
+      });
+
+      applyPreset('agency');
     })();
 
     // Feature Comparison Modal & Tab Switcher

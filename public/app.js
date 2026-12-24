@@ -527,13 +527,66 @@ function formatLocalConvertedPrice(usdAmount, currency) {
   return `${spec.symbol}${formatted} ${spec.code}`;
 }
 
-function computePlanCycleUsd(tierObj, billingCycle = 'monthly') {
+const CHECKOUT_VOUCHER_KEY = 'jh_applied_promo_voucher';
+let activeCheckoutVoucher = null;
+
+function isVoucherEligibleForTier(tierKey, voucher = activeCheckoutVoucher) {
+  if (!voucher || !(Number(voucher.discountPct) > 0)) return false;
+  const target = String(voucher.targetTier || 'all').toLowerCase();
+  return target === 'all' || target === String(tierKey || '').toLowerCase();
+}
+
+function clearCheckoutVoucher() {
+  activeCheckoutVoucher = null;
+  try { localStorage.removeItem(CHECKOUT_VOUCHER_KEY); } catch {}
+  try { sessionStorage.removeItem('jobhunta.pendingPromoCode'); } catch {}
+}
+
+async function applyCheckoutVoucherCode(rawCode) {
+  const code = String(rawCode || '').trim().toUpperCase();
+  if (!code) return { valid: false, error: 'Enter a promo or voucher code.' };
+  try {
+    const res = await api(`/api/billing/promo?code=${encodeURIComponent(code)}`);
+    if (!res?.valid) {
+      return { valid: false, error: res?.error || 'Voucher code not found or expired.' };
+    }
+    const discountPct = Math.min(90, Math.max(0, Number(res.discountPct) || 0));
+    if (discountPct <= 0) {
+      return { valid: true, isTrialCode: true, code: res.code, tier: res.tier, days: res.days, label: res.label };
+    }
+    activeCheckoutVoucher = {
+      code: res.code,
+      discountPct,
+      targetTier: res.targetTier || 'all',
+      label: res.label || `${discountPct}% Paystack discount`
+    };
+    try { localStorage.setItem(CHECKOUT_VOUCHER_KEY, activeCheckoutVoucher.code); } catch {}
+    return { valid: true, isTrialCode: false, voucher: activeCheckoutVoucher };
+  } catch (err) {
+    return { valid: false, error: err?.message || 'Could not validate voucher code.' };
+  }
+}
+
+function computePlanCycleUsd(tierObj, billingCycle = 'monthly', voucher = activeCheckoutVoucher) {
   const monthlyUsd = Number(tierObj?.monthlyUsd || { basic: 0, silver: 29, gold: 79, premium: 199, diamond: 499 }[tierObj?.key] || 0);
   const cycle = billingCycle === 'annual' ? 'annual' : 'monthly';
   const mult = getAnnualDiscountMultiplier();
-  const effectiveMonthlyUsd = cycle === 'annual' ? Math.round(monthlyUsd * mult * 100) / 100 : monthlyUsd;
-  const billingUsd = cycle === 'annual' ? Math.round(monthlyUsd * 12 * mult * 100) / 100 : monthlyUsd;
-  return { cycle, monthlyUsd, effectiveMonthlyUsd, billingUsd };
+  const baseEffectiveMonthly = cycle === 'annual' ? Math.round(monthlyUsd * mult * 100) / 100 : monthlyUsd;
+  const baseBillingUsd = cycle === 'annual' ? Math.round(monthlyUsd * 12 * mult * 100) / 100 : monthlyUsd;
+  const eligible = isVoucherEligibleForTier(tierObj?.key, voucher);
+  const vMult = eligible ? (1 - Number(voucher.discountPct) / 100) : 1;
+  const effectiveMonthlyUsd = Math.round(baseEffectiveMonthly * vMult * 100) / 100;
+  const billingUsd = Math.round(baseBillingUsd * vMult * 100) / 100;
+  return {
+    cycle,
+    monthlyUsd,
+    effectiveMonthlyUsd,
+    billingUsd,
+    baseEffectiveMonthly,
+    baseBillingUsd,
+    voucherDiscountPct: eligible ? Number(voucher.discountPct) : 0,
+    voucherCode: eligible ? voucher.code : ''
+  };
 }
 
 function formatUsdCompact(num) {
@@ -541,8 +594,8 @@ function formatUsdCompact(num) {
   return Number.isInteger(n) ? `$${n}` : `$${n.toFixed(2)}`;
 }
 
-function formatPlanCheckoutAmount(tierObj, currency, billingCycle = preferredBillingCycle) {
-  const { cycle, billingUsd } = computePlanCycleUsd(tierObj, billingCycle);
+function formatPlanCheckoutAmount(tierObj, currency, billingCycle = preferredBillingCycle, voucher = activeCheckoutVoucher) {
+  const { cycle, billingUsd } = computePlanCycleUsd(tierObj, billingCycle, voucher);
   if (!billingUsd) return tierObj?.price || 'Free';
   const suffix = cycle === 'annual' ? '/yr' : '/mo';
   const code = String(currency || getPaystackCheckoutCurrency() || 'USD').toUpperCase();
@@ -550,7 +603,7 @@ function formatPlanCheckoutAmount(tierObj, currency, billingCycle = preferredBil
   return `${formatUsdCompact(billingUsd)}${suffix} (${formatLocalConvertedPrice(billingUsd, code)})`;
 }
 
-async function startPaystackCheckout(tierKey, triggerBtn = null, chosenCurrency = '', billingCycle = preferredBillingCycle) {
+async function startPaystackCheckout(tierKey, triggerBtn = null, chosenCurrency = '', billingCycle = preferredBillingCycle, promoCode = '') {
   const prevText = triggerBtn?.textContent || '';
   if (triggerBtn) {
     triggerBtn.disabled = true;
@@ -558,12 +611,14 @@ async function startPaystackCheckout(tierKey, triggerBtn = null, chosenCurrency 
   }
   try {
     const hints = getBrowserCurrencyHints();
+    const appliedPromo = promoCode || (isVoucherEligibleForTier(tierKey) ? activeCheckoutVoucher.code : '');
     const res = await api('/api/billing/paystack/initialize', {
       tier: tierKey,
       billingCycle: billingCycle === 'annual' ? 'annual' : 'monthly',
       currency: chosenCurrency || getPaystackCheckoutCurrency(),
       timezone: hints.timezone,
-      locale: hints.locale
+      locale: hints.locale,
+      promoCode: appliedPromo
     });
     if (res?.authorizationUrl && /^https?:\/\//i.test(res.authorizationUrl)) {
       report('Redirecting to Paystack secure checkout…');
@@ -638,13 +693,53 @@ function showUpgradeModal(reqTierOrLevel, featureTitle, description = '') {
   cycleSummary.style.color = 'var(--muted)';
   cycleRow.append(cycleLbl, btnMonthly, btnAnnual, cycleSummary);
 
+  // Discount Voucher Box inside Checkout Modal
+  const voucherBox = create('div', '', 'promo-checkout-box');
+  const voucherRow = create('div', '', 'promo-checkout-row');
+  const voucherInput = create('input');
+  voucherInput.placeholder = 'Discount voucher code…';
+  voucherInput.maxLength = 24;
+  if (activeCheckoutVoucher?.code) voucherInput.value = activeCheckoutVoucher.code;
+  const voucherApplyBtn = button('Apply Voucher', null, 'btn-soft');
+  voucherApplyBtn.type = 'button';
+  const voucherClearBtn = button('Remove', () => {
+    clearCheckoutVoucher();
+    voucherInput.value = '';
+    syncCycleUi();
+    renderProfile();
+  }, 'btn-soft');
+  voucherClearBtn.type = 'button';
+  const voucherMsg = create('small', '', 'small');
+  voucherMsg.style.color = 'var(--muted)';
+  voucherRow.append(voucherInput, voucherApplyBtn, voucherClearBtn);
+  voucherBox.append(create('strong', 'Paystack Discount Voucher (Optional)'), voucherRow, voucherMsg);
+
   function syncCycleUi() {
     btnMonthly.className = selectedCycle === 'monthly' ? '' : 'btn-soft';
     btnAnnual.className = selectedCycle === 'annual' ? '' : 'btn-soft';
     const qInfo = computePlanCycleUsd(reqTier, selectedCycle);
+    const voucherNote = qInfo.voucherDiscountPct > 0
+      ? ` · ${qInfo.voucherCode} (-${qInfo.voucherDiscountPct}%)`
+      : '';
     cycleSummary.textContent = selectedCycle === 'annual'
-      ? `${formatUsdCompact(qInfo.effectiveMonthlyUsd)}/mo billed ${formatUsdCompact(qInfo.billingUsd)}/yr (20% off)`
-      : `${formatUsdCompact(qInfo.monthlyUsd)}/mo billed monthly`;
+      ? `${formatUsdCompact(qInfo.effectiveMonthlyUsd)}/mo billed ${formatUsdCompact(qInfo.billingUsd)}/yr (20% off${voucherNote})`
+      : `${formatUsdCompact(qInfo.effectiveMonthlyUsd)}/mo billed monthly${voucherNote}`;
+    if (qInfo.voucherDiscountPct > 0) {
+      voucherMsg.textContent = `Applied ${qInfo.voucherCode}: ${qInfo.voucherDiscountPct}% off Paystack checkout (${formatUsdCompact(qInfo.baseBillingUsd)} → ${formatUsdCompact(qInfo.billingUsd)}).`;
+      voucherMsg.style.color = '#059669';
+      voucherClearBtn.hidden = false;
+    } else if (activeCheckoutVoucher?.code) {
+      voucherMsg.textContent = `Voucher ${activeCheckoutVoucher.code} only applies to the ${activeCheckoutVoucher.targetTier} plan.`;
+      voucherMsg.style.color = '#b45309';
+      voucherClearBtn.hidden = false;
+    } else {
+      const bannerOffer = account?.billing?.activePromoBanner;
+      voucherMsg.textContent = bannerOffer?.enabled && bannerOffer.code
+        ? `Seasonal offer active: apply ${bannerOffer.code} for ${bannerOffer.discountPct}% off.`
+        : 'Enter an admin-issued discount voucher before Paystack checkout.';
+      voucherMsg.style.color = 'var(--muted)';
+      voucherClearBtn.hidden = true;
+    }
     if (currSelect) {
       const prevVal = currSelect.value || selectedCurr;
       currSelect.replaceChildren(
@@ -656,6 +751,28 @@ function showUpgradeModal(reqTierOrLevel, featureTitle, description = '') {
       payBtn.textContent = `Pay with Paystack — ${formatPlanCheckoutAmount(reqTier, selectedCurr, selectedCycle)} →`;
     }
   }
+
+  voucherApplyBtn.onclick = async () => {
+    const code = voucherInput.value.trim();
+    if (!code) return;
+    voucherApplyBtn.disabled = true;
+    try {
+      const res = await applyCheckoutVoucherCode(code);
+      if (!res.valid) {
+        voucherMsg.textContent = res.error;
+        voucherMsg.style.color = '#dc2626';
+      } else if (res.isTrialCode) {
+        voucherMsg.textContent = `${res.code} is a plan trial code — redeem it in the Profile Promo Code bar.`;
+        voucherMsg.style.color = '#b45309';
+      } else {
+        voucherInput.value = res.voucher.code;
+        syncCycleUi();
+        renderProfile();
+      }
+    } finally {
+      voucherApplyBtn.disabled = false;
+    }
+  };
 
   function setCycle(nextCycle) {
     selectedCycle = nextCycle === 'annual' ? 'annual' : 'monthly';
@@ -699,7 +816,8 @@ function showUpgradeModal(reqTierOrLevel, featureTitle, description = '') {
   const acts = create('div', '', 'actions');
   if (paystackReady) {
     payBtn = btnWithIcon('crown', `Pay with Paystack — ${formatPlanCheckoutAmount(reqTier, selectedCurr, selectedCycle)} →`, () => {
-      startPaystackCheckout(reqTier.key, payBtn, selectedCurr, selectedCycle);
+      const promoToSend = isVoucherEligibleForTier(reqTier.key) ? activeCheckoutVoucher.code : '';
+      startPaystackCheckout(reqTier.key, payBtn, selectedCurr, selectedCycle, promoToSend);
     });
     acts.append(payBtn);
   } else if (checkoutHref) {
@@ -717,8 +835,8 @@ function showUpgradeModal(reqTierOrLevel, featureTitle, description = '') {
     button('Maybe Later', () => dialog.close(), true)
   );
   syncCycleUi();
-  if (currRow) box.append(badgeRow, descP, card, cycleRow, currRow, acts);
-  else box.append(badgeRow, descP, card, cycleRow, acts);
+  if (currRow) box.append(badgeRow, descP, card, cycleRow, voucherBox, currRow, acts);
+  else box.append(badgeRow, descP, card, cycleRow, voucherBox, acts);
   show(`Upgrade Required: ${featureTitle}`, box);
 }
 
@@ -1861,7 +1979,9 @@ const leadEnrichmentSyncFields = [
   'email', 'emails', 'emailSources', 'emailStatus', 'mxValid', 'mxHost', 'phone', 'phoneSource', 'contactPage',
   'contactFormSource', 'logoUrl', 'ogImage', 'siteImages', 'keyLinks', 'schemaTypes', 'ctaButtons', 'robotsTxtUrl', 'sitemapXmlUrl', 'roleTitle', 'headings', 'signals',
   'blockingScriptUrls', 'serverMeta', 'crawledPages', 'robotsTxtOk', 'sitemapXmlOk', 'brokenLinks', 'brokenAssets',
-  'channelMeta', 'scanned', 'siteTitle', 'metaDescription', 'aboutSummary', 'platform', 'techStack', 'shopifyMeta',
+  'channelMeta', 'discoveredUrl', 'mainWebpage', 'rootDomain', 'pageRelation', 'websiteHierarchy', 'parentHomepageInspected',
+  'isEcommerceSite', 'ecommerceRootAction', 'rootWebsiteCombed', 'rootFooterCombed', 'rootContactCombed',
+  'scanned', 'siteTitle', 'metaDescription', 'aboutSummary', 'platform', 'techStack', 'shopifyMeta',
   'shopifyProducts', 'facebook', 'instagram', 'twitter', 'linkedin', 'youtube', 'tiktok', 'socials', 'auditReport',
   'platformEvidence', 'platformConfidence', 'detectedPlatforms', 'platformsByCategory', 'ecommercePlatform',
   'emailMarketingCrm', 'newsletterPlatform', 'landingPagePlatform', 'detectedLandingPages', 'detectedNewsletterPages',
@@ -1904,7 +2024,8 @@ function mergeCachedLeadEnrichment(serverLead, cachedLead) {
     'email', 'phone', 'emailStatus', 'mxValid', 'mxHost', 'emailSources', 'emails', 'logoUrl', 'ogImage',
     'siteImages', 'keyLinks', 'schemaTypes', 'ctaButtons', 'blockingScriptUrls', 'serverMeta', 'crawledPages', 'robotsTxtUrl', 'sitemapXmlUrl', 'roleTitle', 'headings',
     'scanned', 'robotsTxtOk', 'sitemapXmlOk', 'brokenLinks', 'brokenAssets', 'channelMeta', 'discoveredUrl',
-    'mainWebpage', 'rootDomain', 'pageRelation', 'websiteHierarchy', 'parentHomepageInspected', 'platform',
+    'mainWebpage', 'rootDomain', 'pageRelation', 'websiteHierarchy', 'parentHomepageInspected',
+    'isEcommerceSite', 'ecommerceRootAction', 'rootWebsiteCombed', 'rootFooterCombed', 'rootContactCombed', 'platform',
     'techStack', 'shopifyMeta', 'shopifyProducts', 'contactPage', 'contactFormSource', 'phoneSource', 'aboutSummary',
     'siteTitle', 'metaDescription', 'socials', 'facebook', 'instagram', 'twitter', 'linkedin', 'youtube', 'tiktok',
     'platformEvidence', 'platformConfidence', 'detectedPlatforms', 'platformsByCategory', 'ecommercePlatform',
@@ -2168,6 +2289,11 @@ function applyEnrichmentToItem(item, found) {
   if (found.pageRelation) item.pageRelation = found.pageRelation;
   if (found.websiteHierarchy) item.websiteHierarchy = found.websiteHierarchy;
   if (typeof found.parentHomepageInspected === 'boolean') item.parentHomepageInspected = found.parentHomepageInspected;
+  if (typeof found.isEcommerceSite === 'boolean') item.isEcommerceSite = found.isEcommerceSite;
+  if (found.ecommerceRootAction) item.ecommerceRootAction = found.ecommerceRootAction;
+  if (typeof found.rootWebsiteCombed === 'boolean') item.rootWebsiteCombed = found.rootWebsiteCombed;
+  if (typeof found.rootFooterCombed === 'boolean') item.rootFooterCombed = found.rootFooterCombed;
+  if (typeof found.rootContactCombed === 'boolean') item.rootContactCombed = found.rootContactCombed;
   if (found.platform && found.platform !== 'Custom / Website') {
     item.platform = found.platform;
   }
@@ -4854,12 +4980,13 @@ async function renderAgentStudio() {
     ['active', 'Active (Queued + Running)'],
     ['running', 'Running'],
     ['queued', 'Queued'],
+    ['paused', 'Paused'],
     ['complete', 'Completed'],
     ['failed', 'Failed'],
     ['cancelled', 'Cancelled']
   ];
   function getStatusFilterCounts(runs = []) {
-    const counts = { all: runs.length, active: 0, running: 0, queued: 0, complete: 0, failed: 0, cancelled: 0 };
+    const counts = { all: runs.length, active: 0, running: 0, queued: 0, paused: 0, complete: 0, failed: 0, cancelled: 0 };
     for (const r of runs) {
       const s = String(r?.status || '');
       if (s === 'running' || s === 'queued') counts.active++;
@@ -4883,7 +5010,7 @@ async function renderAgentStudio() {
     const counts = getStatusFilterCounts(runs);
     populateStatusSelect(bulkStatusFilterSelect, runs);
     bulkFilterSummary.textContent = runs.length
-      ? `${counts.running} running · ${counts.queued} queued · ${counts.complete} completed`
+      ? `${counts.running} running · ${counts.queued} queued${counts.paused ? ` · ${counts.paused} paused` : ''} · ${counts.complete} completed`
       : 'No bulk or single investigations yet.';
   }
   const body = create('div', '', 'agent-studio-view');
@@ -6256,6 +6383,7 @@ async function renderAgentStudio() {
           if (i < completed) segState = 'complete';
           else if (i === completed && run.status === 'running') segState = 'running';
           else if (i === completed && run.status === 'queued') segState = 'queued';
+          else if (i === completed && run.status === 'paused') segState = 'paused';
           else if (i === completed && run.status === 'failed') segState = 'failed';
           miniRail.append(create('span', '', `agent-mini-seg is-${segState}`));
         }
@@ -6363,6 +6491,7 @@ async function renderAgentStudio() {
         if (st === 'running') return 'Running';
         if (st === 'retrying') return 'Retrying';
         if (st === 'queued') return 'Queued';
+        if (st === 'paused') return 'Paused';
         if (st === 'failed') return 'Failed';
         if (st === 'cancelled') return 'Cancelled';
         if (st === 'skipped') return 'Skipped';
@@ -6551,32 +6680,42 @@ async function renderAgentStudio() {
       const focusDesc = focusTask ? (info.agents?.[focusTask.agent_key]?.description || '') : '';
 
       // Live summary strip showing what is being done right now
-      const liveStrip = create('div', '', `agent-live-strip is-${runningTask ? 'running' : retryingTask ? 'retrying' : failedTask ? 'failed' : run.status === 'complete' ? 'complete' : isRunActive ? 'queued' : 'idle'}`);
+      const isRunPaused = run.status === 'paused';
+      const isRunCancelled = run.status === 'cancelled';
+      const liveStrip = create('div', '', `agent-live-strip is-${isRunPaused ? 'paused' : runningTask ? 'running' : retryingTask ? 'retrying' : failedTask ? 'failed' : run.status === 'complete' ? 'complete' : isRunActive ? 'queued' : 'idle'}`);
       const liveCopy = create('div', '', 'agent-live-copy');
-      const liveTitleText = runningTask
-        ? `Running step ${tasks.indexOf(runningTask) + 1} of ${totalSteps}: ${focusLabel}`
-        : retryingTask
-          ? `Retry scheduled: ${focusLabel}`
-          : failedTask
-            ? `Stopped at step ${tasks.indexOf(failedTask) + 1}: ${focusLabel}`
-            : run.status === 'complete'
-              ? `All ${totalSteps} investigation steps completed`
-              : run.status === 'queued' && focusTask
-                ? `Queued — next up: ${focusLabel}`
-                : focusTask
-                  ? `Paused before ${focusLabel}`
-                  : 'Waiting to start';
-      const liveSubText = runningTask
-        ? (buildStepFeed(runningTask)[0]?.text || focusDesc || 'Working through this stage now.')
-        : retryingTask
-          ? (retryingTask.available_at && Date.parse(retryingTask.available_at) > Date.now()
-              ? `Next attempt in ${fmtDuration(Date.parse(retryingTask.available_at) - Date.now())}. Click any step below to inspect details.`
-              : 'Ready to retry. Click "Retry" below to run immediately.')
-          : failedTask
-            ? (formatTaskError(failedTask.last_error) || 'Click the failed step to inspect error details and retry.')
-            : run.status === 'complete'
-              ? 'Click any stage below to review collected findings, sources, and step logs.'
-              : 'Click any stage below to inspect what it does and check live progress.';
+      const liveTitleText = isRunPaused
+        ? `Paused — ${focusLabel ? `next step: ${focusLabel}` : 'saved progress preserved'}`
+        : isRunCancelled
+          ? 'Stopped — investigation cancelled'
+          : runningTask
+            ? `Running step ${tasks.indexOf(runningTask) + 1} of ${totalSteps}: ${focusLabel}`
+            : retryingTask
+              ? `Retry scheduled: ${focusLabel}`
+              : failedTask
+                ? `Stopped at step ${tasks.indexOf(failedTask) + 1}: ${focusLabel}`
+                : run.status === 'complete'
+                  ? `All ${totalSteps} investigation steps completed`
+                  : run.status === 'queued' && focusTask
+                    ? `Queued — next up: ${focusLabel}`
+                    : focusTask
+                      ? `Waiting before ${focusLabel}`
+                      : 'Waiting to start';
+      const liveSubText = isRunPaused
+        ? 'Click Resume below to continue from saved checkpoints, or Stop to cancel this run.'
+        : isRunCancelled
+          ? 'Run stopped. Click Retry below if you want to restart from unfinished steps.'
+          : runningTask
+            ? (buildStepFeed(runningTask)[0]?.text || focusDesc || 'Working through this stage now.')
+            : retryingTask
+              ? (retryingTask.available_at && Date.parse(retryingTask.available_at) > Date.now()
+                  ? `Next attempt in ${fmtDuration(Date.parse(retryingTask.available_at) - Date.now())}. Click any step below to inspect details.`
+                  : 'Ready to retry. Click "Retry" below to run immediately.')
+              : failedTask
+                ? (formatTaskError(failedTask.last_error) || 'Click the failed step to inspect error details and retry.')
+                : run.status === 'complete'
+                  ? 'Click any stage below to review collected findings, sources, and step logs.'
+                  : 'Click any stage below to inspect what it does and check live progress.';
       liveCopy.append(
         create('strong', liveTitleText, 'agent-live-title'),
         create('span', liveSubText, 'agent-live-sub')
@@ -6584,13 +6723,15 @@ async function renderAgentStudio() {
       const liveRight = create('div', '', 'agent-live-actions');
       liveRight.append(create('span', `${completedSteps}/${totalSteps} · ${pct}%`, 'agent-live-count'));
       const refreshBtn = btnWithIcon('rotateCcw', 'Refresh', async () => {
-        await refreshRunStep(run.id);
+        refreshBtn.disabled = true;
+        try { await refreshRunStep(run.id); }
+        finally { refreshBtn.disabled = false; }
       }, `btn-soft agent-live-refresh${runRefreshInFlight ? ' is-spinning' : ''}`, 13);
       refreshBtn.type = 'button';
       refreshBtn.setAttribute('aria-label', 'Refresh investigation progress');
       liveRight.append(refreshBtn);
       liveStrip.append(liveCopy, liveRight);
-      if (runningTask || run.status === 'queued' || retryingTask) {
+      if ((runningTask || run.status === 'queued' || retryingTask) && !isRunPaused && !isRunCancelled) {
         const scanTrack = create('div', '', 'agent-live-scan');
         scanTrack.setAttribute('aria-hidden', 'true');
         scanTrack.append(create('span', '', 'agent-live-scan-bar'));
@@ -6765,7 +6906,10 @@ async function renderAgentStudio() {
         foot.append(create('span', metaParts.join(' · ') || 'Not started yet', 'agent-task-meta'));
         const updateStepBtn = button('Update status', async ev => {
           ev.stopPropagation();
-          await refreshRunStep(run.id, taskKey);
+          const b = ev.currentTarget;
+          if (b) b.disabled = true;
+          try { await refreshRunStep(run.id, taskKey); }
+          finally { if (b) b.disabled = false; }
         }, 'agent-task-update-btn');
         updateStepBtn.type = 'button';
         foot.append(updateStepBtn);
@@ -7059,7 +7203,8 @@ async function renderAgentStudio() {
       let performSendEmail = null;
       const isDraftSent = draftRow?.status === 'sent';
       if (run.status !== 'complete' && run.status !== 'cancelled') {
-        const continueBtn = btnWithIcon('play', completedSteps > 0 ? 'Continue' : 'Start / Continue', async ev => {
+        const continueLabel = run.status === 'paused' ? 'Resume' : (completedSteps > 0 ? 'Continue' : 'Start / Continue');
+        const continueBtn = btnWithIcon('play', continueLabel, async ev => {
           const btn = ev.currentTarget;
           if (btn) btn.disabled = true;
           try {
@@ -7076,7 +7221,7 @@ async function renderAgentStudio() {
                       ? 'Investigation resumed and queued to continue from where it stopped.'
                       : res.outcome === 'continued'
                         ? 'Investigation queued from its saved progress.'
-                      : `Resumed · outcome: ${res.outcome}.`;
+                        : `Resumed · outcome: ${res.outcome}.`;
             await load();
           } catch (error) {
             status.textContent = error.message;
@@ -7088,34 +7233,55 @@ async function renderAgentStudio() {
         continueBtn.type = 'button';
         acts.append(continueBtn);
       }
-      if (hasRetryingTask || hasFailedTask || run.status === 'failed' || run.status === 'cancelled') {
-        const retryBtn = btnWithIcon('rotateCcw', 'Retry', async ev => {
+      if (run.status === 'queued' || run.status === 'running') {
+        const pauseBtn = button('Pause', async ev => {
           const btn = ev.currentTarget;
           if (btn) btn.disabled = true;
           try {
-            const retryPayload = (hasFailedTask || run.status === 'failed' || run.status === 'cancelled')
-              ? { action: 'retry_failed', runNow: true }
-              : { action: 'retry_now', forceRetry: true };
-            const res = await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, retryPayload);
-            status.textContent = res.outcome === 'completed'
-              ? `${res.task?.task_key || 'Step'} completed on retry.`
-              : res.outcome === 'complete'
-                ? 'Investigation marked complete.'
-                : res.outcome === 'retrying'
-                  ? `${res.task?.task_key || 'Step'} failed again and is scheduled to retry.`
-                  : res.outcome === 'queued'
-                    ? 'Failed step reset and queued for retry.'
-                    : `Retry outcome: ${res.outcome}.`;
+            await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'pause' });
+            status.textContent = 'Investigation paused — saved progress preserved.';
+            report('Investigation paused.');
             await load();
           } catch (error) {
             status.textContent = error.message;
-            report(error.message || 'Could not retry investigation step.', true);
-          } finally {
+            report(error.message || 'Could not pause investigation.', true);
             if (btn) btn.disabled = false;
           }
-        }, 'btn-soft agent-retry-btn', 14);
-        retryBtn.type = 'button';
-        acts.append(retryBtn);
+        }, 'btn-soft agent-pause-btn');
+        pauseBtn.type = 'button';
+        acts.append(pauseBtn);
+      }
+      if (hasRetryingTask || hasFailedTask || run.status === 'failed' || run.status === 'cancelled' || run.status === 'paused') {
+        const canRetry = hasRetryingTask || hasFailedTask || run.status === 'failed' || run.status === 'cancelled';
+        if (canRetry) {
+          const retryBtn = btnWithIcon('rotateCcw', 'Retry', async ev => {
+            const btn = ev.currentTarget;
+            if (btn) btn.disabled = true;
+            try {
+              const retryPayload = (hasFailedTask || run.status === 'failed' || run.status === 'cancelled')
+                ? { action: 'retry_failed', runNow: true }
+                : { action: 'retry_now', forceRetry: true };
+              const res = await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, retryPayload);
+              status.textContent = res.outcome === 'completed'
+                ? `${res.task?.task_key || 'Step'} completed on retry.`
+                : res.outcome === 'complete'
+                  ? 'Investigation marked complete.'
+                  : res.outcome === 'retrying'
+                    ? `${res.task?.task_key || 'Step'} failed again and is scheduled to retry.`
+                    : res.outcome === 'queued'
+                      ? 'Failed step reset and queued for retry.'
+                      : `Retry outcome: ${res.outcome}.`;
+              await load();
+            } catch (error) {
+              status.textContent = error.message;
+              report(error.message || 'Could not retry investigation step.', true);
+            } finally {
+              if (btn) btn.disabled = false;
+            }
+          }, 'btn-soft agent-retry-btn', 14);
+          retryBtn.type = 'button';
+          acts.append(retryBtn);
+        }
       }
       if (!isDraftSent && (draftRow || matchedLead)) {
         const manualSendBtn = btnWithIcon('send', 'Send email manually', async ev => {
@@ -7132,25 +7298,25 @@ async function renderAgentStudio() {
         manualSendBtn.type = 'button';
         acts.append(manualSendBtn);
       }
-      if (run.status === 'queued' || run.status === 'running') {
-        const cancelBtn = button('Cancel run', async ev => {
+      if (run.status === 'queued' || run.status === 'running' || run.status === 'paused') {
+        const stopBtn = button('Stop', async ev => {
           const btn = ev.currentTarget;
           if (btn) btn.disabled = true;
-          try { await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'cancel' }); await load(); }
-          catch (error) { status.textContent = error.message; if (btn) btn.disabled = false; }
-        }, true);
-        cancelBtn.type = 'button';
-        acts.append(cancelBtn);
+          try {
+            await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, { action: 'stop' });
+            status.textContent = 'Investigation stopped.';
+            report('Investigation stopped.');
+            await load();
+          } catch (error) {
+            status.textContent = error.message;
+            report(error.message || 'Could not stop investigation.', true);
+            if (btn) btn.disabled = false;
+          }
+        }, 'danger agent-stop-btn');
+        stopBtn.type = 'button';
+        acts.append(stopBtn);
       }
       processPanel.append(taskList);
-      if (draftRow?.status !== 'sent' && draftRow) {
-        acts.append(button('Send email manually', () => {
-          studioDetailTab = 'email';
-          syncDetailTabs();
-          const sendButton = tabPanels.email?.querySelector('.agent-send-primary');
-          sendButton?.focus();
-        }, 'btn-soft'));
-      }
       if (acts.childNodes.length) processPanel.append(acts);
 
       // Results & Dossier Panel
@@ -7374,6 +7540,7 @@ async function renderAgentStudio() {
       await maybeAutoSendRun({ run, tasks, dossier, draftRow, matchedLead });
     } catch (error) {
       status.textContent = error.message;
+      report(error.message || 'Could not load investigation details.', true);
     }
   }
 
@@ -7937,7 +8104,8 @@ function saveDiscoverySession() {
     formState: {
       industry: $('#industry-input')?.value || '',
       city: $('#city-input')?.value || '',
-      rankMode: $('#rank-mode')?.value || 'all'
+      rankMode: $('#rank-mode')?.value || 'all',
+      ecommerceRootMode: $('#ecommerce-root-mode')?.value || 'root_only'
     },
     updatedAt: Date.now()
   };
@@ -8025,6 +8193,10 @@ function restoreDiscoverySession(userId) {
     if (fs.rankMode && $('#rank-mode')) {
       const hasOpt = [...$('#rank-mode').options].some(o => o.value === fs.rankMode && !o.hidden);
       $('#rank-mode').value = hasOpt ? fs.rankMode : 'all';
+    }
+    if (fs.ecommerceRootMode && $('#ecommerce-root-mode')) {
+      const hasEcomOpt = [...$('#ecommerce-root-mode').options].some(o => o.value === fs.ecommerceRootMode);
+      $('#ecommerce-root-mode').value = hasEcomOpt ? fs.ecommerceRootMode : 'root_only';
     }
     if (parsed.resultsFilter !== undefined && $('#results-filter')) $('#results-filter').value = parsed.resultsFilter;
     resultsQuickTagFilter = typeof parsed.resultsQuickTagFilter === 'string' ? parsed.resultsQuickTagFilter : '';
@@ -8124,6 +8296,13 @@ function buildDomainResolutionTrail(item, { mode = 'compact' } = {}) {
     const bar = create('section', '', 'dossier-domain-trail');
     const left = create('div', '', 'dossier-domain-trail-left');
     left.append(create('span', 'Domain Trail', 'dossier-domain-trail-label'), badge, trail);
+    if (item?.isEcommerceSite) {
+      left.append(create('span', 'E-commerce Root Site', 'pill neutral'));
+    }
+    if (item?.rootFooterCombed || item?.rootContactCombed) {
+      const combParts = [item.rootFooterCombed ? 'Footer' : '', item.rootContactCombed ? 'Contact page' : ''].filter(Boolean).join(' & ');
+      left.append(create('span', `${combParts} combed`, 'pill'));
+    }
     bar.append(left);
     if (standaloneUrl && norm(standaloneUrl) !== norm(rootUrl)) {
       const target = website(standaloneUrl, `Own site traced: ${standaloneUrl.replace(/^https?:\/\/(?:www\.)?/i, '')} ↗`);
@@ -8235,6 +8414,8 @@ function renderResults() {
       if (primaryType) badges.append(create('span', primaryType.replace(/_/g, ' '), 'pill neutral'));
     }
     if (item.searchRank) badges.append(create('span', `Rank #${item.searchRank}`, item.searchRank >= 21 ? 'pill wait' : 'pill neutral'));
+    if (item.isEcommerceSite) badges.append(create('span', 'E-commerce Root', 'pill neutral'));
+    if (item.rootFooterCombed || item.rootContactCombed) badges.append(create('span', 'Footer/Contact Combed', 'pill'));
     if (item.redditMeta?.intentType) badges.append(create('span', item.redditMeta.intentType, 'pill'));
     if (item.discoveryProvider) badges.append(create('span', item.discoveryProvider, 'pill neutral'));
     tdInd.append(badges);
@@ -12890,25 +13071,86 @@ function renderProfile() {
   );
   pHead.append(pHeadCopy, create('span', `Current: ${activeTier.displayLabel} (${activeTier.price})`, 'pill'));
 
+  let profileSeasonalBanner = null;
+  const bannerCfg = account?.billing?.activePromoBanner;
+  const bannerDismissKey = bannerCfg?.code ? `jh_dismissed_promo_${bannerCfg.code}` : '';
+  let bannerDismissed = false;
+  if (bannerDismissKey) {
+    try { bannerDismissed = localStorage.getItem(bannerDismissKey) === '1'; } catch {}
+  }
+  if (bannerCfg?.enabled && bannerCfg?.code && !bannerDismissed) {
+    profileSeasonalBanner = create('div', '', 'promo-banner-app');
+    const bCopy = create('div', '', 'promo-banner-app-copy');
+    bCopy.append(
+      create('span', bannerCfg.badgeText || 'Seasonal Offer', 'pill'),
+      create('strong', bannerCfg.headline || `${bannerCfg.discountPct}% off upgrade`),
+      create('span', bannerCfg.code, 'promo-banner-app-code')
+    );
+    const bActs = create('div', '', 'actions');
+    const isApplied = activeCheckoutVoucher && activeCheckoutVoucher.code === bannerCfg.code;
+    const applyBannerBtn = button(
+      isApplied ? `Applied (${activeCheckoutVoucher.discountPct}% Off)` : `Apply ${bannerCfg.discountPct}% Off`,
+      async () => {
+        const res = await applyCheckoutVoucherCode(bannerCfg.code);
+        if (res.valid && !res.isTrialCode) {
+          report(`Voucher ${res.voucher.code} applied (${res.voucher.discountPct}% off Paystack checkout)!`);
+          renderProfile();
+        }
+      },
+      isApplied ? 'btn-soft' : ''
+    );
+    if (isApplied) applyBannerBtn.disabled = true;
+    const dismissBannerBtn = button('Dismiss', () => {
+      if (bannerDismissKey) {
+        try { localStorage.setItem(bannerDismissKey, '1'); } catch {}
+      }
+      renderProfile();
+    }, 'btn-soft');
+    bActs.append(applyBannerBtn, dismissBannerBtn);
+    profileSeasonalBanner.append(bCopy, bActs);
+  }
+
   const promoBar = create('div', '', 'promo-redeem-bar');
   const promoCopy = create('div');
   promoCopy.append(
-    create('strong', 'Have a Promo or VIP Trial Code?'),
-    create('div', 'Redeem partner or trial codes (e.g. LAUNCH7) to unlock upgraded quotas immediately.', 'small')
+    create('strong', 'Have a Promo or Discount Voucher Code?'),
+    create(
+      'div',
+      activeCheckoutVoucher
+        ? `Active Paystack voucher: ${activeCheckoutVoucher.code} (${activeCheckoutVoucher.discountPct}% off ${activeCheckoutVoucher.targetTier === 'all' ? 'all plans' : activeCheckoutVoucher.targetTier}).`
+        : 'Apply a discount voucher before Paystack checkout, or redeem a VIP trial code immediately.',
+      'small'
+    )
   );
   const promoForm = create('form', '', 'promo-redeem-form');
   const promoInput = create('input');
   promoInput.placeholder = 'Enter code…';
   promoInput.maxLength = 24;
-  const promoBtn = btnWithIcon('sparkles', 'Redeem Code', null, 'btn-soft', 14);
+  if (activeCheckoutVoucher?.code) promoInput.value = activeCheckoutVoucher.code;
+  const promoBtn = btnWithIcon('sparkles', 'Apply / Redeem', null, 'btn-soft', 14);
   promoBtn.type = 'submit';
   promoForm.append(promoInput, promoBtn);
+  if (activeCheckoutVoucher) {
+    const removeVoucherBtn = button('Remove', () => {
+      clearCheckoutVoucher();
+      renderProfile();
+      report('Discount voucher removed.');
+    }, 'btn-soft');
+    removeVoucherBtn.type = 'button';
+    promoForm.append(removeVoucherBtn);
+  }
   promoForm.onsubmit = async e => {
     e.preventDefault();
     const code = promoInput.value.trim();
     if (!code) return;
     promoBtn.disabled = true;
     try {
+      const checkRes = await applyCheckoutVoucherCode(code);
+      if (checkRes.valid && !checkRes.isTrialCode) {
+        renderProfile();
+        report(`Discount voucher ${checkRes.voucher.code} applied: ${checkRes.voucher.discountPct}% off at Paystack checkout!`);
+        return;
+      }
       const res = await api('/api/billing/redeem', { code });
       if (res.user) {
         currentUser = res.user;
@@ -13006,7 +13248,8 @@ function renderProfile() {
     tc.append(statBox, feats, ctaWrap);
     cardsGrid.append(tc);
   }
-  plansSection.append(pHead, promoBar, cycleBar, cardsGrid);
+  if (profileSeasonalBanner) plansSection.append(pHead, profileSeasonalBanner, promoBar, cycleBar, cardsGrid);
+  else plansSection.append(pHead, promoBar, cycleBar, cardsGrid);
 
   const personaSection = buildPersonaAndAddedToolsCard(() => renderProfile());
   container.replaceChildren(hero, kpiGrid, personaSection, infoGrid, midGrid, plansSection);
@@ -15170,6 +15413,7 @@ $('#search').onsubmit = async event => {
   const submit = form.querySelector('#search-submit-btn') || form.querySelector('button[type="submit"]');
   const formData = new FormData(form);
   const chosenMode = String(formData.get('rankMode') || 'all');
+  const ecommerceRootMode = String(formData.get('ecommerceRootMode') || $('#ecommerce-root-mode')?.value || 'root_only');
   const industryVal = String(formData.get('industry') || '').trim();
   const nonStopEnabled = $('#nonstop-toggle') ? Boolean($('#nonstop-toggle').checked) : true;
 
@@ -15228,6 +15472,7 @@ $('#search').onsubmit = async event => {
           state: stateOrCityVal,
           city: cityVal,
           rankMode: chosenMode,
+          ecommerceRootMode,
           sourceType: 'all',
           nonStop: nonStopEnabled,
           stage: currentStage,
@@ -16640,6 +16885,17 @@ const rawInitialCycle = (initialUrlParams.get('cycle') || '').trim().toLowerCase
 if (rawInitialCycle === 'annual' || rawInitialCycle === 'monthly') {
   preferredBillingCycle = rawInitialCycle;
 }
+const rawInitialPromo = (initialUrlParams.get('promo') || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+if (rawInitialPromo) {
+  try { sessionStorage.setItem('jobhunta.pendingPromoCode', rawInitialPromo); } catch {}
+}
+let pendingPromoCode = rawInitialPromo || (() => {
+  try {
+    return (sessionStorage.getItem('jobhunta.pendingPromoCode') || localStorage.getItem(CHECKOUT_VOUCHER_KEY) || '').trim().toUpperCase();
+  } catch {
+    return '';
+  }
+})();
 
 async function showPaystackVerificationModal(ref) {
   const wrap = create('div', '', 'paystack-verify-modal stack');
@@ -16838,6 +17094,14 @@ async function showPaystackVerificationModal(ref) {
 
 async function handlePostAuthBillingFlows() {
   if (!currentUser) return;
+  if (pendingPromoCode) {
+    const code = pendingPromoCode;
+    pendingPromoCode = '';
+    const vRes = await applyCheckoutVoucherCode(code);
+    if (vRes.valid && !vRes.isTrialCode) {
+      renderProfile();
+    }
+  }
   if (pendingPaystackRef) {
     const ref = pendingPaystackRef;
     pendingPaystackRef = '';
@@ -16856,6 +17120,7 @@ async function handlePostAuthBillingFlows() {
     const cleaned = new URLSearchParams(location.search);
     cleaned.delete('plan');
     cleaned.delete('cycle');
+    cleaned.delete('promo');
     const qs = cleaned.toString();
     history.replaceState(null, '', location.pathname + (qs ? `?${qs}` : '') + '#profile');
     location.hash = '#profile';
