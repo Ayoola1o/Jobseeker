@@ -1670,12 +1670,25 @@ const leadEnrichmentSyncFields = [
 async function persistLeadEnrichment(items = []) {
   const updates = items.filter(item => item?.id && leads.includes(item)).map(item => ({
     id: String(item.id),
+    lead: {
+      id: String(item.id), name: item.name || '', industry: item.industry || '', city: item.city || '',
+      address: item.address || '', email: item.email || '', phone: item.phone || '', website: item.website || '',
+      source: item.source || '', platform: item.platform || '', rating: item.rating || '',
+      openHours: item.openHours || '', searchRank: item.searchRank ?? null, classification: item.classification || '',
+      due: item.due || '', about: item.about || '', folder: item.folder || '', savedAt: item.savedAt || Date.now(),
+      notes: typeof item.notes === 'string' ? item.notes.slice(0, 10000) : '',
+      threads: Array.isArray(item.threads) ? item.threads.slice(0, 100) : []
+    },
     enrichment: Object.fromEntries(leadEnrichmentSyncFields
       .filter(key => item[key] !== undefined)
       .map(key => [key, item[key]]))
   })).filter(item => Object.keys(item.enrichment).length);
   for (let index = 0; index < updates.length; index += 5) {
-    await api('/api/leads/enrichment', { leads: updates.slice(index, index + 5) });
+    const batch = updates.slice(index, index + 5);
+    const result = await api('/api/leads/enrichment', { leads: batch });
+    if (Number(result.updated) !== batch.length) {
+      throw new Error(`Supabase saved ${Number(result.updated) || 0} of ${batch.length} enriched businesses. Please retry the remaining leads.`);
+    }
   }
   return updates.length;
 }

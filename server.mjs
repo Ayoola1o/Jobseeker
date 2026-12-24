@@ -519,6 +519,32 @@ function cleanLeadEnrichmentPatch(raw = {}) {
   return patch;
 }
 
+function cleanEnrichmentLeadSeed(raw = {}, id = '') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || String(raw.id || '') !== id) return null;
+  return {
+    id,
+    name: String(raw.name || 'Unnamed Business').slice(0, 240),
+    industry: String(raw.industry || '').slice(0, 160),
+    city: String(raw.city || '').slice(0, 160),
+    address: String(raw.address || '').slice(0, 500),
+    email: String(raw.email || '').slice(0, 320),
+    phone: String(raw.phone || '').slice(0, 100),
+    website: String(raw.website || '').slice(0, 2000),
+    source: String(raw.source || '').slice(0, 2000),
+    platform: String(raw.platform || '').slice(0, 160),
+    rating: String(raw.rating || '').slice(0, 80),
+    openHours: String(raw.openHours || '').slice(0, 500),
+    searchRank: Number.isFinite(Number(raw.searchRank)) ? Number(raw.searchRank) : null,
+    classification: String(raw.classification || '').slice(0, 80),
+    due: String(raw.due || '').slice(0, 80),
+    about: String(raw.about || '').slice(0, 5000),
+    folder: String(raw.folder || '').slice(0, 160),
+    savedAt: Number(raw.savedAt) || Date.now(),
+    notes: String(raw.notes || '').slice(0, 10000),
+    threads: Array.isArray(raw.threads) ? raw.threads.slice(0, 100) : []
+  };
+}
+
 function supabaseRowToLead(row, userId = 'default') {
   const cleanId = stripUserPrefix(userId, row.id);
   return {
@@ -10298,7 +10324,8 @@ export async function handleRequest(req, res) {
       const updates = payload.leads.slice(0, 40).flatMap(item => {
         const id = String(item?.id || '').trim().slice(0, 180);
         const patch = cleanLeadEnrichmentPatch(item?.enrichment);
-        return /^[A-Za-z0-9:_-]+$/.test(id) && Object.keys(patch).length ? [{ id, patch }] : [];
+        const lead = cleanEnrichmentLeadSeed(item?.lead, id);
+        return /^[A-Za-z0-9:_-]+$/.test(id) && Object.keys(patch).length ? [{ id, patch, lead }] : [];
       });
       if (!updates.length) return json({ ok: true, updated: 0 });
 
@@ -10319,7 +10346,7 @@ export async function handleRequest(req, res) {
         const currentRows = await currentResponse.json();
         const byId = new Map(currentRows.map(row => [stripUserPrefix(session.userId, row.id), supabaseRowToLead(row, session.userId)]));
         for (const item of updates) {
-          const existing = byId.get(item.id) || workspace.leads.find(lead => String(lead.id) === item.id);
+          const existing = byId.get(item.id) || workspace.leads.find(lead => String(lead.id) === item.id) || item.lead;
           if (!existing) continue;
           const merged = { ...existing, ...item.patch };
           if (Array.isArray(item.patch.emails)) merged.emails = [...new Set([...(existing.emails || []), ...item.patch.emails])];
@@ -10343,12 +10370,13 @@ export async function handleRequest(req, res) {
       } else {
         for (const item of updates) {
           const index = workspace.leads.findIndex(lead => String(lead.id) === item.id);
-          if (index < 0) continue;
-          const existing = workspace.leads[index];
+          const existing = index < 0 ? item.lead : workspace.leads[index];
+          if (!existing) continue;
           const merged = { ...existing, ...item.patch };
           if (Array.isArray(item.patch.emails)) merged.emails = [...new Set([...(existing.emails || []), ...item.patch.emails])];
           if (item.patch.emailSources && typeof item.patch.emailSources === 'object') merged.emailSources = { ...(existing.emailSources || {}), ...item.patch.emailSources };
-          workspace.leads[index] = merged;
+          if (index < 0) workspace.leads.unshift(merged);
+          else workspace.leads[index] = merged;
           persistedRows.push(merged);
         }
         if (persistedRows.length) await saveStore(session.userId, []);
