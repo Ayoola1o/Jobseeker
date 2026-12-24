@@ -2931,6 +2931,8 @@ function exchange(params) {
 }
 
 const bearerMailboxCache = new Map();
+const agentMetricsCache = new Map();
+const agentMetricsInFlight = new Map();
 
 function extractBearerToken(req) {
   const headerVal = String(req?.headers?.authorization || '');
@@ -10670,69 +10672,91 @@ export async function handleRequest(req, res) {
       if (!account || getUserAdminMeta(session.userId, account.email).status === 'suspended') {
         fail(403, 'Agent Studio is unavailable for this account.');
       }
-      if (supabaseConfigured) await loadFromSupabase(session.userId);
-      const workspace = getWorkspace(session.userId);
-      const owner = { user_id: `eq.${session.userId}` };
-      const [runs, tasks, activity, messages, drafts] = await Promise.all([
-        discoveryRows('agent_runs', { ...owner, order: 'created_at.desc', limit: '200' }),
-        discoveryRows('agent_tasks', { ...owner, order: 'updated_at.desc', limit: '1000' }),
-        discoveryRows('agent_activity', { ...owner, order: 'created_at.desc', limit: '120' }),
-        discoveryRows('agent_messages', { ...owner, order: 'created_at.desc', limit: '120' }),
-        discoveryRows('outreach_drafts', { ...owner, order: 'updated_at.desc', limit: '200' })
-      ]);
-      const metrics = computeAgentStudioMetrics({
-        runs,
-        tasks,
-        activity,
-        messages,
-        drafts,
-        leads: workspace.leads || [],
-        agentRegistry: AGENT_REGISTRY
-      });
-      const agentConfig = normalizeAgentConfig(workspace.settings?.agentConfig);
-      const tz = normalizeResearchConfig(workspace.settings?.researchConfig).timeZone;
-      const today = localDateInZone(tz);
-      const runsToday = runs.filter(item => item.started_at && localDateInZone(tz, Date.parse(item.started_at)) === today).length;
-      const tasksByRunId = {};
-      const recentIds = new Set(metrics.runSummaries.slice(0, 20).map(r => r.id));
-      for (const t of tasks) {
-        if (!recentIds.has(t.run_id)) continue;
-        if (!tasksByRunId[t.run_id]) tasksByRunId[t.run_id] = [];
-        tasksByRunId[t.run_id].push({
-          id: t.id,
-          task_key: t.task_key,
-          agent_key: t.agent_key,
-          sequence: t.sequence,
-          status: t.status,
-          attempts: t.attempts,
-          max_attempts: t.max_attempts,
-          dependencies: Array.isArray(t.dependencies) ? t.dependencies : [],
-          available_at: t.available_at || null,
-          lease_until: t.lease_until || null,
-          last_error: t.last_error || '',
-          created_at: t.created_at || null,
-          updated_at: t.updated_at || null,
-          completed_at: t.completed_at || null
+      const cacheKey = session.userId;
+      const nowMs = Date.now();
+      const cached = agentMetricsCache.get(cacheKey);
+      if (cached && cached.expiresAt > nowMs) {
+        return json(cached.payload);
+      }
+      let pending = agentMetricsInFlight.get(cacheKey);
+      if (!pending) {
+        pending = (async () => {
+          if (supabaseConfigured) await loadFromSupabase(cacheKey);
+          const workspace = getWorkspace(cacheKey);
+          const owner = { user_id: `eq.${cacheKey}` };
+          const [runs, tasks, activity, messages, drafts] = await Promise.all([
+            discoveryRows('agent_runs', { ...owner, order: 'created_at.desc', limit: '200' }),
+            discoveryRows('agent_tasks', { ...owner, order: 'updated_at.desc', limit: '1000' }),
+            discoveryRows('agent_activity', { ...owner, order: 'created_at.desc', limit: '120' }),
+            discoveryRows('agent_messages', { ...owner, order: 'created_at.desc', limit: '120' }),
+            discoveryRows('outreach_drafts', { ...owner, order: 'updated_at.desc', limit: '200' })
+          ]);
+          const metrics = computeAgentStudioMetrics({
+            runs,
+            tasks,
+            activity,
+            messages,
+            drafts,
+            leads: workspace.leads || [],
+            agentRegistry: AGENT_REGISTRY
+          });
+          const agentConfig = normalizeAgentConfig(workspace.settings?.agentConfig);
+          const tz = normalizeResearchConfig(workspace.settings?.researchConfig).timeZone;
+          const today = localDateInZone(tz);
+          const runsToday = runs.filter(item => item.started_at && localDateInZone(tz, Date.parse(item.started_at)) === today).length;
+          const tasksByRunId = {};
+          const recentIds = new Set(metrics.runSummaries.slice(0, 20).map(r => r.id));
+          for (const t of tasks) {
+            if (!recentIds.has(t.run_id)) continue;
+            if (!tasksByRunId[t.run_id]) tasksByRunId[t.run_id] = [];
+            tasksByRunId[t.run_id].push({
+              id: t.id,
+              task_key: t.task_key,
+              agent_key: t.agent_key,
+              sequence: t.sequence,
+              status: t.status,
+              attempts: t.attempts,
+              max_attempts: t.max_attempts,
+              dependencies: Array.isArray(t.dependencies) ? t.dependencies : [],
+              available_at: t.available_at || null,
+              lease_until: t.lease_until || null,
+              last_error: t.last_error || '',
+              created_at: t.created_at || null,
+              updated_at: t.updated_at || null,
+              completed_at: t.completed_at || null
+            });
+          }
+          for (const list of Object.values(tasksByRunId)) {
+            list.sort((a, b) => (Number(a.sequence) || 0) - (Number(b.sequence) || 0));
+          }
+          const payload = {
+            ...metrics,
+            tasksByRunId,
+            runtimeChecks: {
+              geminiConfigured: resolveGeminiApiKey().configured,
+              supabaseConfigured: Boolean(supabaseConfigured),
+              cronConfigured: Boolean(process.env.CRON_SECRET?.trim()),
+              tavilyConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
+              offerConfigured: Boolean(workspace.settings?.senderService?.trim()),
+              gmailConnected: Boolean(session.mailbox),
+              pauseNewRuns: Boolean(agentConfig.pauseNewRuns),
+              dailyRunLimit: agentConfig.dailyRunLimit,
+              runsToday
+            }
+          };
+          agentMetricsCache.set(cacheKey, { payload, expiresAt: Date.now() + 3000 });
+          if (agentMetricsCache.size > 200) {
+            const oldestKey = agentMetricsCache.keys().next().value;
+            agentMetricsCache.delete(oldestKey);
+          }
+          return payload;
+        })().finally(() => {
+          agentMetricsInFlight.delete(cacheKey);
         });
+        agentMetricsInFlight.set(cacheKey, pending);
       }
-      for (const list of Object.values(tasksByRunId)) {
-        list.sort((a, b) => (Number(a.sequence) || 0) - (Number(b.sequence) || 0));
-      }
-      return json({
-        ...metrics,
-        tasksByRunId,
-        runtimeChecks: {
-          geminiConfigured: resolveGeminiApiKey().configured,
-          supabaseConfigured: Boolean(supabaseConfigured),
-          cronConfigured: Boolean(process.env.CRON_SECRET?.trim()),
-          tavilyConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
-          offerConfigured: Boolean(workspace.settings?.senderService?.trim()),
-          gmailConnected: Boolean(session.mailbox),
-          pauseNewRuns: Boolean(agentConfig.pauseNewRuns),
-          dailyRunLimit: agentConfig.dailyRunLimit,
-          runsToday
-        }
-      });
+      const payload = await pending;
+      return json(payload);
     }
     if ((req.method === 'GET' || req.method === 'POST') && path === '/api/settings/gemini-validate') {
       if (!session.userId) fail(401, 'Sign in to check Gemini API status.');

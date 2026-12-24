@@ -114,8 +114,9 @@ test('orchestrator retries failures with backoff and stops after the configured 
   let calls = 0;
   const retry = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, registry: { flaky: async () => { calls++; throw new Error('Transient failure'); } } });
   assert.equal(retry.outcome, 'retrying');
-  assert.equal(repo.tasks[0].available_at, new Date(now + 120_000).toISOString());
-  now += 120_000;
+  const retryAt = Date.parse(repo.tasks[0].available_at);
+  assert.ok(retryAt >= now + 96_000 && retryAt <= now + 144_000, `expected jittered backoff in [96s, 144s], got ${retryAt - now}ms`);
+  now = retryAt;
   repo.tasks[0].max_attempts = 2;
   const fail = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, registry: { flaky: async () => { calls++; throw new Error('Still failing'); } } });
   assert.equal(fail.outcome, 'failed');

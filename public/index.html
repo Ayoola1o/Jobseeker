@@ -481,30 +481,48 @@
           <p>How freelancers, studios, and small sales teams use Job Hunta Ai to turn research into real replies.</p>
         </div>
 
-        <div class="testimonials-grid">
-          <article class="testimonial-card">
-            <blockquote>“We used to spend half a Monday copying Shopify leads and checking websites in separate tabs. Now Agent Studio packages the research notes and drafts straight into our Gmail workflow, cutting our weekly prep time by about 6 hours.”</blockquote>
-            <div class="testimonial-author">
-              <strong>Tunde Okafor</strong>
-              <span>Founder, Northgate Web Studio</span>
-            </div>
-          </article>
+        <div class="testimonials-carousel" id="testimonials-carousel" role="region" aria-roledescription="carousel" aria-label="Customer testimonials">
+          <div class="testimonials-viewport">
+            <div class="testimonials-grid" id="testimonials-track">
+              <article class="testimonial-card">
+                <blockquote>“We used to spend half a Monday copying Shopify leads and checking websites in separate tabs. Now Agent Studio packages the research notes and drafts straight into our Gmail workflow, cutting our weekly prep time by about 6 hours.”</blockquote>
+                <div class="testimonial-author">
+                  <strong>Tunde Okafor</strong>
+                  <span>Founder, Northgate Web Studio</span>
+                </div>
+              </article>
 
-          <article class="testimonial-card">
-            <blockquote>“Having custom tags, a full chronological timeline, and reply syncing inside one lead dossier stopped follow-ups from slipping through the cracks. Our team tracks every conversation from first email to reply without juggling spreadsheets.”</blockquote>
-            <div class="testimonial-author">
-              <strong>Hannah Lindqvist</strong>
-              <span>Outbound Lead, Brightline Commerce</span>
-            </div>
-          </article>
+              <article class="testimonial-card">
+                <blockquote>“Having custom tags, a full chronological timeline, and reply syncing inside one lead dossier stopped follow-ups from slipping through the cracks. Our team tracks every conversation from first email to reply without juggling spreadsheets.”</blockquote>
+                <div class="testimonial-author">
+                  <strong>Hannah Lindqvist</strong>
+                  <span>Outbound Lead, Brightline Commerce</span>
+                </div>
+              </article>
 
-          <article class="testimonial-card">
-            <blockquote>“What won me over was transparency—every draft shows my real name and business name, Gmail tokens aren't stored in local storage, and I can export complete investigation logs and emails as CSV anytime.”</blockquote>
-            <div class="testimonial-author">
-              <strong>David Alvarez</strong>
-              <span>SEO Consultant, Alvarez Digital</span>
+              <article class="testimonial-card">
+                <blockquote>“What won me over was transparency—every draft shows my real name and business name, Gmail tokens aren't stored in local storage, and I can export complete investigation logs and emails as CSV anytime.”</blockquote>
+                <div class="testimonial-author">
+                  <strong>David Alvarez</strong>
+                  <span>SEO Consultant, Alvarez Digital</span>
+                </div>
+              </article>
             </div>
-          </article>
+          </div>
+
+          <div class="testimonials-controls" aria-label="Testimonial carousel controls">
+            <button type="button" class="testimonials-nav-btn" id="testimonials-prev" aria-label="Previous testimonial">
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+            </button>
+            <div class="testimonials-dots" id="testimonials-dots" role="tablist" aria-label="Choose testimonial slide">
+              <button type="button" class="testimonials-dot is-active" data-slide-index="0" role="tab" aria-selected="true" aria-current="true" aria-label="Slide 1 of 3"></button>
+              <button type="button" class="testimonials-dot" data-slide-index="1" role="tab" aria-selected="false" aria-label="Slide 2 of 3"></button>
+              <button type="button" class="testimonials-dot" data-slide-index="2" role="tab" aria-selected="false" aria-label="Slide 3 of 3"></button>
+            </div>
+            <button type="button" class="testimonials-nav-btn" id="testimonials-next" aria-label="Next testimonial">
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+            </button>
+          </div>
         </div>
       </div>
     </section>
@@ -697,6 +715,134 @@
       }, { threshold: 0.1, rootMargin: '0px 0px -24px 0px' });
       revealCards.forEach(card => revealObserver.observe(card));
     }
+
+    (function initTestimonialsCarousel() {
+      const carousel = document.getElementById('testimonials-carousel');
+      const track = document.getElementById('testimonials-track');
+      const prevBtn = document.getElementById('testimonials-prev');
+      const nextBtn = document.getElementById('testimonials-next');
+      const dots = Array.from(document.querySelectorAll('.testimonials-dot'));
+      if (!carousel || !track || !dots.length) return;
+      const slides = Array.from(track.querySelectorAll('.testimonial-card'));
+      if (slides.length < 2) return;
+
+      const mobileQuery = window.matchMedia('(max-width: 980px)');
+      const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+      let activeIndex = 0;
+      let autoPlayTimer = null;
+      let paused = false;
+      let touchStartX = 0;
+      let touchStartY = 0;
+      let swiping = false;
+
+      const renderSlide = () => {
+        if (!mobileQuery.matches) {
+          track.style.transform = '';
+          slides.forEach(slide => slide.removeAttribute('aria-hidden'));
+          return;
+        }
+        track.style.transform = `translate3d(-${activeIndex * 100}%, 0, 0)`;
+        slides.forEach((slide, idx) => {
+          if (idx === activeIndex) {
+            slide.removeAttribute('aria-hidden');
+          } else {
+            slide.setAttribute('aria-hidden', 'true');
+          }
+        });
+        dots.forEach((dot, idx) => {
+          const isCurrent = idx === activeIndex;
+          dot.classList.toggle('is-active', isCurrent);
+          dot.setAttribute('aria-selected', isCurrent ? 'true' : 'false');
+          if (isCurrent) dot.setAttribute('aria-current', 'true');
+          else dot.removeAttribute('aria-current');
+        });
+      };
+
+      const stopAutoPlay = () => {
+        if (autoPlayTimer) {
+          clearInterval(autoPlayTimer);
+          autoPlayTimer = null;
+        }
+      };
+
+      const startAutoPlay = () => {
+        stopAutoPlay();
+        if (!mobileQuery.matches || reducedMotionQuery.matches || paused || document.hidden) return;
+        autoPlayTimer = setInterval(() => {
+          activeIndex = (activeIndex + 1) % slides.length;
+          renderSlide();
+        }, 5000);
+      };
+
+      const goTo = idx => {
+        activeIndex = (idx + slides.length) % slides.length;
+        renderSlide();
+        startAutoPlay();
+      };
+
+      prevBtn?.addEventListener('click', () => goTo(activeIndex - 1));
+      nextBtn?.addEventListener('click', () => goTo(activeIndex + 1));
+      dots.forEach((dot, idx) => {
+        dot.addEventListener('click', () => goTo(idx));
+      });
+
+      carousel.addEventListener('mouseenter', () => { paused = true; stopAutoPlay(); });
+      carousel.addEventListener('mouseleave', () => { paused = false; startAutoPlay(); });
+      carousel.addEventListener('focusin', () => { paused = true; stopAutoPlay(); });
+      carousel.addEventListener('focusout', event => {
+        if (!carousel.contains(event.relatedTarget)) {
+          paused = false;
+          startAutoPlay();
+        }
+      });
+
+      track.addEventListener('touchstart', event => {
+        if (!mobileQuery.matches || event.touches.length !== 1) return;
+        touchStartX = event.touches[0].clientX;
+        touchStartY = event.touches[0].clientY;
+        swiping = true;
+        paused = true;
+        stopAutoPlay();
+      }, { passive: true });
+
+      track.addEventListener('touchend', event => {
+        if (!swiping || !mobileQuery.matches) return;
+        swiping = false;
+        const touch = event.changedTouches[0];
+        if (touch) {
+          const dx = touch.clientX - touchStartX;
+          const dy = touch.clientY - touchStartY;
+          if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy)) {
+            activeIndex = dx < 0
+              ? (activeIndex + 1) % slides.length
+              : (activeIndex - 1 + slides.length) % slides.length;
+            renderSlide();
+          }
+        }
+        paused = false;
+        startAutoPlay();
+      }, { passive: true });
+
+      track.addEventListener('touchcancel', () => {
+        swiping = false;
+        paused = false;
+        startAutoPlay();
+      }, { passive: true });
+
+      const onViewportChange = () => {
+        renderSlide();
+        startAutoPlay();
+      };
+      mobileQuery.addEventListener?.('change', onViewportChange);
+      reducedMotionQuery.addEventListener?.('change', onViewportChange);
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) stopAutoPlay();
+        else startAutoPlay();
+      });
+
+      renderSlide();
+      startAutoPlay();
+    })();
 
     const scannerForm = document.getElementById('scanner-form');
     const scannerInput = document.getElementById('scanner-url');

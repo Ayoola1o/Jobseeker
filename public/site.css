@@ -1193,6 +1193,85 @@ a {
   color: var(--ink-subtle);
 }
 
+.testimonials-carousel {
+  position: relative;
+}
+
+.testimonials-controls {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin-top: 18px;
+}
+
+.testimonials-nav-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: border-color 180ms var(--ease), background-color 180ms var(--ease), color 180ms var(--ease), transform 180ms var(--ease);
+}
+
+.testimonials-nav-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.testimonials-nav-btn:active {
+  transform: scale(0.94);
+}
+
+.testimonials-nav-btn:focus-visible,
+.testimonials-dot:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.testimonials-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.testimonials-dot {
+  width: 8px;
+  height: 8px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--line-strong);
+  cursor: pointer;
+  transition: width 260ms var(--ease), background-color 220ms var(--ease), transform 180ms var(--ease);
+}
+
+.testimonials-dot.is-active {
+  width: 24px;
+  background: var(--accent);
+}
+
+@media (min-width: 981px) {
+  .testimonials-grid {
+    transform: none !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .testimonials-grid {
+    transition: none !important;
+  }
+  .testimonials-dot {
+    transition: none !important;
+  }
+}
+
 /* Accessible FAQ Accordion (native details/summary) */
 .faq-layout {
   display: grid;
@@ -1387,8 +1466,30 @@ a {
 }
 
 @media (max-width: 980px) {
+  .testimonials-viewport {
+    overflow: hidden;
+    border-radius: var(--radius-lg);
+  }
+
   .testimonials-grid {
-    grid-template-columns: 1fr;
+    display: flex;
+    gap: 0;
+    transform: translate3d(0, 0, 0);
+    transition: transform 420ms var(--ease);
+    will-change: transform;
+  }
+
+  .testimonials-grid .testimonial-card,
+  .has-reveal .testimonials-grid .testimonial-card {
+    flex: 0 0 100%;
+    width: 100%;
+    opacity: 1 !important;
+    transform: none !important;
+    transition: box-shadow 220ms var(--ease), border-color 220ms var(--ease);
+  }
+
+  .testimonials-controls {
+    display: flex;
   }
 
   .faq-layout {

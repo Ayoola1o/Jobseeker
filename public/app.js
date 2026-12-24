@@ -1453,16 +1453,51 @@ function normalizeBusinessImageUrl(value) {
     return '';
   }
 }
+const FAILED_AVATAR_CACHE_KEY = 'jobhunta.failedAvatars';
+const MAX_FAILED_AVATARS = 300;
+const failedAvatarUrls = new Set();
+try {
+  const saved = JSON.parse(sessionStorage.getItem(FAILED_AVATAR_CACHE_KEY) || '[]');
+  if (Array.isArray(saved)) {
+    for (const item of saved.slice(-MAX_FAILED_AVATARS)) {
+      if (typeof item === 'string' && item) failedAvatarUrls.add(item);
+    }
+  }
+} catch {}
+
+function markAvatarFailed(src) {
+  if (!src) return;
+  failedAvatarUrls.add(src);
+  while (failedAvatarUrls.size > MAX_FAILED_AVATARS) {
+    const oldest = failedAvatarUrls.values().next().value;
+    failedAvatarUrls.delete(oldest);
+  }
+  try {
+    sessionStorage.setItem(FAILED_AVATAR_CACHE_KEY, JSON.stringify([...failedAvatarUrls]));
+  } catch {}
+}
+
+function isPublicFaviconHost(host = '') {
+  const clean = String(host || '').trim().toLowerCase();
+  if (!clean || !clean.includes('.')) return false;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(clean) || clean.includes(':')) return false;
+  if (/(^|\.)(localhost|local|internal|invalid|test|example)$/i.test(clean)) return false;
+  return true;
+}
+
 function resolveLeadLogoUrl(leadOrName) {
   if (!leadOrName || typeof leadOrName !== 'object') return '';
   const logoUrl = normalizeBusinessImageUrl(leadOrName.logoUrl);
-  if (logoUrl) return logoUrl;
+  if (logoUrl && !failedAvatarUrls.has(logoUrl)) return logoUrl;
   const imageUrl = normalizeBusinessImageUrl(leadOrName.imageUrl);
-  if (imageUrl) return imageUrl;
+  if (imageUrl && !failedAvatarUrls.has(imageUrl)) return imageUrl;
   if (leadOrName.website) {
     try {
-      const host = new URL(leadOrName.website).hostname;
-      if (host) return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=128`;
+      const host = new URL(leadOrName.website).hostname.toLowerCase();
+      if (isPublicFaviconHost(host)) {
+        const faviconUrl = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=128`;
+        if (!failedAvatarUrls.has(faviconUrl)) return faviconUrl;
+      }
     } catch {}
   }
   return '';
@@ -1473,23 +1508,28 @@ function makeAvatar(nameOrLead, large = false) {
   const displayName = isObj ? (nameOrLead.name || 'Business') : String(nameOrLead || '?');
   const logoSrc = isObj ? resolveLeadLogoUrl(nameOrLead) : '';
   const el = create('div', '', 'biz-avatar' + (large ? ' lg' : ''));
-  const applyFallback = () => {
+  let fellBack = false;
+  const applyFallback = (failedSrc = '') => {
+    if (failedSrc) markAvatarFailed(failedSrc);
+    if (fellBack) return;
+    fellBack = true;
     el.classList.remove('has-logo');
     el.style.background = getAvatarColor(displayName);
-    el.textContent = getInitials(displayName);
+    el.replaceChildren(document.createTextNode(getInitials(displayName)));
   };
   if (logoSrc) {
     el.classList.add('has-logo');
     const img = create('img');
-    img.src = logoSrc;
     img.alt = displayName;
     img.loading = 'lazy';
     img.referrerPolicy = 'no-referrer';
-    img.onerror = applyFallback;
+    img.onerror = () => applyFallback(logoSrc);
     img.onload = () => {
-      if (img.naturalWidth < 12 || img.naturalHeight < 12) applyFallback();
+      if (img.naturalWidth < 12 || img.naturalHeight < 12) applyFallback(logoSrc);
     };
+    img.src = logoSrc;
     el.append(img);
+    if (img.complete && img.naturalWidth === 0) applyFallback(logoSrc);
     return el;
   }
   applyFallback();
@@ -1604,7 +1644,16 @@ async function api(path, payload) {
         targetHash: '#profile'
       });
     }
-    throw new Error(errMsg);
+    const apiErr = new Error(errMsg);
+    apiErr.status = response.status;
+    const retryAfterHeader = response.headers.get('retry-after');
+    if (retryAfterHeader) {
+      const retrySec = Number(retryAfterHeader);
+      if (Number.isFinite(retrySec) && retrySec > 0) {
+        apiErr.retryAfterMs = Math.min(retrySec * 1000, 120000);
+      }
+    }
+    throw apiErr;
   }
   return data;
 }
@@ -5388,15 +5437,18 @@ async function renderAgentStudio() {
     }
     try {
       const data = await api('/api/agents/metrics');
-      if (!shell.isConnected || currentUser?.id !== ownerId) return;
+      if (!shell.isConnected || currentUser?.id !== ownerId) return { ok: false, skipped: true };
       latestMetrics = data;
       studioTopKpis.replaceChildren(buildAgentTopKpis(data));
       studioFunnelStrip.replaceChildren(buildFunnelStrip(data));
       renderMetricsPanel(data);
       renderDiagnosticsPanel(data);
+      return { ok: true };
     } catch (error) {
       metricsStatus.textContent = error.message;
       diagnosticsStatus.textContent = error.message;
+      const isRetryable = error?.status === 429 || (error?.status >= 500) || error?.name === 'TypeError' || /\b(503|502|504)\b/.test(error?.message || '');
+      return { ok: false, retryable: isRetryable, retryAfterMs: error?.retryAfterMs || 0, status: error?.status || 0 };
     }
   }
 
@@ -6475,30 +6527,77 @@ async function renderAgentStudio() {
           }
         }
       }
+      return { ok: true };
     } catch (error) {
       status.textContent = error.message;
+      const isRetryable = error?.status === 429 || (error?.status >= 500) || error?.name === 'TypeError' || /\b(503|502|504)\b/.test(error?.message || '');
+      return { ok: false, retryable: isRetryable, retryAfterMs: error?.retryAfterMs || 0, status: error?.status || 0 };
     }
   }
 
-  const scheduleAgentPoll = () => {
-    clearTimeout(agentPollTimer);
-    const isVisible = currentUser?.id === ownerId && location.hash === '#agents' && !document.hidden && !dialog.open;
-    const hasActiveRuns = cachedRuns.some(run => ['queued', 'running'].includes(run.status));
-    agentPollTimer = setTimeout(async () => {
-      const visibleNow = currentUser?.id === ownerId && location.hash === '#agents' && !document.hidden && !dialog.open;
-      if (visibleNow && selectedAgentTab === 'studio') {
-        await load(false);
-        await loadMetrics(false);
-      } else if (visibleNow && ['metrics', 'diagnostics'].includes(selectedAgentTab)) {
-        await loadMetrics(false);
-      }
-      scheduleAgentPoll();
-    }, isVisible ? (hasActiveRuns ? 3000 : 30000) : 10000);
+  let agentPollFailures = 0;
+  let agentPollInterval = 5000;
+  let agentPollInFlight = false;
+  const computeNextPollDelay = (isVisible, hasActiveRuns, retryAfterMs = 0) => {
+    const baseDelay = isVisible ? (hasActiveRuns ? 3000 : 30000) : 15000;
+    if (agentPollFailures > 0) {
+      const backoff = Math.min(Math.max(5000, baseDelay) * Math.pow(2, agentPollFailures - 1), 60000);
+      return Math.max(backoff, retryAfterMs || 0);
+    }
+    return baseDelay;
   };
-  await load(false);
-  scheduleAgentPoll();
-  if (selectedAgentTab === 'simulation') await loadSimulationScenarios(false);
-  else await loadMetrics(false);
+  const recordPollOutcome = outcome => {
+    if (!outcome || outcome.skipped) return 0;
+    if (outcome.ok) {
+      agentPollFailures = 0;
+      return 0;
+    }
+    if (outcome.retryable) {
+      agentPollFailures = Math.min(agentPollFailures + 1, 6);
+      return outcome.retryAfterMs || 0;
+    }
+    // Non-retryable 4xx (e.g. 401/403) should also ease off polling frequency
+    agentPollFailures = Math.max(agentPollFailures, 3);
+    return 0;
+  };
+
+  const scheduleAgentPoll = (retryAfterMs = 0) => {
+    clearTimeout(agentPollTimer);
+    if (!shell.isConnected || currentUser?.id !== ownerId) return;
+    const isVisible = location.hash === '#agents' && !document.hidden && !dialog.open;
+    const hasActiveRuns = cachedRuns.some(run => ['queued', 'running'].includes(run.status));
+    agentPollInterval = computeNextPollDelay(isVisible, hasActiveRuns, retryAfterMs);
+    agentPollTimer = setTimeout(async () => {
+      if (!shell.isConnected || currentUser?.id !== ownerId) return;
+      const visibleNow = location.hash === '#agents' && !document.hidden && !dialog.open;
+      let nextRetryAfterMs = 0;
+      if (visibleNow && !agentPollInFlight) {
+        agentPollInFlight = true;
+        try {
+          if (selectedAgentTab === 'studio') {
+            const loadRes = await load(false);
+            const metricsRes = await loadMetrics(false);
+            nextRetryAfterMs = Math.max(recordPollOutcome(loadRes), recordPollOutcome(metricsRes));
+          } else if (['metrics', 'diagnostics'].includes(selectedAgentTab)) {
+            const metricsRes = await loadMetrics(false);
+            nextRetryAfterMs = recordPollOutcome(metricsRes);
+          }
+        } finally {
+          agentPollInFlight = false;
+        }
+      }
+      scheduleAgentPoll(nextRetryAfterMs);
+    }, agentPollInterval);
+  };
+  const initialLoadRes = await load(false);
+  let initialRetryAfterMs = recordPollOutcome(initialLoadRes);
+  if (selectedAgentTab === 'simulation') {
+    await loadSimulationScenarios(false);
+  } else {
+    const initialMetricsRes = await loadMetrics(false);
+    initialRetryAfterMs = Math.max(initialRetryAfterMs, recordPollOutcome(initialMetricsRes));
+  }
+  scheduleAgentPoll(initialRetryAfterMs);
 }
 
 async function openRecurringDiscovery() {

@@ -2409,3 +2409,32 @@ test('pricing billing toggle uses sliding spring pill and Usage & Telemetry matc
   assert.ok(adminJs.includes('Shared B2B Contact Index'));
   assert.ok(adminCss.includes('.chart-summary-strip'));
 });
+
+test('mobile testimonial carousel, favicon 404 caching, and resilient agent metrics polling backoff are wired cleanly', async () => {
+  const { readFile: rf } = await import('node:fs/promises');
+  const [indexHtml, siteCss, appJs, serverMjs] = await Promise.all([
+    rf(new URL('../public/index.html', import.meta.url), 'utf8'),
+    rf(new URL('../public/site.css', import.meta.url), 'utf8'),
+    rf(new URL('../public/app.js', import.meta.url), 'utf8'),
+    rf(new URL('../server.mjs', import.meta.url), 'utf8')
+  ]);
+
+  assert.ok(indexHtml.includes('id="testimonials-carousel"'));
+  assert.ok(indexHtml.includes('id="testimonials-track"'));
+  assert.ok(indexHtml.includes('testimonials-dot'));
+  assert.ok(indexHtml.includes('initTestimonialsCarousel'));
+  assert.ok(siteCss.includes('.testimonials-controls'));
+  assert.ok(siteCss.includes('.testimonials-dot.is-active'));
+
+  assert.ok(appJs.includes('FAILED_AVATAR_CACHE_KEY'));
+  assert.ok(appJs.includes('isPublicFaviconHost'));
+  assert.ok(appJs.includes('markAvatarFailed'));
+  assert.ok(appJs.includes('apiErr.status = response.status'));
+  assert.ok(appJs.includes('computeNextPollDelay'));
+  assert.ok(appJs.includes('agentPollInFlight'));
+  assert.ok(appJs.includes('agentPollFailures'));
+
+  assert.ok(serverMjs.includes('const agentMetricsCache = new Map()'));
+  assert.ok(serverMjs.includes('const agentMetricsInFlight = new Map()'));
+});
+
