@@ -1,5 +1,6 @@
 import { iconEl, planBadgeEl } from './icons.mjs';
 import { PERSONA_CATALOG } from './audit.mjs';
+import { initGmailAuth, connectGmailPopup, getGmailAccessToken, getGmailConnectedEmail, clearGmailToken } from './gmail-auth.mjs';
 
 const $ = sel => document.querySelector(sel);
 
@@ -29,6 +30,10 @@ let psLogKindFilter = 'all';
 let autoRefreshEnabled = false;
 let autoRefreshTimer = null;
 let activeDrawerUserId = null;
+let eventQuery = '';
+let eventSeverityFilter = 'all';
+let eventSourceFilter = 'all';
+let eventStatusFilter = 'open';
 
 function el(tag, text = '', className = '') {
   const node = document.createElement(tag);
@@ -73,9 +78,13 @@ function toast(msg, isError = false) {
 }
 
 async function api(url, body) {
+  const token = getGmailAccessToken();
+  const headers = {};
+  if (token) headers.Authorization = 'Bearer ' + token;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
   const opts = body !== undefined
-    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
-    : { method: 'GET' };
+    ? { method: 'POST', headers, body: JSON.stringify(body) }
+    : { method: 'GET', headers };
   const res = await fetch(url, opts);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
@@ -107,6 +116,16 @@ async function loadOverview(showSpinnerToast = false) {
     if ($('#nav-users-badge')) $('#nav-users-badge').textContent = String(k.totalUsers || 0);
     if ($('#nav-subs-badge')) $('#nav-subs-badge').textContent = String((k.paidSubscribers || 0) + (k.compedOrTrialUsers || 0));
     if ($('#nav-mrr-badge')) $('#nav-mrr-badge').textContent = `$${(k.netPaidMrr || 0).toLocaleString()}`;
+    if ($('#nav-broadcast-badge')) {
+      const activeAnnCount = (overviewData.announcements || []).filter(a => a.active !== false).length;
+      $('#nav-broadcast-badge').textContent = String(activeAnnCount);
+    }
+    const evBadge = $('#nav-events-badge');
+    if (evBadge) {
+      const openErrCount = Number(overviewData.unresolvedErrorCount || 0);
+      evBadge.textContent = String(openErrCount);
+      evBadge.classList.toggle('danger', openErrCount > 0);
+    }
     const dbPill = $('#topbar-db-pill');
     if (dbPill) {
       const h = overviewData.systemHealth || {};
@@ -138,6 +157,7 @@ function enterAdminShell(user) {
   document.body.classList.remove('auth-checking', 'auth-locked');
   if ($('#sidebar-admin-name')) $('#sidebar-admin-name').textContent = user.name || 'Super Admin';
   if ($('#sidebar-admin-email')) $('#sidebar-admin-email').textContent = user.email || 'admin@jobhunta.com';
+  initGmailAuth(() => { if (activePage === 'broadcast' && overviewData) renderCurrentPage(); }).catch(() => {});
   syncRoute();
   loadOverview(false);
 }
@@ -185,7 +205,7 @@ $('#admin-logout-btn').onclick = async () => {
 };
 
 /* ---------------- NAVIGATION & TOPBAR ---------------- */
-const VALID_PAGES = ['overview', 'users', 'subscriptions', 'monetization', 'plans', 'telemetry', 'system'];
+const VALID_PAGES = ['overview', 'users', 'subscriptions', 'monetization', 'plans', 'telemetry', 'broadcast', 'events', 'system'];
 
 function syncRoute() {
   document.body.classList.remove('nav-open');
@@ -359,6 +379,28 @@ function exportAuditCsv(logs = []) {
   );
 }
 
+function exportErrorEventsCsv(events = []) {
+  downloadCsv(
+    `jobhunta-error-events-${new Date().toISOString().slice(0, 10)}.csv`,
+    ['FirstSeen', 'LastSeen', 'Count', 'Resolved', 'Severity', 'Source', 'Status', 'Method', 'Route', 'Page', 'UserEmail', 'Message', 'Stack'],
+    events.map(e => [
+      e.time || '',
+      e.lastSeenAt || e.time || '',
+      e.count || 1,
+      e.resolved ? 'yes' : 'no',
+      e.severity || 'error',
+      e.source || 'server',
+      e.status || '',
+      e.method || '',
+      e.route || '',
+      e.page || '',
+      e.userEmail || 'anonymous',
+      e.message || '',
+      e.stack || ''
+    ])
+  );
+}
+
 function exportApiLogsCsv(logs = []) {
   downloadCsv(
     `jobhunta-api-logs-${new Date().toISOString().slice(0, 10)}.csv`,
@@ -372,6 +414,26 @@ function exportBroadcastsCsv(announcements = []) {
     `jobhunta-broadcasts-${new Date().toISOString().slice(0, 10)}.csv`,
     ['ID', 'Title', 'TargetTier', 'Active', 'CreatedAt', 'Message'],
     announcements.map(a => [a.id, a.title, a.targetTier || 'all', a.active !== false, a.createdAt, a.message || ''])
+  );
+}
+
+function exportBroadcastMailCsv(campaigns = []) {
+  downloadCsv(
+    `jobhunta-broadcast-mail-${new Date().toISOString().slice(0, 10)}.csv`,
+    ['ID', 'Subject', 'Audience', 'TestOnly', 'Recipients', 'Sent', 'Failed', 'Provider', 'Sender', 'SentBy', 'CreatedAt'],
+    campaigns.map(c => [
+      c.id || '',
+      c.subject || '',
+      c.audience || 'all',
+      c.testOnly ? 'yes' : 'no',
+      c.recipientCount ?? 0,
+      c.sentCount ?? 0,
+      c.failedCount ?? 0,
+      c.provider || '',
+      c.senderEmail || '',
+      c.sentBy || '',
+      c.createdAt || ''
+    ])
   );
 }
 
@@ -1043,9 +1105,16 @@ function renderCurrentPage() {
 
     const evCard = el('section', '', 'card');
     const evHead = el('div', '', 'card-head');
+    const evHeadActs = el('div', '', 'actions');
+    const openErrCount = Number(d.unresolvedErrorCount || 0);
+    if (openErrCount > 0) {
+      evHeadActs.append(btn(`${openErrCount} Error${openErrCount === 1 ? '' : 's'} →`, () => { location.hash = '#events'; }, 'btn-danger btn-sm'));
+    } else {
+      evHeadActs.append(btn('Events →', () => { location.hash = '#events'; }, 'btn-soft btn-sm'));
+    }
     evHead.append(
       el('h2', 'Live Platform Activity Stream'),
-      btn('Telemetry →', () => { location.hash = '#telemetry'; }, 'btn-soft btn-sm')
+      evHeadActs
     );
     evCard.append(evHead);
     const evFeed = el('div', '', 'feed-list');
@@ -2466,27 +2535,49 @@ function renderCurrentPage() {
   }
 
   if (activePage === 'broadcast') {
+    const h = d.systemHealth || {};
+    const announcements = Array.isArray(d.announcements) ? d.announcements : [];
+    const mailCampaigns = Array.isArray(d.broadcastEmails) ? d.broadcastEmails : [];
+    const totalAnn = announcements.length;
+    const activeAnn = announcements.filter(a => a.active !== false).length;
+    const realMailCampaigns = mailCampaigns.filter(c => !c.testOnly);
+    const totalMailDelivered = realMailCampaigns.reduce((sum, c) => sum + (Number(c.sentCount) || 0), 0);
+    const connectedGmail = getGmailConnectedEmail() || d.adminGmailMailbox || '';
+    const resendReady = Boolean(h.resendConfigured);
+    const anyMailTransport = resendReady || Boolean(connectedGmail);
+
     const head = el('div', '', 'page-head');
     const hLeft = el('div');
-    hLeft.append(el('h1', 'Broadcast Center & Customer Announcements'), el('p', 'Create, publish, pause, or broadcast real-time announcements, feature updates, and promotional offers to customer notification bells.'));
-    head.append(hLeft, btn('Export Broadcasts CSV', () => exportBroadcastsCsv(d.announcements || []), 'btn-secondary', 'fileText'));
+    hLeft.append(
+      el('h1', 'Broadcast Center'),
+      el('p', 'Publish Global Customer Notification Broadcasts to in-app bells and send Broadcast Mail directly to users’ email inboxes.')
+    );
+    const hActs = el('div', '', 'actions');
+    hActs.append(
+      btn('Export Notifications CSV', () => exportBroadcastsCsv(announcements), 'btn-secondary', 'fileText'),
+      btn('Export Mail History CSV', () => exportBroadcastMailCsv(mailCampaigns), 'btn-secondary', 'mail')
+    );
+    head.append(hLeft, hActs);
 
     const kpis = el('div', '', 'kpi-grid-4');
-    const totalAnn = (d.announcements || []).length;
-    const activeAnn = (d.announcements || []).filter(a => a.active !== false).length;
     kpis.append(
-      makeKpiCard('Total Broadcasts', totalAnn, 'Configured announcements', 'megaphone'),
-      makeKpiCard('Active Broadcasts', activeAnn, 'Currently visible in bells', 'bell', 'blue'),
-      makeKpiCard('Target Audience', 'All Tiers', 'Free, Silver, Gold, Premium, Diamond', 'users', 'purple'),
-      makeKpiCard('Delivery System', 'Real-Time Poll', 'Auto-synced across customer workspaces', 'zap', 'green')
+      makeKpiCard('Active In-App Broadcasts', activeAnn, `${totalAnn} total notification(s) configured`, 'bell', 'blue'),
+      makeKpiCard('Mail Campaigns Sent', realMailCampaigns.length, `${mailCampaigns.length} total incl. tests`, 'send', 'purple'),
+      makeKpiCard('Emails Delivered', totalMailDelivered, 'Sent directly to user inboxes', 'mail', 'green'),
+      makeKpiCard('Email Delivery Engine', resendReady ? 'Resend Relay' : (connectedGmail ? 'Admin Gmail' : 'Needs Setup'), connectedGmail ? `Gmail: ${connectedGmail}` : (resendReady ? (h.broadcastFromEmail || 'Resend API Ready') : 'Connect Gmail or set RESEND_API_KEY'), 'zap', anyMailTransport ? 'green' : 'amber')
     );
 
-    const g = el('div', '', 'grid-2');
+    // Row 1: Global Customer Notification Broadcast (in-app bells) + History
+    const notifGrid = el('div', '', 'grid-2');
     const annCard = el('section', '', 'card stack');
-    annCard.append(el('h2', 'Compose New Customer Broadcast'), el('p', 'Announcements appear instantly in customer notification bells with target tier filtering.', 'card-sub'));
+    annCard.append(
+      el('h2', 'Global Customer Notification Broadcast'),
+      el('p', 'Push, pause, resume, or remove announcements in customers’ in-app notification bells with target tier filtering.', 'card-sub')
+    );
     const annForm = el('form', '', 'stack');
     const aTitle = field('Broadcast Title', 'title', '', { placeholder: 'e.g. Flash Offer: Use LAUNCH7 for 7 Days of Gold!', required: 'true' });
-    const aMsg = field('Announcement Message', 'message', '', { placeholder: 'Detailed message body shown inside customer notification bells…', required: 'true' });
+    const aMsg = field('Announcement Message', 'message', '', { tag: 'textarea', rows: '3', placeholder: 'Detailed message body shown inside customer notification bells…', required: 'true' });
+    const annSubRow = el('div', '', 'broadcast-two-col');
     const aTW = el('label'); aTW.append(el('span', 'Target Audience Tier'));
     const aT = el('select');
     aT.append(
@@ -2498,36 +2589,51 @@ function renderCurrentPage() {
       new Option('Diamond Only', 'diamond')
     );
     aTW.append(aT);
-    const aBtn = btn('Publish Broadcast Announcement', null, 'btn-primary', 'megaphone'); aBtn.type = 'submit';
-    annForm.append(aTitle, aMsg, aTW, aBtn);
+    const aCtaW = el('label'); aCtaW.append(el('span', 'Destination Tab'));
+    const aCta = el('select');
+    aCta.append(
+      new Option('Billing & Profile (#profile)', '#profile'),
+      new Option('Lead Search (#search)', '#search'),
+      new Option('Saved Leads (#leads)', '#leads'),
+      new Option('Agent Studio (#agents)', '#agents'),
+      new Option('Outreach Inbox (#inbox)', '#inbox')
+    );
+    aCtaW.append(aCta);
+    annSubRow.append(aTW, aCtaW);
+    const aBtn = btn('Publish Global Notification', null, 'btn-primary', 'megaphone'); aBtn.type = 'submit';
+    annForm.append(aTitle, aMsg, annSubRow, aBtn);
     annForm.onsubmit = async e => {
       e.preventDefault();
+      aBtn.disabled = true;
       try {
         await api('/api/admin/broadcast', {
           addAnnouncement: {
             title: aTitle.lastChild.value.trim(),
             message: aMsg.lastChild.value.trim(),
             targetTier: aT.value,
-            ctaHash: '#profile'
+            ctaHash: aCta.value
           }
         });
-        toast('Published customer broadcast successfully!');
+        toast('Published global customer notification broadcast.');
         loadOverview(false);
-      } catch (err) { toast(err.message, true); }
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        aBtn.disabled = false;
+      }
     };
     annCard.append(annForm);
 
     const historyCard = el('section', '', 'card stack');
-    historyCard.append(el('h2', 'Active & Past Broadcast History'), el('p', 'Manage, pause, resume, or remove previously sent customer broadcasts.', 'card-sub'));
+    const histHead = el('div', '', 'card-head');
+    histHead.append(el('h2', 'Active & Past Notification Broadcasts'), el('span', `${activeAnn} live`, 'status-label ok'));
+    historyCard.append(histHead, el('p', 'Pause, resume, or remove in-app bell broadcasts.', 'card-sub'));
     const aFeed = el('div', '', 'feed-list');
-    if ((d.announcements || []).length) {
-      for (const a of d.announcements || []) {
-        const r = el('div', '', 'feed-row');
-        const leftBox = el('div', '', 'actions');
-        leftBox.append(
-          el('span', a.active !== false ? 'Live' : 'Paused', a.active !== false ? 'pill paid' : 'pill neutral'),
-          el('span', `[${String(a.targetTier || 'all').toUpperCase()}] ${a.title} — ${a.message}`)
-        );
+    if (announcements.length) {
+      for (const a of announcements) {
+        const r = el('div', '', 'broadcast-mail-row');
+        const rTop = el('div', '', 'broadcast-mail-row-head');
+        const leftMeta = el('span', `${a.active !== false ? 'Live' : 'Paused'} · ${String(a.targetTier || 'all').toUpperCase()}`, a.active !== false ? 'status-label ok' : 'status-label muted');
         const rActs = el('div', '', 'actions');
         rActs.append(
           btn(a.active !== false ? 'Pause' : 'Resume', async () => {
@@ -2549,16 +2655,456 @@ function renderCurrentPage() {
             });
           }, 'btn-danger btn-sm')
         );
-        r.append(leftBox, rActs);
+        rTop.append(leftMeta, rActs);
+        r.append(
+          rTop,
+          el('div', a.title || 'Announcement', 'broadcast-mail-subject'),
+          el('p', a.message || '', 'broadcast-mail-preview')
+        );
         aFeed.append(r);
       }
     } else {
-      aFeed.append(el('p', 'No broadcasts have been published yet.', 'card-sub'));
+      aFeed.append(el('p', 'No global notification broadcasts have been published yet.', 'card-sub'));
     }
     historyCard.append(aFeed);
-    g.append(annCard, historyCard);
+    notifGrid.append(annCard, historyCard);
 
-    main.replaceChildren(head, kpis, g);
+    // Row 2: Broadcast Mail (Email directly to Users' Inboxes) + Mail History
+    const mailGrid = el('div', '', 'grid-2');
+    const mailCard = el('section', '', 'card stack');
+    mailCard.append(
+      el('h2', 'Broadcast Mail to Users’ Inboxes'),
+      el('p', 'Compose and deliver real emails directly to registered users’ email inboxes via Resend or your connected Admin Gmail.', 'card-sub')
+    );
+
+    const transportBar = el('div', '', 'broadcast-transport-bar');
+    const tMeta = el('div', '', 'broadcast-transport-meta');
+    if (resendReady) {
+      tMeta.append(
+        el('span', 'Resend Relay Ready', 'status-label ok'),
+        el('span', `· From: ${h.broadcastFromEmail || 'onboarding@resend.dev'}`, 'sub-meta-line')
+      );
+    }
+    if (connectedGmail) {
+      tMeta.append(
+        el('span', resendReady ? '· Admin Gmail Connected' : 'Admin Gmail Ready', 'status-label ok'),
+        el('span', `(${connectedGmail})`, 'sub-meta-line')
+      );
+    }
+    if (!anyMailTransport) {
+      tMeta.append(
+        el('span', 'Email Sender Needed', 'status-label warn'),
+        el('span', 'Connect Gmail below or set RESEND_API_KEY in server env.', 'sub-meta-line')
+      );
+    }
+    const tActs = el('div', '', 'actions');
+    const connectBtn = btn(connectedGmail ? 'Switch Gmail Sender' : 'Connect Gmail Sender', async () => {
+      connectBtn.disabled = true;
+      try {
+        const res = await connectGmailPopup();
+        toast(`Connected Gmail sender: ${res.email}`);
+        loadOverview(false);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        connectBtn.disabled = false;
+      }
+    }, connectedGmail ? 'btn-secondary btn-sm' : 'btn-soft btn-sm', 'mail');
+    tActs.append(connectBtn);
+    if (getGmailAccessToken()) {
+      tActs.append(btn('Disconnect', async () => {
+        await clearGmailToken();
+        toast('Disconnected browser Gmail sender.');
+        renderCurrentPage();
+      }, 'btn-secondary btn-sm'));
+    }
+    transportBar.append(tMeta, tActs);
+    mailCard.append(transportBar);
+
+    const mailForm = el('form', '', 'stack');
+    const mConfigRow = el('div', '', 'broadcast-two-col');
+    const mAudW = el('label'); mAudW.append(el('span', 'Target Email Audience'));
+    const mAud = el('select');
+    mAud.append(
+      new Option('All Active Users', 'all'),
+      new Option('Basic (Free) Users', 'basic'),
+      new Option('Silver Users', 'silver'),
+      new Option('Gold Users', 'gold'),
+      new Option('Premium Users', 'premium'),
+      new Option('Diamond Users', 'diamond'),
+      new Option('Custom Recipient Emails', 'custom')
+    );
+    mAudW.append(mAud);
+
+    const mChanW = el('label'); mChanW.append(el('span', 'Delivery Channel'));
+    const mChan = el('select');
+    mChan.append(
+      new Option('Auto (Resend → Admin Gmail)', 'auto'),
+      new Option('Resend Email Relay', 'resend'),
+      new Option('Connected Admin Gmail', 'gmail')
+    );
+    mChanW.append(mChan);
+    mConfigRow.append(mAudW, mChanW);
+
+    const mHint = el('p', '', 'broadcast-recipient-hint');
+    const mCustomWrap = field('Recipient Emails (comma or line separated)', 'customEmails', '', {
+      tag: 'textarea',
+      rows: '2',
+      placeholder: 'user1@example.com, user2@example.com'
+    });
+    mCustomWrap.hidden = true;
+
+    const allRegisteredUsers = Array.isArray(d.users) ? d.users : [];
+    const countMatchingRecipients = () => {
+      const aud = mAud.value;
+      if (aud === 'custom') {
+        const list = String(mCustomWrap.lastChild.value || '').split(/[\s,;]+/).map(s => s.trim()).filter(s => s.includes('@'));
+        return new Set(list.map(s => s.toLowerCase())).size;
+      }
+      return allRegisteredUsers.filter(u => {
+        if (!u?.email || u.status === 'suspended') return false;
+        return aud === 'all' || String(u.tier || 'basic').toLowerCase() === aud;
+      }).length;
+    };
+    const updateRecipientHint = () => {
+      const aud = mAud.value;
+      mCustomWrap.hidden = aud !== 'custom';
+      const cnt = countMatchingRecipients();
+      mHint.textContent = aud === 'custom'
+        ? `Ready to deliver to ${cnt} valid custom email address${cnt === 1 ? '' : 'es'}.`
+        : `Targets ${cnt} active user inbox${cnt === 1 ? '' : 'es'} (suspended accounts excluded).`;
+    };
+    mAud.onchange = updateRecipientHint;
+    mCustomWrap.lastChild.oninput = updateRecipientHint;
+    updateRecipientHint();
+
+    const mSubject = field('Email Subject', 'subject', '', {
+      placeholder: 'e.g. Important Update: New Agent Studio Capabilities',
+      maxlength: '160',
+      required: 'true'
+    });
+    const mBody = field('Email Body', 'body', '', {
+      tag: 'textarea',
+      rows: '6',
+      placeholder: 'Write your message here. Multi-paragraph line breaks are formatted cleanly into an HTML + plain text email that lands right in users’ inboxes.',
+      required: 'true'
+    });
+
+    const mCtaRow = el('div', '', 'broadcast-two-col');
+    const mCtaLabel = field('Optional Button Label', 'ctaLabel', '', { placeholder: 'e.g. Open Job Hunta', maxlength: '60' });
+    const mCtaUrl = field('Optional Button Link (HTTPS)', 'ctaUrl', '', { placeholder: 'Defaults to your app workspace if left blank' });
+    mCtaRow.append(mCtaLabel, mCtaUrl);
+
+    const mAlsoBellLabel = el('label', '', 'broadcast-check-row');
+    const mAlsoBell = document.createElement('input');
+    mAlsoBell.type = 'checkbox';
+    mAlsoBellLabel.append(mAlsoBell, document.createTextNode('Also publish this broadcast to in-app notification bells'));
+
+    const mActions = el('div', '', 'actions');
+    const sendTestBtn = btn('Send Test to My Inbox', async () => {
+      const subjectVal = mSubject.lastChild.value.trim();
+      const bodyVal = mBody.lastChild.value.trim();
+      if (!subjectVal || !bodyVal) {
+        toast('Enter both an email subject and message before sending a test.', true);
+        return;
+      }
+      sendTestBtn.disabled = true;
+      sendTestBtn.textContent = 'Sending Test…';
+      try {
+        const res = await api('/api/admin/broadcast-mail', {
+          subject: subjectVal,
+          body: bodyVal,
+          channel: mChan.value,
+          ctaLabel: mCtaLabel.lastChild.value.trim(),
+          ctaUrl: mCtaUrl.lastChild.value.trim(),
+          testOnly: true,
+          testEmail: currentAdmin?.email || ''
+        });
+        toast(`Test email delivered to ${currentAdmin?.email || 'your inbox'} via ${res.campaign?.provider || 'mail'}.`);
+        loadOverview(false);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        sendTestBtn.disabled = false;
+        sendTestBtn.replaceChildren(iconEl('mail', 15), document.createTextNode('Send Test to My Inbox'));
+      }
+    }, 'btn-secondary', 'mail');
+
+    const sendBlastBtn = btn('Send Broadcast Mail', null, 'btn-primary', 'send');
+    sendBlastBtn.type = 'submit';
+    mActions.append(sendTestBtn, sendBlastBtn);
+
+    mailForm.append(mConfigRow, mHint, mCustomWrap, mSubject, mBody, mCtaRow, mAlsoBellLabel, mActions);
+    mailForm.onsubmit = e => {
+      e.preventDefault();
+      const subjectVal = mSubject.lastChild.value.trim();
+      const bodyVal = mBody.lastChild.value.trim();
+      if (!subjectVal || !bodyVal) {
+        toast('Enter a subject and email message.', true);
+        return;
+      }
+      const targetCount = countMatchingRecipients();
+      if (!targetCount) {
+        toast('No matching user email addresses found for the selected audience.', true);
+        return;
+      }
+      openConfirmDialog({
+        title: 'Confirm Broadcast Mail',
+        message: `Send "${subjectVal}" to ${targetCount} user inbox${targetCount === 1 ? '' : 'es'} now?`,
+        confirmLabel: `Send to ${targetCount} User${targetCount === 1 ? '' : 's'}`,
+        onConfirm: async () => {
+          sendBlastBtn.disabled = true;
+          sendBlastBtn.textContent = 'Sending Broadcast…';
+          try {
+            const res = await api('/api/admin/broadcast-mail', {
+              subject: subjectVal,
+              body: bodyVal,
+              audience: mAud.value,
+              customEmails: mCustomWrap.lastChild.value,
+              channel: mChan.value,
+              ctaLabel: mCtaLabel.lastChild.value.trim(),
+              ctaUrl: mCtaUrl.lastChild.value.trim(),
+              alsoNotifyInApp: Boolean(mAlsoBell.checked)
+            });
+            const c = res.campaign || {};
+            toast(`Delivered ${c.sentCount || 0} of ${c.recipientCount || 0} emails via ${c.provider || 'email'}${c.failedCount ? ` (${c.failedCount} failed)` : ''}.`, (c.sentCount || 0) === 0);
+            loadOverview(false);
+          } catch (err) {
+            toast(err.message, true);
+          } finally {
+            sendBlastBtn.disabled = false;
+            sendBlastBtn.replaceChildren(iconEl('send', 15), document.createTextNode('Send Broadcast Mail'));
+          }
+        }
+      });
+    };
+    mailCard.append(mailForm);
+
+    const mailHistoryCard = el('section', '', 'card stack');
+    const mhHead = el('div', '', 'card-head');
+    mhHead.append(el('h2', 'Broadcast Mail History'), el('span', `${mailCampaigns.length} logged`, 'status-label muted tabular-num'));
+    mailHistoryCard.append(mhHead, el('p', 'Delivery receipts, provider used, and recipient counts for sent user inbox broadcasts.', 'card-sub'));
+    const mailFeed = el('div', '', 'feed-list');
+    if (mailCampaigns.length) {
+      for (const c of mailCampaigns) {
+        const row = el('div', '', 'broadcast-mail-row');
+        const top = el('div', '', 'broadcast-mail-row-head');
+        let stText = 'Delivered';
+        let stCls = 'status-label ok';
+        if (c.testOnly) { stText = 'Test'; stCls = 'status-label info'; }
+        else if ((Number(c.sentCount) || 0) === 0 && (Number(c.failedCount) || 0) > 0) { stText = 'Failed'; stCls = 'status-label err'; }
+        else if ((Number(c.failedCount) || 0) > 0) { stText = 'Partial'; stCls = 'status-label warn'; }
+
+        top.append(
+          el('span', `${stText} · ${c.sentCount ?? 0}/${c.recipientCount ?? 0} delivered`, `${stCls} tabular-num`),
+          el('small', new Date(c.createdAt || Date.now()).toLocaleString(), 'tabular-num')
+        );
+        const metaParts = [
+          `Audience: ${String(c.audience || 'all').toUpperCase()}`,
+          `Via: ${String(c.provider || 'email').toUpperCase()}`,
+          c.senderEmail ? `From: ${c.senderEmail}` : '',
+          c.alsoNotifiedInApp ? 'Bell synced' : '',
+          c.failedCount ? `${c.failedCount} failed` : ''
+        ].filter(Boolean);
+        row.append(
+          top,
+          el('div', c.subject || '(No Subject)', 'broadcast-mail-subject'),
+          el('p', c.preview || '', 'broadcast-mail-preview'),
+          el('div', metaParts.join(' · '), 'sub-meta-line')
+        );
+        mailFeed.append(row);
+      }
+    } else {
+      mailFeed.append(el('p', 'No Broadcast Mail campaigns have been sent yet. Send a test email or compose your first user broadcast on the left.', 'card-sub'));
+    }
+    mailHistoryCard.append(mailFeed);
+    mailGrid.append(mailCard, mailHistoryCard);
+
+    main.replaceChildren(head, kpis, notifGrid, mailGrid);
+    return;
+  }
+
+  if (activePage === 'events') {
+    const allErrors = Array.isArray(d.errorEvents) ? d.errorEvents : [];
+    const openErrors = allErrors.filter(e => !e.resolved);
+    const criticalOpen = openErrors.filter(e => e.severity === 'critical').length;
+    const affectedUsers = new Set(openErrors.map(e => e.userEmail || e.userId).filter(Boolean)).size;
+    const resolvedCount = allErrors.filter(e => e.resolved).length;
+
+    const head = el('div', '', 'page-head');
+    const hLeft = el('div');
+    hLeft.append(
+      el('h1', 'Events & Application Errors'),
+      el('p', 'Server crashes, API failures, background worker issues, and browser errors collected privately here—never dumped to end users.')
+    );
+    const hActs = el('div', '', 'actions');
+    const resolveAllBtn = btn('Resolve All', async () => {
+      try {
+        const res = await api('/api/admin/events', { action: 'resolve_all' });
+        overviewData.errorEvents = res.errorEvents || [];
+        overviewData.unresolvedErrorCount = res.unresolvedErrorCount || 0;
+        const badge = $('#nav-events-badge');
+        if (badge) { badge.textContent = String(overviewData.unresolvedErrorCount); badge.classList.toggle('danger', overviewData.unresolvedErrorCount > 0); }
+        toast('Marked all open errors as resolved.');
+        renderCurrentPage();
+      } catch (err) { toast(err.message, true); }
+    }, 'btn-soft', 'checkCircle');
+    resolveAllBtn.disabled = !openErrors.length;
+    const clearResolvedBtn = btn('Clear Resolved', async () => {
+      try {
+        const res = await api('/api/admin/events', { action: 'clear_resolved' });
+        overviewData.errorEvents = res.errorEvents || [];
+        overviewData.unresolvedErrorCount = res.unresolvedErrorCount || 0;
+        toast('Cleared resolved error events.');
+        renderCurrentPage();
+      } catch (err) { toast(err.message, true); }
+    }, 'btn-secondary', 'trash');
+    clearResolvedBtn.disabled = !resolvedCount;
+    hActs.append(
+      btn('Export CSV', () => exportErrorEventsCsv(allErrors), 'btn-secondary', 'fileText'),
+      resolveAllBtn,
+      clearResolvedBtn
+    );
+    head.append(hLeft, hActs);
+
+    const kpis = el('div', '', 'kpi-grid-4');
+    kpis.append(
+      makeKpiCard('Open Errors', openErrors.length, `${openErrors.reduce((s, e) => s + (Number(e.count) || 1), 0)} total occurrences`, 'alertTriangle', openErrors.length ? 'amber' : ''),
+      makeKpiCard('Critical Issues', criticalOpen, criticalOpen ? 'Immediate attention suggested' : 'No critical issues open', 'zap', criticalOpen ? 'purple' : ''),
+      makeKpiCard('Affected Accounts', affectedUsers, 'Unique signed-in users impacted', 'users', 'blue'),
+      makeKpiCard('Resolved Events', resolvedCount, `${allErrors.length} tracked in buffer`, 'checkCircle')
+    );
+
+    const eventsCard = el('section', '', 'card stack');
+    const toolbar = el('div', '', 'feed-toolbar events-toolbar');
+    const searchIn = el('input');
+    searchIn.type = 'search';
+    searchIn.placeholder = 'Search message, route, page, user, or stack…';
+    searchIn.value = eventQuery;
+    const sevSel = el('select');
+    sevSel.append(new Option('All Severities', 'all'), new Option('Critical', 'critical'), new Option('Error', 'error'), new Option('Warning', 'warn'));
+    sevSel.value = eventSeverityFilter;
+    const srcSel = el('select');
+    srcSel.append(
+      new Option('All Sources', 'all'),
+      new Option('Server', 'server'),
+      new Option('Client', 'client'),
+      new Option('Worker', 'worker'),
+      new Option('API', 'api'),
+      new Option('Cron', 'cron')
+    );
+    srcSel.value = eventSourceFilter;
+    const stSel = el('select');
+    stSel.append(new Option('Open Only', 'open'), new Option('Resolved Only', 'resolved'), new Option('All Statuses', 'all'));
+    stSel.value = eventStatusFilter;
+    toolbar.append(searchIn, sevSel, srcSel, stSel);
+    const listWrap = el('div', '', 'events-error-list');
+    const syncBadge = count => {
+      const badge = $('#nav-events-badge');
+      if (badge) {
+        badge.textContent = String(count);
+        badge.classList.toggle('danger', count > 0);
+      }
+    };
+    const mutateEvent = async (action, id, doneMsg) => {
+      try {
+        const res = await api('/api/admin/events', { action, id });
+        overviewData.errorEvents = res.errorEvents || [];
+        overviewData.unresolvedErrorCount = res.unresolvedErrorCount || 0;
+        syncBadge(overviewData.unresolvedErrorCount);
+        toast(doneMsg);
+        renderCurrentPage();
+      } catch (err) { toast(err.message, true); }
+    };
+
+    const renderEventRows = () => {
+      const q = eventQuery.trim().toLowerCase();
+      const filtered = allErrors.filter(ev => {
+        if (eventStatusFilter === 'open' && ev.resolved) return false;
+        if (eventStatusFilter === 'resolved' && !ev.resolved) return false;
+        if (eventSeverityFilter !== 'all' && ev.severity !== eventSeverityFilter) return false;
+        if (eventSourceFilter !== 'all' && ev.source !== eventSourceFilter) return false;
+        if (q && !`${ev.message} ${ev.route} ${ev.page} ${ev.userEmail} ${ev.source} ${ev.code} ${ev.stack}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      listWrap.replaceChildren();
+      if (!filtered.length) {
+        const emptyMsg = allErrors.length
+          ? 'No error events match your current filters.'
+          : 'All clear — no bugs or application errors have been reported yet.';
+        listWrap.append(el('p', emptyMsg, 'card-sub'));
+        return;
+      }
+      for (const ev of filtered) {
+        const row = el('article', '', `event-error-card${ev.resolved ? ' is-resolved' : ''} is-${ev.severity || 'error'}`);
+        const top = el('div', '', 'event-error-head');
+        const tags = el('div', '', 'event-error-tags');
+        const sevCls = ev.severity === 'critical' ? 'pill danger' : ev.severity === 'warn' ? 'pill amber' : 'pill trial';
+        tags.append(
+          el('span', (ev.severity || 'error').toUpperCase(), sevCls),
+          el('span', (ev.source || 'server').toUpperCase(), 'pill neutral')
+        );
+        if (ev.status) tags.append(el('span', `HTTP ${ev.status}`, 'pill neutral'));
+        if ((Number(ev.count) || 1) > 1) tags.append(el('span', `×${ev.count}`, 'pill comped'));
+        if (ev.resolved) tags.append(el('span', 'RESOLVED', 'pill paid'));
+
+        const tsText = ev.lastSeenAt && ev.lastSeenAt !== ev.time
+          ? `Last seen ${new Date(ev.lastSeenAt).toLocaleString()} (first ${new Date(ev.time).toLocaleString()})`
+          : new Date(ev.time).toLocaleString();
+        const acts = el('div', '', 'actions');
+        acts.append(
+          btn(ev.resolved ? 'Reopen' : 'Resolve', () => mutateEvent(ev.resolved ? 'reopen' : 'resolve', ev.id, ev.resolved ? 'Error reopened.' : 'Error marked as resolved.'), ev.resolved ? 'btn-secondary btn-sm' : 'btn-soft btn-sm'),
+          btn('Delete', () => mutateEvent('delete', ev.id, 'Error event removed.'), 'btn-danger btn-sm')
+        );
+        top.append(tags, acts);
+
+        const msgEl = el('p', ev.message || 'Application error', 'event-error-msg');
+        const metaParts = [
+          ev.userEmail ? `User: ${ev.userEmail}` : 'Anonymous visitor',
+          ev.route ? `Route: ${ev.method ? ev.method + ' ' : ''}${ev.route}` : '',
+          ev.page ? `Page: ${ev.page}` : '',
+          tsText
+        ].filter(Boolean);
+        const metaEl = el('div', metaParts.join(' · '), 'sub-meta-line');
+
+        row.append(top, msgEl, metaEl);
+        if (ev.stack) {
+          const det = el('details', '', 'event-error-details');
+          det.append(el('summary', 'View stack trace'));
+          const pre = el('pre', ev.stack, 'event-error-stack');
+          det.append(pre);
+          row.append(det);
+        }
+        listWrap.append(row);
+      }
+    };
+
+    searchIn.oninput = e => {
+      eventQuery = e.target.value;
+      renderEventRows();
+    };
+    sevSel.onchange = e => { eventSeverityFilter = e.target.value; renderEventRows(); };
+    srcSel.onchange = e => { eventSourceFilter = e.target.value; renderEventRows(); };
+    stSel.onchange = e => { eventStatusFilter = e.target.value; renderEventRows(); };
+    renderEventRows();
+    eventsCard.append(toolbar, listWrap);
+
+    const activityCard = el('section', '', 'card stack');
+    const actHead = el('div', '', 'card-head');
+    actHead.append(el('h2', 'Recent Platform Activity'), el('span', `${(d.recentEvents || []).length} events`, 'pill neutral'));
+    const actFeed = el('div', '', 'feed-list');
+    if ((d.recentEvents || []).length) {
+      for (const ev of d.recentEvents.slice(0, 30)) {
+        const r = el('div', '', 'feed-row');
+        r.append(el('span', ev.summary), el('small', new Date(ev.time).toLocaleString()));
+        actFeed.append(r);
+      }
+    } else {
+      actFeed.append(el('p', 'Recent signups, searches, payments, and error summaries appear here.', 'card-sub'));
+    }
+    activityCard.append(actHead, actFeed);
+
+    main.replaceChildren(head, kpis, eventsCard, activityCard);
     return;
   }
 
@@ -2568,7 +3114,12 @@ function renderCurrentPage() {
     const head = el('div', '', 'page-head');
     const hLeft = el('div');
     hLeft.append(el('h1', 'System Health, API Monitoring & Audit Log'), el('p', 'Real-time system API request metrics, token telemetry, environment readiness checks, co-admin permissions, and security audit logs.'));
-    head.append(hLeft, btn('Export Audit CSV', () => exportAuditCsv(d.auditLog || []), 'btn-secondary', 'fileText'));
+    const sysHeadActs = el('div', '', 'actions');
+    sysHeadActs.append(
+      btn(`Events & Errors (${d.unresolvedErrorCount || 0})`, () => { location.hash = '#events'; }, (d.unresolvedErrorCount || 0) > 0 ? 'btn-danger' : 'btn-soft', 'alertTriangle'),
+      btn('Export Audit CSV', () => exportAuditCsv(d.auditLog || []), 'btn-secondary', 'fileText')
+    );
+    head.append(hLeft, sysHeadActs);
 
     const kpis = el('div', '', 'kpi-grid-4');
     kpis.append(
@@ -2590,7 +3141,8 @@ function renderCurrentPage() {
       ['PAYSTACK_SECRET_KEY', h.paystackConfigured, 'Checkout init & verify'],
       ['BILLING_WEBHOOK_SECRET', h.webhookSecretConfigured, 'Signed Paystack/billing webhooks'],
       ['SUPABASE_URL / KEY', h.supabaseConfigured && h.supabaseConnected, 'Postgres persistence'],
-      ['GOOGLE_CLIENT_ID', h.gmailOAuthConfigured, 'Customer Gmail OAuth'],
+      ['GOOGLE_CLIENT_ID', h.gmailOAuthConfigured, 'Customer & Admin Gmail OAuth'],
+      ['RESEND_API_KEY', h.resendConfigured, h.broadcastFromEmail ? `Broadcast Mail (${h.broadcastFromEmail})` : 'Transactional Broadcast Mail to inboxes'],
       ['GEMINI_API_KEY', h.geminiConfigured, 'AI outreach personalization'],
       ['SERPER_API_KEY', h.serperConfigured, 'Google Maps & SERP discovery'],
       ['TAVILY_API_KEY', h.tavilyConfigured, 'Deep web enrichment'],
@@ -2656,72 +3208,22 @@ function renderCurrentPage() {
 
     const g = el('div', '', 'grid-2');
 
-    const annCard = el('section', '', 'card stack');
-    annCard.append(el('h2', 'Global Customer Notification Broadcast'), el('p', 'Push, pause, resume, or remove announcements in customers’ notification bells.', 'card-sub'));
-    const annForm = el('form', '', 'stack');
-    const aTitle = field('Title', 'title', '', { placeholder: 'e.g. Flash Offer: Use LAUNCH7 for 7 Days of Gold!', required: 'true' });
-    const aMsg = field('Message', 'message', '', { placeholder: 'Details shown inside customer notification bells…', required: 'true' });
-    const aTW = el('label'); aTW.append(el('span', 'Target Audience'));
-    const aT = el('select');
-    aT.append(
-      new Option('All Customers', 'all'),
-      new Option('Basic (Free) Only', 'basic'),
-      new Option('Silver Only', 'silver'),
-      new Option('Gold Only', 'gold'),
-      new Option('Premium Only', 'premium'),
-      new Option('Diamond Only', 'diamond')
+    const broadcastJumpCard = el('section', '', 'card stack');
+    const bJumpHead = el('div', '', 'card-head');
+    const activeBellCount = (d.announcements || []).filter(a => a.active !== false).length;
+    const sentMailCount = (d.broadcastEmails || []).filter(c => !c.testOnly).length;
+    bJumpHead.append(
+      el('h2', 'Customer Broadcasts & Broadcast Mail'),
+      el('span', `${activeBellCount} live · ${sentMailCount} mailed`, 'status-label ok tabular-num')
     );
-    aTW.append(aT);
-    const aBtn = btn('Publish Announcement', null, 'btn-primary', 'megaphone'); aBtn.type = 'submit';
-    annForm.append(aTitle, aMsg, aTW, aBtn);
-    annForm.onsubmit = async e => {
-      e.preventDefault();
-      try {
-        await api('/api/admin/broadcast', {
-          addAnnouncement: {
-            title: aTitle.lastChild.value.trim(),
-            message: aMsg.lastChild.value.trim(),
-            targetTier: aT.value,
-            ctaHash: '#profile'
-          }
-        });
-        toast('Published customer broadcast!');
-        loadOverview(false);
-      } catch (err) { toast(err.message, true); }
-    };
-    const aFeed = el('div', '', 'feed-list');
-    for (const a of d.announcements || []) {
-      const r = el('div', '', 'feed-row');
-      const leftBox = el('div', '', 'actions');
-      leftBox.append(
-        el('span', a.active !== false ? 'Live' : 'Paused', a.active !== false ? 'pill paid' : 'pill neutral'),
-        el('span', `[${String(a.targetTier || 'all').toUpperCase()}] ${a.title} — ${a.message}`)
-      );
-      const rActs = el('div', '', 'actions');
-      rActs.append(
-        btn(a.active !== false ? 'Pause' : 'Resume', async () => {
-          await api('/api/admin/broadcast', { toggleAnnouncementId: a.id });
-          toast(`${a.active !== false ? 'Paused' : 'Resumed'} announcement.`);
-          loadOverview(false);
-        }, 'btn-secondary btn-sm'),
-        btn('Remove', () => {
-          openConfirmDialog({
-            title: 'Remove Announcement',
-            message: `Permanently delete announcement "${a.title}"?`,
-            confirmLabel: 'Remove',
-            danger: true,
-            onConfirm: async () => {
-              await api('/api/admin/broadcast', { deleteAnnouncementId: a.id });
-              toast('Removed customer announcement.');
-              loadOverview(false);
-            }
-          });
-        }, 'btn-danger btn-sm')
-      );
-      r.append(leftBox, rActs);
-      aFeed.append(r);
-    }
-    annCard.append(annForm, aFeed);
+    broadcastJumpCard.append(
+      bJumpHead,
+      el('p', 'Global Customer Notification Broadcasts and direct user inbox Broadcast Mail live in the dedicated Broadcast Center.', 'card-sub'),
+      el('div', `Resend Relay: ${h.resendConfigured ? 'Configured' : 'Not Set'} · Gmail Sender: ${(getGmailConnectedEmail() || d.adminGmailMailbox) ? 'Connected' : 'Optional'}`, 'sub-meta-line')
+    );
+    const bJumpActs = el('div', '', 'actions');
+    bJumpActs.append(btn('Open Broadcast Center →', () => { location.hash = '#broadcast'; }, 'btn-primary', 'megaphone'));
+    broadcastJumpCard.append(bJumpActs);
 
     const coCard = el('section', '', 'card stack');
     coCard.append(el('h2', 'Super Admin & Co-Admin Access'), el('p', 'Primary Root Admin: admin@jobhunta.com. Add or revoke additional administrator emails below.', 'card-sub'));
@@ -2736,7 +3238,7 @@ function renderCurrentPage() {
     }, 'btn-soft', 'shieldCheck');
     const coActs = el('div', '', 'actions'); coActs.append(coBtn);
     coCard.append(coF, coActs);
-    g.append(annCard, coCard);
+    g.append(coCard, broadcastJumpCard);
 
     const logCard = el('section', '', 'card stack');
     const logHead = el('div', '', 'card-head');

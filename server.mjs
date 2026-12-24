@@ -756,7 +756,9 @@ function createDefaultAdminState() {
     upgradeIntents: [],
     recentEvents: [],
     announcements: [],
+    broadcastEmails: [],
     auditLog: [],
+    errorEvents: [],
     paystackLogs: [],
     apiUsageLogs: []
   };
@@ -781,7 +783,9 @@ function getAdminState() {
   if (!Array.isArray(s.upgradeIntents)) s.upgradeIntents = [];
   if (!Array.isArray(s.recentEvents)) s.recentEvents = [];
   if (!Array.isArray(s.announcements)) s.announcements = [];
+  if (!Array.isArray(s.broadcastEmails)) s.broadcastEmails = [];
   if (!Array.isArray(s.auditLog)) s.auditLog = [];
+  if (!Array.isArray(s.errorEvents)) s.errorEvents = [];
   if (!Array.isArray(s.paystackLogs)) s.paystackLogs = [];
   if (!Array.isArray(s.apiUsageLogs)) s.apiUsageLogs = [];
   return s;
@@ -2015,6 +2019,133 @@ function logAdminAudit(actorEmail, action, targetEmail = '', details = '') {
   if (s.auditLog.length > 200) s.auditLog.length = 200;
 }
 
+const ALLOWED_ERROR_SOURCES = new Set(['server', 'client', 'worker', 'api', 'cron']);
+const ALLOWED_ERROR_SEVERITIES = new Set(['critical', 'error', 'warn']);
+const clientErrorRateLimit = new Map();
+
+function redactSensitiveErrorText(raw = '', maxLen = 400) {
+  const cleaned = String(raw || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+    .replace(/\b(?:AIza[0-9A-Za-z_-]{16,}|sk-(?:proj-|live_|test_)?[0-9A-Za-z_-]{16,}|pk_(?:live|test)_[0-9A-Za-z_-]{16,}|re_[0-9A-Za-z_-]{16,}|ghp_[0-9A-Za-z]{20,})\b/g, '[redacted-key]')
+    .replace(/([?&](?:token|key|secret|password|auth|signature|code|api_key)=)[^&\s]+/gi, '$1[redacted]')
+    .replace(/(cookie|authorization|x-api-key|x-cron-secret)\s*[:=]\s*[^\s;,]+/gi, '$1=[redacted]')
+    .trim();
+  return cleaned.slice(0, maxLen);
+}
+
+function redactStackText(raw = '', maxLen = 1200) {
+  const cleaned = String(raw || '')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+    .replace(/\b(?:AIza[0-9A-Za-z_-]{16,}|sk-(?:proj-|live_|test_)?[0-9A-Za-z_-]{16,}|pk_(?:live|test)_[0-9A-Za-z_-]{16,}|re_[0-9A-Za-z_-]{16,}|ghp_[0-9A-Za-z]{20,})\b/g, '[redacted-key]')
+    .replace(/([?&](?:token|key|secret|password|auth|signature|code|api_key)=)[^&\s]+/gi, '$1[redacted]')
+    .trim();
+  return cleaned.slice(0, maxLen);
+}
+
+function checkClientErrorRateLimit(clientKey) {
+  const key = String(clientKey || 'unknown').slice(0, 120);
+  const now = Date.now();
+  const windowMs = 60_000;
+  const maxPerWindow = 20;
+  let bucket = clientErrorRateLimit.get(key);
+  if (!bucket || now - bucket.start > windowMs) {
+    bucket = { start: now, count: 0 };
+    clientErrorRateLimit.set(key, bucket);
+  }
+  if (clientErrorRateLimit.size > 500) {
+    for (const [k, v] of clientErrorRateLimit) {
+      if (now - v.start > windowMs) clientErrorRateLimit.delete(k);
+    }
+  }
+  bucket.count += 1;
+  return bucket.count <= maxPerWindow;
+}
+
+export function logAppError({
+  source = 'server',
+  severity = 'error',
+  code = '',
+  status = null,
+  route = '',
+  method = '',
+  page = '',
+  message = '',
+  stack = '',
+  userId = null,
+  userEmail = ''
+} = {}) {
+  try {
+    const s = getAdminState();
+    const safeSource = ALLOWED_ERROR_SOURCES.has(String(source || '').toLowerCase())
+      ? String(source).toLowerCase()
+      : 'server';
+    const safeSeverity = ALLOWED_ERROR_SEVERITIES.has(String(severity || '').toLowerCase())
+      ? String(severity).toLowerCase()
+      : 'error';
+    const safeRoute = redactSensitiveErrorText(route, 180);
+    const safePage = redactSensitiveErrorText(page, 180);
+    const safeCode = redactSensitiveErrorText(code, 64);
+    const safeMethod = String(method || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 10);
+    const safeMessage = redactSensitiveErrorText(message || 'Unexpected application error.', 400);
+    const safeStack = redactStackText(stack, 1200);
+    const safeUserEmail = redactSensitiveErrorText(userEmail || '', 160);
+    const safeStatus = Number.isFinite(Number(status)) && Number(status) >= 100 && Number(status) < 600
+      ? Math.round(Number(status))
+      : null;
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const dedupeKey = `${safeSource}|${safeRoute}|${safeStatus || ''}|${safeCode}|${safeMessage.slice(0, 160)}`;
+    const existing = s.errorEvents.find(ev =>
+      !ev.resolved &&
+      ev.dedupeKey === dedupeKey &&
+      (nowMs - Date.parse(ev.lastSeenAt || ev.time || '')) < 10 * 60_000
+    );
+    if (existing) {
+      existing.count = Math.min(9999, (Number(existing.count) || 1) + 1);
+      existing.lastSeenAt = nowIso;
+      if (safeStack && !existing.stack) existing.stack = safeStack;
+      if (safeUserEmail && !existing.userEmail) existing.userEmail = safeUserEmail;
+      saveAdminState(false).catch(() => {});
+      return existing;
+    }
+    const entry = {
+      id: randomUUID(),
+      time: nowIso,
+      lastSeenAt: nowIso,
+      count: 1,
+      resolved: false,
+      resolvedAt: null,
+      resolvedBy: '',
+      source: safeSource,
+      severity: safeSeverity,
+      status: safeStatus,
+      code: safeCode,
+      method: safeMethod,
+      route: safeRoute,
+      page: safePage,
+      userId: userId ? String(userId).slice(0, 80) : null,
+      userEmail: safeUserEmail,
+      message: safeMessage,
+      stack: safeStack,
+      dedupeKey
+    };
+    s.errorEvents.unshift(entry);
+    if (s.errorEvents.length > 250) s.errorEvents.length = 250;
+    s.recentEvents.unshift({
+      id: entry.id,
+      type: 'error',
+      summary: `[${safeSeverity.toUpperCase()} · ${safeSource}] ${safeMessage.slice(0, 120)}${safeRoute ? ` (${safeRoute})` : ''}`,
+      time: nowIso
+    });
+    if (s.recentEvents.length > 80) s.recentEvents.length = 80;
+    saveAdminState(false).catch(() => {});
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
 export function logPaystackEvent({
   kind = 'event',
   event = '',
@@ -2723,7 +2854,10 @@ export async function computeAdminOverview() {
     annualDiscountPct: Math.round(ANNUAL_BILLING_DISCOUNT * 100),
     coAdmins: s.coAdmins,
     announcements: s.announcements,
+    broadcastEmails: s.broadcastEmails.slice(0, 60),
     auditLog: s.auditLog.slice(0, 120),
+    errorEvents: s.errorEvents.slice(0, 150).map(({ dedupeKey, ...rest }) => rest),
+    unresolvedErrorCount: s.errorEvents.filter(ev => !ev.resolved).length,
     apiUsageLogs: s.apiUsageLogs.slice(0, 150),
     apiUsage: (() => {
       const nowMs = Date.now();
@@ -2797,6 +2931,9 @@ export async function computeAdminOverview() {
       tavilyConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
       googleMapsConfigured: Boolean(process.env.GOOGLE_MAPS_API_KEY?.trim()),
       twilioConfigured: Boolean(process.env.TWILIO_ACCOUNT_SID?.trim() && process.env.TWILIO_AUTH_TOKEN?.trim()),
+      resendConfigured: Boolean(process.env.RESEND_API_KEY?.trim()),
+      broadcastFromEmail: String(process.env.BROADCAST_FROM_EMAIL || '').trim(),
+      broadcastMailConfigured: Boolean(process.env.RESEND_API_KEY?.trim() || gmailConfigured),
       webhookSecretConfigured: Boolean(process.env.BILLING_WEBHOOK_SECRET?.trim() || paystackCfg.enabled),
       paystackConfigured: paystackCfg.enabled,
       paystackCurrency: paystackCfg.pinnedCurrency || 'Auto',
@@ -3383,6 +3520,250 @@ async function send(session, data) {
   })();
   session.sends.set(key, operation);
   return operation;
+}
+
+export function escapeBroadcastHtml(value = '') {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function encodeMimeSubjectHeader(subject = '') {
+  const clean = String(subject || '').replace(/[\r\n]+/g, ' ').trim();
+  const subjectParts = [];
+  let subjectPart = '';
+  for (const character of clean) {
+    if (Buffer.byteLength(subjectPart + character) > 42) {
+      subjectParts.push(subjectPart);
+      subjectPart = '';
+    }
+    subjectPart += character;
+  }
+  if (subjectPart || !subjectParts.length) subjectParts.push(subjectPart);
+  return subjectParts.map(part => '=?UTF-8?B?' + Buffer.from(part).toString('base64') + '?=').join('\r\n ');
+}
+
+export function buildBroadcastEmailContent({
+  subject = '',
+  body = '',
+  ctaLabel = '',
+  ctaUrl = '',
+  brandName = 'Job Hunta',
+  recipientName = ''
+} = {}) {
+  const cleanSubject = String(subject || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 160);
+  const cleanBody = String(body || '').replace(/\r\n/g, '\n').trim();
+  const safeCtaLabel = String(ctaLabel || '').trim().slice(0, 60);
+  let safeCtaUrl = '';
+  if (ctaUrl) {
+    try {
+      const parsed = new URL(String(ctaUrl).trim());
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        safeCtaUrl = parsed.toString();
+      }
+    } catch {}
+  }
+
+  const greeting = recipientName ? `Hi ${recipientName},\n\n` : '';
+  const textCta = safeCtaLabel && safeCtaUrl ? `\n\n${safeCtaLabel}: ${safeCtaUrl}` : '';
+  const textBody = `${greeting}${cleanBody}${textCta}\n\n— The ${brandName} Team`;
+
+  const paragraphsHtml = cleanBody
+    .split(/\n{2,}/)
+    .map(p => p.trim())
+    .filter(Boolean)
+    .map(p => `<p style="margin:0 0 16px;font-size:15px;line-height:1.65;color:#1e293b;">${escapeBroadcastHtml(p).replace(/\n/g, '<br>')}</p>`)
+    .join('');
+
+  const greetingHtml = recipientName
+    ? `<p style="margin:0 0 16px;font-size:15px;line-height:1.65;color:#0f172a;font-weight:600;">Hi ${escapeBroadcastHtml(recipientName)},</p>`
+    : '';
+
+  const ctaHtml = safeCtaLabel && safeCtaUrl
+    ? `<div style="margin:24px 0 8px;"><a href="${escapeBroadcastHtml(safeCtaUrl)}" style="display:inline-block;padding:12px 22px;background:#059669;color:#ffffff;text-decoration:none;border-radius:9px;font-weight:600;font-size:14px;">${escapeBroadcastHtml(safeCtaLabel)}</a></div>`
+    : '';
+
+  const htmlBody = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeBroadcastHtml(cleanSubject)}</title></head>
+<body style="margin:0;padding:24px 12px;background:#f4f7f6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#0f172a;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;">
+    <tr>
+      <td style="padding:22px 28px;background:#0c171b;color:#ffffff;">
+        <div style="font-size:12px;letter-spacing:0.08em;text-transform:uppercase;color:#6ee7b7;font-weight:700;margin-bottom:6px;">${escapeBroadcastHtml(brandName)}</div>
+        <h1 style="margin:0;font-size:20px;line-height:1.35;font-weight:700;color:#ffffff;">${escapeBroadcastHtml(cleanSubject)}</h1>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:26px 28px;">
+        ${greetingHtml}${paragraphsHtml}${ctaHtml}
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:16px 28px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:12px;line-height:1.5;color:#64748b;">
+        Sent by ${escapeBroadcastHtml(brandName)}. Reply to this email if you need help from our team.
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+  return { subject: cleanSubject, textBody, htmlBody };
+}
+
+export function resolveBroadcastRecipients({
+  allUsers = [],
+  adminState = {},
+  audience = 'all',
+  customEmails = [],
+  excludeSuspended = true
+} = {}) {
+  const targetAudience = String(audience || 'all').trim().toLowerCase();
+  const userMeta = adminState?.userMeta || {};
+  const byEmail = new Map();
+
+  for (const u of Array.isArray(allUsers) ? allUsers : []) {
+    const email = String(u?.email || '').trim().toLowerCase();
+    if (!validEmail(email)) continue;
+    const meta = (u?.id && userMeta[u.id]) || {};
+    if (excludeSuspended && meta.status === 'suspended') continue;
+    const quota = getUserQuotaStatus(u);
+    const tier = String(quota?.tier || u?.tier || 'basic').toLowerCase();
+    if (!byEmail.has(email)) {
+      byEmail.set(email, {
+        userId: u?.id || '',
+        email,
+        name: String(u?.name || '').trim(),
+        tier
+      });
+    }
+  }
+
+  if (targetAudience === 'custom') {
+    const out = [];
+    const seen = new Set();
+    for (const raw of Array.isArray(customEmails) ? customEmails : []) {
+      const clean = String(raw || '').trim().toLowerCase();
+      if (!validEmail(clean) || seen.has(clean)) continue;
+      seen.add(clean);
+      const existing = byEmail.get(clean);
+      out.push(existing || { userId: '', email: clean, name: '', tier: 'custom' });
+    }
+    return out;
+  }
+
+  const allRecipients = [...byEmail.values()];
+  if (targetAudience === 'all') return allRecipients;
+  if (Object.hasOwn(USER_TIERS, targetAudience)) {
+    return allRecipients.filter(r => r.tier === targetAudience);
+  }
+  return [];
+}
+
+async function fetchAllUsersForBroadcast() {
+  if (supabaseConfigured) {
+    const uRes = await fetch(`${supabaseUrl}/rest/v1/jobhunta_users?select=id,email,name,tier,usage_date&order=created_at.desc&limit=5000`, {
+      headers: supabaseHeaders(),
+      signal: AbortSignal.timeout(9000)
+    }).catch(() => null);
+    if (!uRes?.ok) fail(503, 'Could not load registered user recipients from Supabase.');
+    const rows = await uRes.json().catch(() => []);
+    return Array.isArray(rows) ? rows : [];
+  }
+  return store.users.map(u => ({ ...u }));
+}
+
+async function deliverBroadcastEmail({
+  to,
+  subject,
+  textBody,
+  htmlBody,
+  replyTo = '',
+  adminSession = null,
+  preferredChannel = 'auto'
+}) {
+  const resendKey = String(process.env.RESEND_API_KEY || '').trim();
+  const hasGmail = Boolean(adminSession?.mailbox && (adminSession?.bearerToken || adminSession?.tokens));
+  const channelPref = ['auto', 'resend', 'gmail'].includes(preferredChannel) ? preferredChannel : 'auto';
+
+  let chosen = '';
+  if (channelPref === 'resend') {
+    if (!resendKey) fail(503, 'RESEND_API_KEY is not configured on the server.');
+    chosen = 'resend';
+  } else if (channelPref === 'gmail') {
+    if (!hasGmail) fail(401, 'Connect an Admin Gmail sender mailbox first or switch delivery to Auto.');
+    chosen = 'gmail';
+  } else {
+    chosen = resendKey ? 'resend' : hasGmail ? 'gmail' : '';
+  }
+
+  if (!chosen) {
+    fail(503, 'No email delivery provider is ready. Add RESEND_API_KEY in server environment variables or connect your Admin Gmail sender.');
+  }
+
+  if (chosen === 'resend') {
+    const configuredFrom = String(process.env.BROADCAST_FROM_EMAIL || '').trim();
+    const fromHeader = configuredFrom || 'Job Hunta <onboarding@resend.dev>';
+    const startMs = Date.now();
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${resendKey}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        from: fromHeader,
+        to: [to],
+        subject,
+        text: textBody,
+        html: htmlBody,
+        ...(validEmail(replyTo) ? { reply_to: replyTo } : {})
+      }),
+      signal: AbortSignal.timeout(12000)
+    });
+    const payload = await res.json().catch(() => ({}));
+    trackApiUsage({
+      service: 'resend',
+      endpoint: 'emails',
+      method: 'POST',
+      status: res.status,
+      latencyMs: Date.now() - startMs,
+      source: 'admin_broadcast',
+      message: res.ok ? `Delivered to ${to}` : String(payload?.message || payload?.error || 'Resend error').slice(0, 120)
+    });
+    if (!res.ok) {
+      const err = new Error(String(payload?.message || payload?.error || `Email delivery failed (${res.status})`));
+      err.providerRejected = res.status < 500;
+      throw err;
+    }
+    return { provider: 'resend', id: payload?.id || '' };
+  }
+
+  const extraHeaders = [];
+  if (validEmail(replyTo) && replyTo.toLowerCase() !== String(adminSession.mailbox || '').toLowerCase()) {
+    extraHeaders.push(`Reply-To: ${replyTo}`);
+  }
+  const raw = buildRawMimeMessage({
+    from: adminSession.mailbox,
+    to,
+    encodedSubject: encodeMimeSubjectHeader(subject),
+    extraHeaders,
+    body: textBody,
+    htmlBody
+  });
+  const sent = await gmail(adminSession, 'messages/send', { raw });
+  trackApiUsage({
+    service: 'gmail',
+    endpoint: 'messages/send',
+    method: 'POST',
+    status: 200,
+    source: 'admin_broadcast',
+    message: `Broadcast mail to ${to}`
+  });
+  return { provider: 'gmail', id: sent?.id || '' };
 }
 
 export function attachResearchReceipts(jobs, registry) {
@@ -12849,7 +13230,14 @@ export async function handleRequest(req, res) {
     }
     if (req.method === 'GET' && path === '/api/admin/overview') {
       await requireAdmin(session);
-      return json(await computeAdminOverview());
+      let adminGmailMailbox = session.mailbox || '';
+      if (!adminGmailMailbox && reqBearerToken) {
+        try {
+          adminGmailMailbox = await resolveBearerMailbox(reqBearerToken, session.userId);
+        } catch {}
+      }
+      const overview = await computeAdminOverview();
+      return json({ ...overview, adminGmailMailbox });
     }
     if (req.method === 'POST' && path === '/api/admin/create-user') {
       const adminRecord = await requireAdmin(session);
@@ -13360,6 +13748,256 @@ export async function handleRequest(req, res) {
       await saveAdminState(true);
       return json({ ok: true, announcements: s.announcements, coAdmins: s.coAdmins });
     }
+    if (req.method === 'POST' && path === '/api/admin/broadcast-mail') {
+      const adminRecord = await requireAdmin(session);
+      const gmailAdminSession = await gmailSessionForRequest();
+      const bodyData = await readJson(req);
+      const subject = String(bodyData.subject || '').trim();
+      const messageBody = String(bodyData.body || '').trim();
+      if (!subject || /[\r\n]/.test(subject) || subject.length > 160) {
+        fail(400, 'Enter a valid email subject (1–160 characters, single line).');
+      }
+      if (!messageBody || messageBody.length > 12000) {
+        fail(400, 'Enter a valid broadcast email message (1–12,000 characters).');
+      }
+      const audience = String(bodyData.audience || 'all').trim().toLowerCase();
+      const channel = ['auto', 'resend', 'gmail'].includes(String(bodyData.channel || '').toLowerCase())
+        ? String(bodyData.channel).toLowerCase()
+        : 'auto';
+      const testOnly = Boolean(bodyData.testOnly);
+      const ctaLabel = String(bodyData.ctaLabel || '').trim().slice(0, 60);
+      let ctaUrl = String(bodyData.ctaUrl || '').trim().slice(0, 400);
+      if (ctaLabel && !ctaUrl) {
+        ctaUrl = `${originFrom(req)}/app?view=app`;
+      }
+      if (ctaUrl) {
+        try {
+          const parsedUrl = new URL(ctaUrl);
+          if (!['http:', 'https:'].includes(parsedUrl.protocol)) ctaUrl = '';
+        } catch {
+          fail(400, 'Enter a valid http(s) call-to-action link.');
+        }
+      }
+
+      const s = getAdminState();
+      let recipients = [];
+      if (testOnly) {
+        const testEmail = String(bodyData.testEmail || adminRecord.email || '').trim().toLowerCase();
+        if (!validEmail(testEmail)) fail(400, 'Enter a valid test recipient email address.');
+        recipients = [{ userId: adminRecord.id, email: testEmail, name: adminRecord.name || 'Admin', tier: 'admin' }];
+      } else {
+        const customEmails = Array.isArray(bodyData.customEmails)
+          ? bodyData.customEmails
+          : String(bodyData.customEmails || '').split(/[\s,;]+/).filter(Boolean);
+        const allUsers = await fetchAllUsersForBroadcast();
+        recipients = resolveBroadcastRecipients({
+          allUsers,
+          adminState: s,
+          audience,
+          customEmails,
+          excludeSuspended: true
+        });
+        if (!recipients.length) {
+          fail(400, 'No matching active user email addresses were found for that audience.');
+        }
+        if (recipients.length > 250) {
+          recipients = recipients.slice(0, 250);
+        }
+      }
+
+      let sentCount = 0;
+      let failedCount = 0;
+      let usedProvider = '';
+      const failures = [];
+      for (let i = 0; i < recipients.length; i++) {
+        const recipient = recipients[i];
+        const rendered = buildBroadcastEmailContent({
+          subject: testOnly ? `[TEST] ${subject}` : subject,
+          body: messageBody,
+          ctaLabel,
+          ctaUrl,
+          recipientName: recipient.name
+        });
+        try {
+          const sent = await deliverBroadcastEmail({
+            to: recipient.email,
+            subject: rendered.subject,
+            textBody: rendered.textBody,
+            htmlBody: rendered.htmlBody,
+            replyTo: adminRecord.email,
+            adminSession: gmailAdminSession,
+            preferredChannel: channel
+          });
+          sentCount++;
+          usedProvider = sent.provider;
+        } catch (err) {
+          if (err?.statusCode === 401 || err?.statusCode === 503) {
+            throw err;
+          }
+          failedCount++;
+          if (failures.length < 10) {
+            failures.push({
+              email: recipient.email,
+              reason: redactSensitiveErrorText(err?.message || 'Delivery failed').slice(0, 180)
+            });
+          }
+        }
+        if (recipients.length > 10 && i < recipients.length - 1) {
+          await new Promise(r => setTimeout(r, 40));
+        }
+      }
+
+      if (failedCount > 0) {
+        logAppError({
+          source: 'api',
+          severity: sentCount === 0 ? 'error' : 'warn',
+          status: sentCount === 0 ? 502 : 207,
+          route: '/api/admin/broadcast-mail',
+          method: 'POST',
+          message: `Broadcast mail "${subject}" had ${failedCount}/${recipients.length} delivery failure(s): ${failures[0]?.reason || 'provider error'}`,
+          userId: adminRecord.id,
+          userEmail: adminRecord.email
+        });
+      }
+
+      let inAppAnnouncement = null;
+      if (!testOnly && sentCount > 0 && bodyData.alsoNotifyInApp) {
+        const bellTier = Object.hasOwn(USER_TIERS, audience) ? audience : 'all';
+        inAppAnnouncement = {
+          id: randomUUID(),
+          title: subject.slice(0, 100),
+          message: messageBody.slice(0, 320),
+          targetTier: bellTier,
+          ctaHash: '#profile',
+          active: true,
+          createdAt: new Date().toISOString()
+        };
+        s.announcements.unshift(inAppAnnouncement);
+      }
+
+      const campaign = {
+        id: randomUUID(),
+        subject,
+        preview: messageBody.slice(0, 180),
+        audience: testOnly ? 'test' : audience,
+        testOnly,
+        recipientCount: recipients.length,
+        sentCount,
+        failedCount,
+        provider: usedProvider || (channel !== 'auto' ? channel : (process.env.RESEND_API_KEY?.trim() ? 'resend' : 'gmail')),
+        senderEmail: usedProvider === 'gmail' ? (gmailAdminSession.mailbox || adminRecord.email) : (process.env.BROADCAST_FROM_EMAIL?.trim() || adminRecord.email),
+        alsoNotifiedInApp: Boolean(inAppAnnouncement),
+        sentBy: adminRecord.email,
+        createdAt: new Date().toISOString(),
+        failures
+      };
+      s.broadcastEmails.unshift(campaign);
+      if (s.broadcastEmails.length > 100) s.broadcastEmails.length = 100;
+
+      logAdminAudit(
+        adminRecord.email,
+        testOnly ? 'broadcast_mail_test' : 'broadcast_mail',
+        testOnly ? recipients[0]?.email : audience,
+        `${testOnly ? 'Test sent' : 'Sent'} "${subject}" (${sentCount}/${recipients.length} delivered via ${campaign.provider})`
+      );
+      await saveAdminState(true);
+
+      if (sentCount === 0 && failedCount > 0) {
+        fail(502, failures[0]?.reason || 'Could not deliver broadcast email. Check your email sender configuration.');
+      }
+
+      return json({
+        ok: true,
+        campaign,
+        broadcastEmails: s.broadcastEmails.slice(0, 60),
+        announcements: s.announcements
+      });
+    }
+    if (req.method === 'POST' && path === '/api/client-errors') {
+      const fwdIp = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+      const clientKey = session.userId || fwdIp || req.socket?.remoteAddress || 'anon';
+      if (!checkClientErrorRateLimit(clientKey)) {
+        return json({ ok: false, throttled: true }, 429);
+      }
+      const body = await readJson(req, 8192).catch(() => ({}));
+      const rawMessage = String(body?.message || '').trim();
+      if (!rawMessage) return json({ ok: false }, 400);
+      let userEmail = '';
+      if (session.userId) {
+        const u = await findUserById(session.userId).catch(() => null);
+        userEmail = u?.email || '';
+      }
+      const clientSource = String(body?.source || '').toLowerCase();
+      const recorded = logAppError({
+        source: (clientSource === 'worker' || clientSource === 'api') ? clientSource : 'client',
+        severity: ALLOWED_ERROR_SEVERITIES.has(String(body?.severity || '').toLowerCase()) ? body.severity : 'error',
+        code: body?.code || '',
+        status: body?.status ?? null,
+        route: body?.route || '',
+        method: body?.method || '',
+        page: body?.page || '',
+        message: rawMessage,
+        stack: body?.stack || '',
+        userId: session.userId || null,
+        userEmail
+      });
+      return json({ ok: true, id: recorded?.id || null });
+    }
+    if (req.method === 'POST' && path === '/api/admin/events') {
+      const adminRecord = await requireAdmin(session);
+      const body = await readJson(req, 16384);
+      const s = getAdminState();
+      const action = String(body?.action || '').trim().toLowerCase();
+      const targetId = String(body?.id || '').trim();
+      if (action === 'resolve' && targetId) {
+        const ev = s.errorEvents.find(item => item.id === targetId);
+        if (ev) {
+          ev.resolved = true;
+          ev.resolvedAt = new Date().toISOString();
+          ev.resolvedBy = adminRecord.email;
+          logAdminAudit(adminRecord.email, 'resolve_error', ev.userEmail || '', `Resolved [${ev.source}] ${ev.message.slice(0, 140)}`);
+        }
+      } else if (action === 'reopen' && targetId) {
+        const ev = s.errorEvents.find(item => item.id === targetId);
+        if (ev) {
+          ev.resolved = false;
+          ev.resolvedAt = null;
+          ev.resolvedBy = '';
+          logAdminAudit(adminRecord.email, 'reopen_error', ev.userEmail || '', `Reopened [${ev.source}] ${ev.message.slice(0, 140)}`);
+        }
+      } else if (action === 'delete' && targetId) {
+        const idx = s.errorEvents.findIndex(item => item.id === targetId);
+        if (idx >= 0) {
+          const [removed] = s.errorEvents.splice(idx, 1);
+          logAdminAudit(adminRecord.email, 'delete_error', removed.userEmail || '', `Deleted [${removed.source}] ${removed.message.slice(0, 140)}`);
+        }
+      } else if (action === 'resolve_all') {
+        const nowIso = new Date().toISOString();
+        let count = 0;
+        for (const ev of s.errorEvents) {
+          if (!ev.resolved) {
+            ev.resolved = true;
+            ev.resolvedAt = nowIso;
+            ev.resolvedBy = adminRecord.email;
+            count += 1;
+          }
+        }
+        if (count > 0) logAdminAudit(adminRecord.email, 'resolve_all_errors', '', `Marked ${count} error events as resolved`);
+      } else if (action === 'clear_resolved') {
+        const before = s.errorEvents.length;
+        s.errorEvents = s.errorEvents.filter(ev => !ev.resolved);
+        const removed = before - s.errorEvents.length;
+        if (removed > 0) logAdminAudit(adminRecord.email, 'clear_resolved_errors', '', `Cleared ${removed} resolved error events`);
+      } else {
+        fail(400, 'Invalid event management action.');
+      }
+      await saveAdminState(true);
+      return json({
+        ok: true,
+        errorEvents: s.errorEvents.slice(0, 150).map(({ dedupeKey, ...rest }) => rest),
+        unresolvedErrorCount: s.errorEvents.filter(ev => !ev.resolved).length
+      });
+    }
     if (req.method === 'POST' && path === '/api/b2b/search') {
       if (!session.userId) fail(401, 'Sign in to search the Job Hunta B2B Contact Database.');
       const userRecord = await findUserById(session.userId);
@@ -13610,7 +14248,29 @@ export async function handleRequest(req, res) {
     }
     return json({ error: 'Page not found.' }, 404);
   } catch (error) {
-    return json({ error: error.status ? error.message : 'Job Hunta could not complete the request.' }, error.status || 500);
+    const status = Number(error?.status) || 500;
+    const isServerError = status >= 500;
+    if (isServerError) {
+      let reqPath = '';
+      try {
+        const parsed = new URL(req.url || '/', 'http://localhost');
+        reqPath = parsed.searchParams.get('__path') || parsed.pathname || '';
+      } catch {
+        reqPath = String(req.url || '').split('?')[0];
+      }
+      logAppError({
+        source: reqPath.startsWith('/api/cron/') ? 'cron' : 'server',
+        severity: 'critical',
+        status,
+        code: error?.code || error?.name || 'INTERNAL_ERROR',
+        route: reqPath,
+        method: req.method || '',
+        message: error?.message || 'Unhandled server error',
+        stack: error?.stack || ''
+      });
+      return json({ error: 'Something went wrong on our end. Our team has been notified.' }, status);
+    }
+    return json({ error: error?.message || 'Request could not be completed.' }, status);
   }
 }
 

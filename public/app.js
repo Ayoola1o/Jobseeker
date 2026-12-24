@@ -62,6 +62,79 @@ window.addEventListener('gmp-quota-exceeded', () => {
   if (banner) banner.hidden = false;
 });
 
+const clientErrorReportCache = new Map();
+function reportAppError(source, errorOrMessage, extra = {}) {
+  try {
+    if (typeof fetch !== 'function') return;
+    const rawMsg = errorOrMessage instanceof Error
+      ? errorOrMessage.message
+      : String(errorOrMessage || 'Unexpected error');
+    const message = rawMsg.trim().slice(0, 380);
+    if (!message) return;
+    // Skip ordinary user/validation/auth/abort noise
+    const status = Number(extra.status) || Number(errorOrMessage?.status) || null;
+    if (status && status >= 400 && status < 500 && status !== 429 && extra.force !== true) return;
+    if (/AbortError|Failed to fetch dynamically imported|ResizeObserver loop/i.test(message) && extra.force !== true) return;
+    const route = String(extra.route || '').slice(0, 160);
+    const key = `${source}|${route}|${status || ''}|${message.slice(0, 100)}`;
+    const now = Date.now();
+    const lastSent = clientErrorReportCache.get(key) || 0;
+    if (now - lastSent < 60_000) return;
+    clientErrorReportCache.set(key, now);
+    if (clientErrorReportCache.size > 100) {
+      for (const [k, ts] of clientErrorReportCache) {
+        if (now - ts > 60_000) clientErrorReportCache.delete(k);
+      }
+    }
+    const stack = errorOrMessage instanceof Error && errorOrMessage.stack
+      ? String(errorOrMessage.stack).slice(0, 1000)
+      : String(extra.stack || '').slice(0, 1000);
+    const payload = JSON.stringify({
+      source: (source === 'worker' || source === 'api') ? source : 'client',
+      severity: extra.severity || (status && status >= 500 ? 'critical' : 'error'),
+      code: String(extra.code || errorOrMessage?.name || '').slice(0, 60),
+      status,
+      route,
+      method: extra.method || '',
+      page: String(location?.pathname + (location?.hash || '')).slice(0, 160),
+      message,
+      stack
+    });
+    fetch('/api/client-errors', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+      keepalive: true
+    }).catch(() => {});
+  } catch {}
+}
+
+window.addEventListener('error', event => {
+  if (!event?.message && !event?.error) return;
+  reportAppError('client', event.error || event.message, {
+    severity: 'error',
+    route: event.filename ? String(event.filename).replace(location.origin, '') : ''
+  });
+});
+
+window.addEventListener('unhandledrejection', event => {
+  const reason = event?.reason;
+  if (!reason) return;
+  reportAppError('client', reason instanceof Error ? reason : String(reason), {
+    severity: 'error',
+    code: 'UnhandledRejection'
+  });
+});
+
+function sanitizeUserErrorMessage(rawMessage = '', status = 0) {
+  if (currentUser?.isAdmin) return String(rawMessage || 'Something went wrong.');
+  const msg = String(rawMessage || '').trim();
+  if (status >= 500 || /SESSION_SECRET|CRON_SECRET|QStash|Supabase|Vercel environment|invalid response \(HTTP|stack|TypeError|ReferenceError|ECONN|ETIMEDOUT/i.test(msg)) {
+    return 'Something went wrong on our end. Our team has been notified—please try again shortly.';
+  }
+  return msg || 'Could not complete that request. Please try again.';
+}
+
 const defaultTemplates = [
   {
     id: 'intro',
@@ -1626,16 +1699,35 @@ async function api(path, payload) {
   try {
     data = text ? JSON.parse(text) : {};
   } catch {
-    throw new Error(`Server returned an invalid response (HTTP ${response.status}).`);
+    reportAppError('api', `Invalid JSON response (HTTP ${response.status})`, {
+      severity: response.status >= 500 ? 'critical' : 'error',
+      status: response.status,
+      route: path,
+      method: payload === undefined ? 'GET' : 'POST',
+      force: true
+    });
+    const parseErr = new Error(sanitizeUserErrorMessage(`Server returned an invalid response (HTTP ${response.status}).`, response.status || 500));
+    parseErr.status = response.status;
+    throw parseErr;
   }
   if (!response.ok) {
-    const errMsg = data.error || 'Request failed.';
-    if (response.status === 401 && gmailToken && /gmail|mailbox/i.test(errMsg)) {
+    const rawErrMsg = data.error || 'Request failed.';
+    if (response.status >= 500 || /SESSION_SECRET|CRON_SECRET|QStash|Supabase/i.test(rawErrMsg)) {
+      reportAppError('api', rawErrMsg, {
+        severity: response.status >= 500 ? 'critical' : 'error',
+        status: response.status,
+        route: path,
+        method: payload === undefined ? 'GET' : 'POST',
+        force: true
+      });
+    }
+    const errMsg = sanitizeUserErrorMessage(rawErrMsg, response.status);
+    if (response.status === 401 && gmailToken && /gmail|mailbox/i.test(rawErrMsg)) {
       forgetGmailTokenOnly();
       if (account) account.mailbox = null;
       renderAccount();
     }
-    if (response.status === 429 || /limit|quota/i.test(errMsg)) {
+    if (response.status === 429 || /limit|quota/i.test(rawErrMsg)) {
       pushNotification({
         icon: 'barChart',
         tone: 'warn',
@@ -2875,6 +2967,11 @@ function ensureAgentBackgroundWorker(options = {}) {
         }
         if (msg.type === 'error') {
           agentBgWorkerState.lastError = String(msg.message || 'Background polling error.');
+          reportAppError('worker', agentBgWorkerState.lastError, {
+            severity: 'warn',
+            route: '/agent-worker.js',
+            force: true
+          });
           if (typeof agentBgWorkerSubscriber === 'function') {
             agentBgWorkerSubscriber({ type: 'error', message: agentBgWorkerState.lastError, state: { ...agentBgWorkerState } });
           }
@@ -2884,7 +2981,12 @@ function ensureAgentBackgroundWorker(options = {}) {
           stopAgentBackgroundWorker();
         }
       };
-      agentBgWorker.onerror = () => {
+      agentBgWorker.onerror = event => {
+        reportAppError('worker', event?.message || 'Background worker failed to initialize.', {
+          severity: 'error',
+          route: '/agent-worker.js',
+          force: true
+        });
         agentBgWorkerState.mode = 'fallback';
         agentBgWorkerState.running = false;
         try { agentBgWorker?.terminate(); } catch {}
@@ -4382,12 +4484,21 @@ async function renderAgentStudio() {
   tabBar.setAttribute('role', 'tablist');
   tabBar.setAttribute('aria-label', 'Agent Studio views');
   const tabButtons = {};
-  const tabDefs = [
-    ['studio', 'Studio'],
-    ['metrics', 'Metrics'],
-    ['diagnostics', 'Diagnostics'],
-    ['simulation', 'Simulation']
-  ];
+  const isAdminViewer = Boolean(currentUser?.isAdmin);
+  const tabDefs = isAdminViewer
+    ? [
+        ['studio', 'Studio'],
+        ['metrics', 'Metrics'],
+        ['diagnostics', 'Diagnostics'],
+        ['simulation', 'Simulation']
+      ]
+    : [
+        ['studio', 'Studio'],
+        ['metrics', 'Metrics']
+      ];
+  if (!isAdminViewer && (selectedAgentTab === 'diagnostics' || selectedAgentTab === 'simulation')) {
+    selectedAgentTab = 'studio';
+  }
   for (const [id, label] of tabDefs) {
     const tabBtn = document.createElement('button');
     tabBtn.type = 'button';
@@ -5627,8 +5738,9 @@ async function renderAgentStudio() {
       renderDiagnosticsPanel(data);
       return { ok: true };
     } catch (error) {
-      metricsStatus.textContent = error.message;
-      diagnosticsStatus.textContent = error.message;
+      const safeMsg = sanitizeUserErrorMessage(error?.message, error?.status || 0);
+      metricsStatus.textContent = safeMsg;
+      if (isAdminViewer) diagnosticsStatus.textContent = error.message;
       const isRetryable = error?.status === 429 || (error?.status >= 500) || error?.name === 'TypeError' || /\b(503|502|504)\b/.test(error?.message || '');
       return { ok: false, retryable: isRetryable, retryAfterMs: error?.retryAfterMs || 0, status: error?.status || 0 };
     }
@@ -5660,25 +5772,42 @@ async function renderAgentStudio() {
     const infoWrap = create('div', '', 'agent-worker-info');
     const indicator = create('span', '', `agent-worker-indicator is-${stripState}`);
     indicator.setAttribute('aria-hidden', 'true');
-    const primaryLabel = isWebWorker
-      ? (activeCount > 0
-          ? `Background Web Worker active · ${activeCount} running`
-          : 'Background Web Worker monitoring queue')
-      : (activeCount > 0
-          ? `Standard polling active · ${activeCount} running`
-          : 'Queue idle · Monitoring for new runs');
+    const primaryLabel = isAdminViewer
+      ? (isWebWorker
+          ? (activeCount > 0
+              ? `Background Web Worker active · ${activeCount} running`
+              : 'Background Web Worker monitoring queue')
+          : (activeCount > 0
+              ? `Standard polling active · ${activeCount} running`
+              : 'Queue idle · Monitoring for new runs'))
+      : (inCooldown || agentBgWorkerState.failures > 0
+          ? 'Updates paused briefly'
+          : (activeCount > 0
+              ? `${activeCount} investigation${activeCount === 1 ? '' : 's'} running`
+              : 'Ready for new investigations'));
     const details = [];
-    if (agentBgWorkerState.lastTickAt) details.push(`Checked ${formatRelativeAgo(agentBgWorkerState.lastTickAt)}`);
-    if (agentBgWorkerState.intervalMs) details.push(`Next ${Math.max(1, Math.round(agentBgWorkerState.intervalMs / 1000))}s`);
-    if (inCooldown) {
-      details.push(`Provider cooldown (${fmtDuration(cooldownMs - Date.now())})`);
-    } else if (latestServerWorkerStatus?.lastCompletedAt) {
-      details.push(`Server cron ${formatRelativeAgo(latestServerWorkerStatus.lastCompletedAt)}`);
-    } else if (latestCronConfigured) {
-      details.push('CRON_SECRET ready');
+    if (isAdminViewer) {
+      if (agentBgWorkerState.lastTickAt) details.push(`Checked ${formatRelativeAgo(agentBgWorkerState.lastTickAt)}`);
+      if (agentBgWorkerState.intervalMs) details.push(`Next ${Math.max(1, Math.round(agentBgWorkerState.intervalMs / 1000))}s`);
+      if (inCooldown) {
+        details.push(`Provider cooldown (${fmtDuration(cooldownMs - Date.now())})`);
+      } else if (latestServerWorkerStatus?.lastCompletedAt) {
+        details.push(`Server cron ${formatRelativeAgo(latestServerWorkerStatus.lastCompletedAt)}`);
+      } else if (latestCronConfigured) {
+        details.push('CRON_SECRET ready');
+      }
+      if (latestQstashConfigured) details.push('QStash on');
+      if (agentBgWorkerState.failures > 0) details.push(`Backoff retry #${agentBgWorkerState.failures}`);
+    } else {
+      if (inCooldown || agentBgWorkerState.failures > 0) {
+        details.push('Retrying automatically in a moment');
+      } else if (agentBgWorkerState.lastTickAt) {
+        details.push(`Updated ${formatRelativeAgo(agentBgWorkerState.lastTickAt)}`);
+        details.push('Continues automatically in the background');
+      } else {
+        details.push('Continues automatically when you switch tabs');
+      }
     }
-    if (latestQstashConfigured) details.push('QStash on');
-    if (agentBgWorkerState.failures > 0) details.push(`Backoff retry #${agentBgWorkerState.failures}`);
 
     const textCol = create('div', '', 'agent-worker-text');
     textCol.append(
@@ -16766,10 +16895,7 @@ initGmailAuth(() => {
 });
 
 try {
-  const isVercelHost = location.hostname.endsWith('.vercel.app');
-  const timeoutMsg = isVercelHost
-    ? 'Could not reach the server. Check your Vercel environment variables (especially SESSION_SECRET) and try again.'
-    : 'Could not reach the server. Please wait a moment and reload the page.';
+  const timeoutMsg = 'We could not connect right now. Please wait a moment and reload the page.';
   const hints = getBrowserCurrencyHints();
   const statusQuery = new URLSearchParams();
   if (hints.timezone) statusQuery.set('tz', hints.timezone);

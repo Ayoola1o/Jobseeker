@@ -2512,3 +2512,142 @@ test('Agent Studio Web Worker background polling, worker heartbeat, and animated
   assert.ok(appJs.includes('stageStatusLabel'));
 });
 
+test('App errors route privately to Admin Events with redaction, deduplication, and clean non-admin UI copy', async () => {
+  const { readFile: rf } = await import('node:fs/promises');
+  const { logAppError } = await import('../server.mjs');
+  const [serverMjs, appJs, adminHtml, adminJs, adminCss] = await Promise.all([
+    rf(new URL('../server.mjs', import.meta.url), 'utf8'),
+    rf(new URL('../public/app.js', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.html', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.js', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.css', import.meta.url), 'utf8')
+  ]);
+
+  // Verify secret redaction and deduplication in logAppError
+  const uniqRoute = `/api/agents/metrics-${Date.now()}?token=supersecret123`;
+  const first = logAppError({
+    source: 'api',
+    severity: 'error',
+    status: 503,
+    route: uniqRoute,
+    message: 'Failed with Bearer mysecrettokenvalue and key sk-1234567890abcdef12345',
+    stack: 'Error: boom\n  at Bearer anothersecret999'
+  });
+  assert.ok(first && first.id);
+  assert.ok(!first.message.includes('mysecrettokenvalue'));
+  assert.ok(!first.message.includes('sk-1234567890abcdef12345'));
+  assert.ok(!first.route.includes('supersecret123'));
+  assert.ok(!first.stack.includes('anothersecret999'));
+  const startCount = first.count;
+
+  const dup = logAppError({
+    source: 'api',
+    severity: 'error',
+    status: 503,
+    route: uniqRoute,
+    message: 'Failed with Bearer mysecrettokenvalue and key sk-1234567890abcdef12345'
+  });
+  assert.equal(dup.id, first.id);
+  assert.equal(dup.count, startCount + 1);
+
+  // Server routes & protections
+  assert.ok(serverMjs.includes("path === '/api/client-errors'"));
+  assert.ok(serverMjs.includes("path === '/api/admin/events'"));
+  assert.ok(serverMjs.includes('checkClientErrorRateLimit'));
+  assert.ok(serverMjs.includes('unresolvedErrorCount'));
+  assert.ok(serverMjs.includes("Something went wrong on our end. Our team has been notified."));
+
+  // Client silent reporting & clean non-admin UI copy
+  assert.ok(appJs.includes('function reportAppError('));
+  assert.ok(appJs.includes('function sanitizeUserErrorMessage('));
+  assert.ok(appJs.includes("window.addEventListener('unhandledrejection'"));
+  assert.ok(appJs.includes('const isAdminViewer = Boolean(currentUser?.isAdmin);'));
+  assert.ok(appJs.includes('Updates paused briefly'));
+  assert.ok(!appJs.includes('Check your Vercel environment variables (especially SESSION_SECRET)'));
+
+  // Admin Events & Errors page
+  assert.ok(adminHtml.includes('href="#events"'));
+  assert.ok(adminHtml.includes('id="nav-events-badge"'));
+  assert.ok(adminJs.includes("activePage === 'events'"));
+  assert.ok(adminJs.includes('exportErrorEventsCsv'));
+  assert.ok(adminJs.includes("api('/api/admin/events'"));
+  assert.ok(adminCss.includes('.event-error-card'));
+  assert.ok(adminCss.includes('.nav-badge.danger'));
+});
+
+test('Broadcast Center houses Global Notification Broadcast and Broadcast Mail with safe HTML/recipient resolution', async () => {
+  const { readFile: rf } = await import('node:fs/promises');
+  const { buildBroadcastEmailContent, resolveBroadcastRecipients } = await import('../server.mjs');
+  const [serverMjs, adminJs, adminCss, envExample] = await Promise.all([
+    rf(new URL('../server.mjs', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.js', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.css', import.meta.url), 'utf8'),
+    rf(new URL('../.env.example', import.meta.url), 'utf8')
+  ]);
+
+  // Verify email HTML & plain text builder escapes HTML and blocks javascript: URLs
+  const rendered = buildBroadcastEmailContent({
+    subject: 'Spring Launch <script>alert(1)</script>',
+    body: 'Hello <b>team</b>\n\nSecond paragraph.',
+    ctaLabel: 'Open App',
+    ctaUrl: 'javascript:alert(1)',
+    recipientName: 'Ada <O>'
+  });
+  assert.ok(!rendered.htmlBody.includes('<script>'));
+  assert.ok(!rendered.htmlBody.includes('javascript:alert(1)'));
+  assert.ok(rendered.htmlBody.includes('&lt;script&gt;'));
+  assert.ok(rendered.htmlBody.includes('Hi Ada &lt;O&gt;,'));
+  assert.ok(rendered.textBody.includes('Second paragraph.'));
+
+  // Verify recipient filtering & deduplication
+  const sampleUsers = [
+    { id: 'u1', email: 'alice@example.com', name: 'Alice', tier: 'gold', usage_date: '2099-01-01' },
+    { id: 'u2', email: 'ALICE@example.com', name: 'Alice Dup', tier: 'gold', usage_date: '2099-01-01' },
+    { id: 'u3', email: 'bob@example.com', name: 'Bob', tier: 'basic', usage_date: '2099-01-01' },
+    { id: 'u4', email: 'suspended@example.com', name: 'Sus', tier: 'gold', usage_date: '2099-01-01' }
+  ];
+  const adminState = { userMeta: { u4: { status: 'suspended' } } };
+  assert.deepEqual(
+    resolveBroadcastRecipients({ allUsers: sampleUsers, adminState, audience: 'all' }).map(r => r.email),
+    ['alice@example.com', 'bob@example.com']
+  );
+  assert.deepEqual(
+    resolveBroadcastRecipients({ allUsers: sampleUsers, adminState, audience: 'gold' }).map(r => r.email),
+    ['alice@example.com']
+  );
+  assert.deepEqual(
+    resolveBroadcastRecipients({
+      allUsers: sampleUsers,
+      adminState,
+      audience: 'custom',
+      customEmails: ['custom@example.com', 'alice@example.com', 'not-an-email']
+    }).map(r => r.email),
+    ['custom@example.com', 'alice@example.com']
+  );
+
+  // Verify server endpoint & env docs
+  assert.ok(serverMjs.includes("path === '/api/admin/broadcast-mail'"));
+  assert.ok(serverMjs.includes('https://api.resend.com/emails'));
+  assert.ok(serverMjs.includes('broadcastEmails'));
+  assert.ok(envExample.includes('RESEND_API_KEY='));
+  assert.ok(envExample.includes('BROADCAST_FROM_EMAIL='));
+
+  // Verify #broadcast routing, single placement of Global Notification Broadcast, and Events filters
+  assert.ok(adminJs.includes("'broadcast'") && /const VALID_PAGES\s*=\s*\[[^\]]*'broadcast'/.test(adminJs));
+  assert.ok(adminJs.includes("$('#nav-broadcast-badge')"));
+  const broadcastIdx = adminJs.indexOf("if (activePage === 'broadcast')");
+  const eventsIdx = adminJs.indexOf("if (activePage === 'events')");
+  const systemIdx = adminJs.indexOf("if (activePage === 'system')");
+  assert.ok(broadcastIdx > 0 && eventsIdx > broadcastIdx && systemIdx > eventsIdx);
+  const broadcastSection = adminJs.slice(broadcastIdx, eventsIdx);
+  const eventsSection = adminJs.slice(eventsIdx, systemIdx);
+  const systemSection = adminJs.slice(systemIdx);
+
+  assert.ok(broadcastSection.includes('Global Customer Notification Broadcast'));
+  assert.ok(broadcastSection.includes('Broadcast Mail to Users’ Inboxes'));
+  assert.ok(broadcastSection.includes('/api/admin/broadcast-mail'));
+  assert.ok(!systemSection.includes("el('h2', 'Global Customer Notification Broadcast')"));
+  assert.ok(!systemSection.includes('addAnnouncement'));
+  assert.ok(eventsSection.includes('eventQuery') && eventsSection.includes('eventSeverityFilter'));
+  assert.ok(adminCss.includes('.broadcast-transport-bar'));
+});
