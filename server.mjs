@@ -10317,6 +10317,59 @@ export async function handleRequest(req, res) {
         settings: publicSettings
       });
     }
+    if (req.method === 'POST' && path === '/api/leads/sync') {
+      if (!session.userId) fail(401, 'Sign in to save your leads.');
+      const payload = await readJson(req, 3 * 1024 * 1024);
+      const updates = Array.isArray(payload.leads) ? payload.leads.slice(0, 40).filter(lead => {
+        const id = String(lead?.id || '').trim();
+        return /^[A-Za-z0-9:_-]{1,180}$/.test(id) && lead && typeof lead === 'object' && !Array.isArray(lead);
+      }) : [];
+      const removedIds = Array.isArray(payload.removedIds)
+        ? [...new Set(payload.removedIds.map(id => String(id || '').trim()).filter(id => /^[A-Za-z0-9:_-]{1,180}$/.test(id)))].slice(0, 200)
+        : [];
+      const workspace = getWorkspace(session.userId);
+      if (supabaseConfigured) {
+        if (updates.length) {
+          const rows = updates.map(lead => leadToSupabaseRow(lead, session.userId));
+          const response = await fetch(`${supabaseUrl}/rest/v1/jobhunta_leads?on_conflict=id`, {
+            method: 'POST',
+            headers: supabaseHeaders({ Prefer: 'resolution=merge-duplicates,return=minimal' }),
+            body: JSON.stringify(rows),
+            signal: AbortSignal.timeout(12000)
+          });
+          if (!response.ok) fail(503, 'Supabase could not save the changed leads. Retry the save.');
+        }
+        for (let index = 0; index < removedIds.length; index += 40) {
+          const ids = removedIds.slice(index, index + 40).map(id => dbRowId(session.userId, id));
+          const params = new URLSearchParams({ user_id: `eq.${session.userId}`, id: `in.(${ids.join(',')})` });
+          const response = await fetch(`${supabaseUrl}/rest/v1/jobhunta_leads?${params}`, {
+            method: 'DELETE', headers: supabaseHeaders(), signal: AbortSignal.timeout(10000)
+          });
+          if (!response.ok) fail(503, 'Supabase could not remove the deleted leads. Retry the save.');
+        }
+      } else {
+        for (const lead of updates) {
+          const index = workspace.leads.findIndex(item => String(item.id) === String(lead.id));
+          if (index < 0) workspace.leads.unshift(lead);
+          else workspace.leads[index] = lead;
+        }
+        if (removedIds.length) {
+          const removed = new Set(removedIds);
+          workspace.leads = workspace.leads.filter(lead => !removed.has(String(lead.id)));
+        }
+        if (updates.length || removedIds.length) await saveStore(session.userId, null);
+      }
+      for (const lead of updates) {
+        const index = workspace.leads.findIndex(item => String(item.id) === String(lead.id));
+        if (index < 0) workspace.leads.unshift(lead);
+        else workspace.leads[index] = lead;
+      }
+      if (removedIds.length) {
+        const removed = new Set(removedIds);
+        workspace.leads = workspace.leads.filter(lead => !removed.has(String(lead.id)));
+      }
+      return json({ ok: true, updated: updates.length, removed: removedIds.length });
+    }
     if (req.method === 'POST' && path === '/api/leads/enrichment') {
       if (!session.userId) fail(401, 'Sign in to save lead enrichment.');
       const payload = await readJson(req, 2 * 1024 * 1024);

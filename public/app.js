@@ -1626,13 +1626,73 @@ function empty(iconName, title, description) {
 }
 
 let workspaceWrite = Promise.resolve();
+let workspaceSyncBaseline = { userId: '', leads: new Map() };
+
+function snapshotLead(lead) {
+  return JSON.stringify(lead);
+}
+
+function setWorkspaceSyncBaseline(userId, sourceLeads = []) {
+  workspaceSyncBaseline = {
+    userId: String(userId || ''),
+    leads: new Map((Array.isArray(sourceLeads) ? sourceLeads : [])
+      .filter(lead => lead?.id)
+      .map(lead => [String(lead.id), snapshotLead(lead)]))
+  };
+}
+
+function markLeadSynced(lead) {
+  if (currentUser?.id && workspaceSyncBaseline.userId === currentUser.id && lead?.id) {
+    workspaceSyncBaseline.leads.set(String(lead.id), snapshotLead(lead));
+  }
+}
+
+function chunkLeadSyncItems(items, maxBytes = 2 * 1024 * 1024) {
+  const chunks = [];
+  let chunk = [];
+  let chunkBytes = 32;
+  const encoder = new TextEncoder();
+  for (const item of items) {
+    const bytes = encoder.encode(JSON.stringify(item)).byteLength + 1;
+    if (bytes + 32 > maxBytes) throw new Error(`A saved business exceeds the ${Math.round(maxBytes / 1024 / 1024)} MB sync limit. Remove unusually large attachments from that lead and retry.`);
+    if (chunk.length && (chunk.length >= 40 || chunkBytes + bytes > maxBytes)) {
+      chunks.push(chunk);
+      chunk = [];
+      chunkBytes = 32;
+    }
+    chunk.push(item);
+    chunkBytes += bytes;
+  }
+  if (chunk.length) chunks.push(chunk);
+  return chunks;
+}
+
 function syncWorkspaceToServer() {
   if (!currentUser?.id) return;
   const userId = currentUser.id;
   const snapshot = JSON.parse(JSON.stringify({ userId, leads, settings }));
   const request = workspaceWrite.then(() => {
     if (currentUser?.id !== userId) throw new Error('Workspace changed before saving.');
-    return api('/api/workspace', snapshot);
+    if (workspaceSyncBaseline.userId !== userId) setWorkspaceSyncBaseline(userId, []);
+    return api('/api/workspace', { userId, settings: snapshot.settings }).then(async () => {
+      const currentById = new Map(snapshot.leads.filter(lead => lead?.id).map(lead => [String(lead.id), lead]));
+      const updates = [...currentById.entries()]
+        .filter(([id, lead]) => workspaceSyncBaseline.leads.get(id) !== snapshotLead(lead))
+        .map(([, lead]) => lead);
+      const removedIds = [...workspaceSyncBaseline.leads.keys()].filter(id => !currentById.has(id));
+      for (const batch of chunkLeadSyncItems(updates)) {
+        const result = await api('/api/leads/sync', { leads: batch });
+        if (Number(result.updated) !== batch.length) throw new Error(`Supabase saved ${Number(result.updated) || 0} of ${batch.length} changed businesses.`);
+        for (const lead of batch) workspaceSyncBaseline.leads.set(String(lead.id), snapshotLead(lead));
+      }
+      for (let index = 0; index < removedIds.length; index += 40) {
+        const batch = removedIds.slice(index, index + 40);
+        const result = await api('/api/leads/sync', { removedIds: batch });
+        if (Number(result.removed) !== batch.length) throw new Error(`Supabase removed ${Number(result.removed) || 0} of ${batch.length} deleted businesses.`);
+        for (const id of batch) workspaceSyncBaseline.leads.delete(id);
+      }
+      return { ok: true };
+    });
   });
   workspaceWrite = request.catch(() => {});
   return request;
@@ -1688,6 +1748,10 @@ async function persistLeadEnrichment(items = []) {
     const result = await api('/api/leads/enrichment', { leads: batch });
     if (Number(result.updated) !== batch.length) {
       throw new Error(`Supabase saved ${Number(result.updated) || 0} of ${batch.length} enriched businesses. Please retry the remaining leads.`);
+    }
+    for (const item of batch) {
+      const lead = items.find(candidate => String(candidate?.id) === item.id);
+      if (lead) markLeadSynced(lead);
     }
   }
   return updates.length;
@@ -12013,7 +12077,7 @@ function renderSettings() {
         btnWithIcon('refresh', 'Sync Now', async e => {
           const b = e.currentTarget; b.disabled = true; b.textContent = 'Syncing…';
           try {
-            await api('/api/workspace', { userId: currentUser.id, leads, settings });
+            await syncWorkspaceToServer();
             report('Workspace synced with Supabase.');
           } catch (err) { report(err.message, true); }
           finally { b.disabled = false; b.replaceChildren(iconEl('refresh', 15), document.createTextNode('Sync Now')); }
@@ -15286,6 +15350,7 @@ function applyUserSession(user, serverLeads = [], serverSettings = {}, serverMai
     location.replace('/admin');
     return;
   }
+  setWorkspaceSyncBaseline(user.id, serverLeads);
   currentUser = user;
   account.user = user;
   if (serverMailbox !== undefined) account.mailbox = serverMailbox;
