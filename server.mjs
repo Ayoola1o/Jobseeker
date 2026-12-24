@@ -9912,10 +9912,10 @@ export async function handleRequest(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader(
-    'Content-Security-Policy',
-    `default-src 'self'; script-src 'self' https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://apis.google.com https://*.firebaseapp.com https://*.firebaseio.com${devSourceMapOrigin}; frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; base-uri 'none'; form-action 'self'`
-  );
+  const cspScriptNonce = nonce();
+  const buildCspHeader = (includeNonce = false) =>
+    `default-src 'self'; script-src 'self'${includeNonce ? ` 'nonce-${cspScriptNonce}'` : ''} https://www.gstatic.com https://apis.google.com; worker-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://apis.google.com https://*.firebaseapp.com https://*.firebaseio.com${devSourceMapOrigin}; frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; base-uri 'none'; form-action 'self'`;
+  res.setHeader('Content-Security-Policy', buildCspHeader(false));
   const json = (value, status = 200) => { res.writeHead(status, jsonHeaders); res.end(JSON.stringify(value)); };
   const redirect = location => { res.writeHead(303, { Location: location }); res.end(); };
   try {
@@ -10028,11 +10028,19 @@ export async function handleRequest(req, res) {
     if (req.method === 'GET' && Object.hasOwn(files, path)) {
       const [file, contentType] = files[path];
       let content = await readFile(new URL('./public/' + file, import.meta.url));
-      if (file === 'app.html') {
-        const rawUserCookie = req.headers.cookie?.match(/(?:^|;\s*)jobhunta_user=([\w.-]+)/)?.[1] || '';
-        const cookieUser = unsealCookie(rawUserCookie);
-        const bodyClass = (cookieUser?.id && cookieUser?.email) ? '' : 'auth-locked';
-        content = Buffer.from(content.toString('utf8').replace('class="auth-checking"', bodyClass ? `class="${bodyClass}"` : ''), 'utf8');
+      if (contentType.startsWith('text/html')) {
+        let html = content.toString('utf8');
+        if (file === 'app.html') {
+          const rawUserCookie = req.headers.cookie?.match(/(?:^|;\s*)jobhunta_user=([\w.-]+)/)?.[1] || '';
+          const cookieUser = unsealCookie(rawUserCookie);
+          const bodyClass = (cookieUser?.id && cookieUser?.email) ? '' : 'auth-locked';
+          html = html.replace('class="auth-checking"', bodyClass ? `class="${bodyClass}"` : '');
+        }
+        if (/<script(?:\s|>)/i.test(html)) {
+          html = html.replace(/<script(\s|>)/gi, `<script nonce="${cspScriptNonce}"$1`);
+          res.setHeader('Content-Security-Policy', buildCspHeader(true));
+        }
+        content = Buffer.from(html, 'utf8');
       }
       res.writeHead(200, { 'Content-Type': contentType });
       return res.end(content);
