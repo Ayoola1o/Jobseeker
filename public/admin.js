@@ -2575,7 +2575,11 @@ function renderCurrentPage() {
       makeKpiCard('Total API Requests', apiU.totalCalls || 0, `${apiU.errorRatePct || 0}% error rate`, 'zap'),
       makeKpiCard('Gemini AI Tokens', `${apiU.totalTokens || 0} tokens`, `${apiU.geminiCalls || 0} AI inference calls`, 'sparkles', 'purple'),
       makeKpiCard('Avg API Latency', `${apiU.avgLatencyMs || 0}ms`, `Search: ${apiU.searchCalls || 0} · Paystack: ${apiU.paystackCalls || 0}`, 'activity', 'blue'),
-      makeKpiCard('Node Runtime', `${h.memoryRssMb || 0} MB RSS`, `Uptime: ${Math.floor((h.uptimeSeconds || 0) / 60)}m`, 'database', 'green')
+      makeKpiCard('Supabase Postgres', h.supabaseConfigured ? (h.supabaseConnected ? `${h.supabaseLatencyMs}ms` : 'Offline') : 'Local JSON', `${h.dbCounts?.users || 0} users · ${h.dbCounts?.leads || 0} leads`, 'database'),
+      makeKpiCard('Google Gmail OAuth', h.gmailOAuthConfigured ? 'Configured' : 'Not Set', `${k.gmailConnectedUsers || 0} linked mailboxes`, 'mail', 'blue'),
+      makeKpiCard('Gemini 2.5 Flash AI', h.geminiConfigured ? 'Active' : 'Smart Fallback', h.serperConfigured || h.tavilyConfigured ? 'Serper/Tavily Active' : 'Built-in Multi-Engine', 'sparkles', 'purple'),
+      makeKpiCard('Agent Studio Worker', h.agentWorker?.status || 'No tick yet', h.agentWorker?.lastCompletedAt ? `Last tick ${new Date(h.agentWorker.lastCompletedAt).toLocaleString()} · ${h.agentWorker.queueDepth || 0} queued` : 'Apply the worker migration and configure a scheduler', 'refresh', 'blue'),
+      makeKpiCard('Node Server Runtime', `${h.memoryRssMb || 0} MB RSS`, `Uptime: ${Math.floor((h.uptimeSeconds || 0) / 60)}m · Heap ${h.heapUsedMb || 0} MB`, 'zap', 'amber')
     );
 
     const envCard = el('section', '', 'card stack');

@@ -151,14 +151,21 @@ export function mapGeminiError(error) {
   const rawBody = String(error?.body || error?.cause?.body || '');
   const rawMsg = extractGeminiErrorMessage(error);
   const combined = `${rawMsg}\n${rawBody}`;
+  const retryAfterValue = error?.headers?.get?.('retry-after') || error?.rawResponse?.headers?.get?.('retry-after') || error?.response?.headers?.get?.('retry-after');
+  const retryAfterNumber = Number(retryAfterValue);
+  const retryAfterDate = retryAfterValue ? Date.parse(retryAfterValue) : NaN;
+  const retryAfterMs = Number.isFinite(retryAfterNumber) && retryAfterNumber > 0
+    ? retryAfterNumber * 1000
+    : Number.isFinite(retryAfterDate) ? Math.max(0, retryAfterDate - Date.now()) : 0;
+  const withRetryAfter = mapped => Object.assign(mapped, ...(retryAfterMs ? [{ retryAfterMs }] : []));
   if (status === 403 || status === 401 || /PERMISSION_DENIED|API_KEY_INVALID|API key not valid|API key expired|UNAUTHENTICATED/i.test(combined)) {
-    return Object.assign(new Error('Gemini API key is missing or invalid. Check GEMINI_API_KEY in Settings > Secrets.'), { status: 403 });
+    return withRetryAfter(Object.assign(new Error('Gemini API key is missing or invalid. Check GEMINI_API_KEY in Settings > Secrets.'), { status: 403 }));
   }
   if (status === 429 || /RESOURCE_EXHAUSTED|quota|too_many_requests/i.test(combined)) {
-    return Object.assign(new Error('Gemini API quota reached. Try again later or check your key in Settings > Secrets.'), { status: 429 });
+    return withRetryAfter(Object.assign(new Error('Gemini API quota reached. Try again later or check your key in Settings > Secrets.'), { status: 429 }));
   }
   if (status === 503 || /service_unavailable|high demand|UNAVAILABLE/i.test(combined)) {
-    return Object.assign(new Error('Gemini model is temporarily overloaded. Please retry in a moment.'), { status: 503 });
+    return withRetryAfter(Object.assign(new Error('Gemini model is temporarily overloaded. Please retry in a moment.'), { status: 503 }));
   }
   if (error?.name === 'RequestTimeoutError' || error?.name === 'TimeoutError' || /timed out/i.test(rawMsg)) {
     return Object.assign(new Error('AI request timed out. Please retry this step.'), { status: 504 });

@@ -500,9 +500,20 @@ export function computeAgentStudioMetrics({
   }
 
   let totalRetries = 0;
+  let pendingTasks = 0;
+  let runningTasks = 0;
+  let staleLeases = 0;
+  let providerErrors = 0;
+  const taskDurations = [];
   for (const task of tasks) {
     const attempts = Math.max(0, Number(task.attempts) || 0);
     if (attempts > 1) totalRetries += attempts - 1;
+    if (task.status === 'pending' || task.status === 'retrying') pendingTasks++;
+    if (task.status === 'running') {
+      runningTasks++;
+      if (parseTime(task.lease_until) !== null && parseTime(task.lease_until) <= nowMs) staleLeases++;
+    }
+    if (/gemini|resource_exhausted|quota|temporar|overload|rate.?limit/i.test(String(task.last_error || ''))) providerErrors++;
     const key = task.agent_key || task.task_key;
     if (!agentBuckets.has(key)) {
       agentBuckets.set(key, {
@@ -528,7 +539,7 @@ export function computeAgentStudioMetrics({
     if (attempts > 0) bucket.attemptsList.push(attempts);
     if (task.status === 'complete' || task.status === 'failed') {
       const dur = durationBetween(task.created_at, task.completed_at || task.updated_at);
-      if (dur !== null) bucket.durations.push(dur);
+      if (dur !== null) { bucket.durations.push(dur); taskDurations.push(dur); }
     }
     if (task.last_error) {
       const errMs = parseTime(task.updated_at) || 0;
@@ -615,6 +626,12 @@ export function computeAgentStudioMetrics({
       medianDurationMs: median(runDurations),
       maxDurationMs: runDurations.length ? Math.max(...runDurations) : null,
       totalRetries,
+      pendingTasks,
+      runningTasks,
+      staleLeases,
+      providerErrors,
+      avgTaskDurationMs: avg(taskDurations),
+      p95TaskDurationMs: taskDurations.length ? taskDurations.sort((a, b) => a - b)[Math.min(taskDurations.length - 1, Math.ceil(taskDurations.length * 0.95) - 1)] : null,
       draftsCount: drafts.length,
       sentCount,
       deliveredCount,

@@ -134,6 +134,19 @@ Configure a second recurring HTTP GET job for
 resumes saved checkpoints, and can keep working while the user is offline. Keep the existing
 `/api/cron/research` job for folder research.
 
+Apply `supabase/migrations/20261224091203_agent_studio_worker_scale.sql` after the Agent Studio
+migration to add queue indexes and the service-role-only worker health/circuit-breaker row. The
+Admin overview shows the last worker tick and queue depth after this migration is applied. The
+worker drains multiple independent tasks within each invocation, uses shorter renewable task leases,
+and limits per-invocation work to the available serverless time budget. A provider circuit breaker
+pauses further cron work for three minutes after repeated Gemini quota or overload errors.
+
+The recurring scheduler remains required. For automatic continuation between scheduler ticks, set
+`QSTASH_TOKEN`, `AGENT_WORKER_URL` (the public app origin), and `CRON_SECRET`; the worker will enqueue
+a follow-up tick when its time budget is nearly exhausted. Without QStash, the next configured
+five-minute scheduler tick resumes queued work. The Agent Studio Metrics tab reports queue depth,
+running tasks, expired leases, task latency, and recent provider errors.
+
 Agent Studio endpoints:
 
 * `POST /api/agents/runs` with `{ "action": "start", "leadId": "..." }` or a business object starts a run.
