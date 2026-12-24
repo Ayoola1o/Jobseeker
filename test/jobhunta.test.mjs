@@ -2500,8 +2500,15 @@ test('Agent Studio Web Worker background polling, worker heartbeat, and animated
   assert.ok(appJs.includes('Email & contact extraction'));
 
   assert.ok(styleCss.includes('@keyframes agentCrawlDrop'));
+  assert.ok(styleCss.includes('@keyframes stageCrawlScan'));
+  assert.ok(styleCss.includes('@keyframes stageInspectPulse'));
+  assert.ok(styleCss.includes('@keyframes stageExtractShimmer'));
+  assert.ok(styleCss.includes('@keyframes stageCheckPop'));
+  assert.ok(styleCss.includes('@keyframes stageRowEnter'));
   assert.ok(styleCss.includes('.agent-worker-strip'));
   assert.ok(styleCss.includes('.agent-crawl-timeline'));
   assert.ok(styleCss.includes('.agent-crawl-line-fill'));
+  assert.ok(styleCss.includes('.agent-crawl-status'));
+  assert.ok(appJs.includes('stageStatusLabel'));
 });
 

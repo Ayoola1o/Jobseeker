@@ -6515,9 +6515,12 @@ export const CRON_SAFE_BUDGET_MS = 22000;
 
 function requireCronAuthorization(req) {
   const secret = process.env.CRON_SECRET?.trim();
-  const auth = Buffer.from(String(req.headers.authorization || ''));
-  const expected = Buffer.from('Bearer ' + secret);
-  if (!secret || auth.length !== expected.length || !timingSafeEqual(auth, expected)) fail(401, 'Unauthorized.');
+  if (!secret) fail(503, 'CRON_SECRET is not configured on the server.');
+  const rawAuth = String(req.headers.authorization || '').trim();
+  const match = rawAuth.match(/^Bearer\s+(.+)$/i);
+  const provided = Buffer.from((match ? match[1] : '').trim());
+  const expected = Buffer.from(secret);
+  if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) fail(401, 'Unauthorized.');
 }
 
 async function readResearchPage(url, signal) {

@@ -2835,6 +2835,12 @@ function bindAgentBgWorkerListeners() {
   };
   document.addEventListener('visibilitychange', () => pushConfig(!document.hidden && location.hash === '#agents'));
   window.addEventListener('hashchange', () => pushConfig(location.hash === '#agents'));
+  window.addEventListener('focus', () => {
+    if (!document.hidden && location.hash === '#agents') pushConfig(true);
+  });
+  window.addEventListener('pageshow', () => {
+    if (!document.hidden) pushConfig(location.hash === '#agents');
+  });
 }
 
 function ensureAgentBackgroundWorker(options = {}) {
@@ -6745,15 +6751,19 @@ async function renderAgentStudio() {
 
         const stages = [
           {
+            stageId: 'footer',
+            activeVerb: 'Crawling',
             key: 'website_audit',
             title: 'Homepage & footer crawling',
             state: stageStateFromTask(auditTask, pagesCount > 0 || auditTask?.status === 'complete'),
-            metric: pagesCount > 0 ? `${pagesCount} page${pagesCount === 1 ? '' : 's'}` : (auditTask?.status === 'running' ? 'Scanning…' : ''),
+            metric: pagesCount > 0 ? `${pagesCount} page${pagesCount === 1 ? '' : 's'}` : '',
             detail: pagesCount > 0
               ? `Scanned homepage, navigation, and footer links across ${pagesCount} page${pagesCount === 1 ? '' : 's'}.`
               : latestCrawlMsg || (auditTask?.status === 'running' ? 'Fetching root page and extracting footer contact links.' : 'Inspects homepage structure and queues footer contact links.')
           },
           {
+            stageId: 'contact',
+            activeVerb: 'Inspecting',
             key: 'website_audit',
             title: 'Contact page inspection',
             state: stageStateFromTask(auditTask, contactUrls.length > 0 || Boolean(aLead?.contactFormSource)),
@@ -6767,6 +6777,8 @@ async function renderAgentStudio() {
                   : 'Checks /contact, /contact-us, /get-in-touch, and /support pages.'
           },
           {
+            stageId: 'about',
+            activeVerb: 'Reviewing',
             key: 'business_research',
             title: 'About & team inspection',
             state: stageStateFromTask(researchTask, aboutUrls.length > 0 || Boolean(aLead?.aboutSummary) || researchTask?.status === 'complete'),
@@ -6780,6 +6792,8 @@ async function renderAgentStudio() {
                   : 'Checks /about, /about-us, /team, and public business records.'
           },
           {
+            stageId: 'email',
+            activeVerb: 'Extracting',
             key: 'business_research',
             title: 'Email & contact extraction',
             state: stageStateFromTask(researchTask, emailCount > 0 || (researchTask?.status === 'complete' && auditTask?.status === 'complete')),
@@ -6793,6 +6807,8 @@ async function renderAgentStudio() {
                   : 'Extracts emails from footer, mailto links, contact pages, and public sources.'
           },
           {
+            stageId: 'audit',
+            activeVerb: 'Scoring',
             key: 'marketing_intelligence',
             title: 'Website health & marketing signals',
             state: stageStateFromTask(marketingTask, dossier?.audit?.auditReport?.overallScore !== undefined && marketingTask?.status === 'complete'),
@@ -6806,6 +6822,8 @@ async function renderAgentStudio() {
                 : 'Scores website health and summarizes conversion & SEO signals.'
           },
           {
+            stageId: 'strategy',
+            activeVerb: 'Mapping',
             key: 'business_strategy',
             title: 'Competitors & opportunity mapping',
             state: stageStateFromTask(strategyTask, opportunities.length > 0),
@@ -6817,6 +6835,8 @@ async function renderAgentStudio() {
                 : 'Finds relevant competitors and ranks commercial opportunities.'
           },
           {
+            stageId: 'qa',
+            activeVerb: 'Verifying',
             key: 'quality_assurance',
             title: 'Outreach draft & QA verification',
             state: stageStateFromTask(qaTask, Boolean(draftRow && qaTask?.status === 'complete')),
@@ -6835,6 +6855,15 @@ async function renderAgentStudio() {
           }
         ];
 
+        const stageStatusLabel = st => {
+          if (st.state === 'complete') return 'Complete';
+          if (st.state === 'running') return `${st.activeVerb || 'Running'}…`;
+          if (st.state === 'retrying') return 'Retrying';
+          if (st.state === 'failed') return 'Failed';
+          if (st.state === 'queued') return 'Queued';
+          return 'Pending';
+        };
+
         const wrap = create('section', '', 'agent-crawl-timeline');
         const head = create('div', '', 'agent-crawl-head');
         const doneCount = stages.filter(s => s.state === 'complete').length;
@@ -6845,9 +6874,11 @@ async function renderAgentStudio() {
         const list = create('ol', '', 'agent-crawl-list');
         stages.forEach((st, idx) => {
           const item = create('li', '', `agent-crawl-item is-${st.state}`);
+          item.dataset.stage = st.stageId;
+          item.style.setProperty('--stage-i', String(idx));
           const btn = create('button', '', 'agent-crawl-btn');
           btn.type = 'button';
-          btn.setAttribute('aria-label', `${st.title} — ${st.state}`);
+          btn.setAttribute('aria-label', `${st.title} — ${stageStatusLabel(st)}`);
           btn.onclick = () => {
             const targetRef = taskRowRefs.get(st.key);
             if (targetRef?.row) {
@@ -6878,7 +6909,10 @@ async function renderAgentStudio() {
           const content = create('span', '', 'agent-crawl-content');
           const topLine = create('span', '', 'agent-crawl-top');
           topLine.append(create('span', st.title, 'agent-crawl-title'));
-          if (st.metric) topLine.append(create('span', st.metric, 'agent-crawl-metric'));
+          const metaRight = create('span', '', 'agent-crawl-meta-right');
+          if (st.metric) metaRight.append(create('span', st.metric, 'agent-crawl-metric'));
+          metaRight.append(create('span', stageStatusLabel(st), `agent-crawl-status is-${st.state}`));
+          topLine.append(metaRight);
           content.append(topLine, create('span', st.detail, 'agent-crawl-detail'));
 
           btn.append(rail, content);

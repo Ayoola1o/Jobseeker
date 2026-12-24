@@ -1315,5 +1315,43 @@
       });
     });
   </script>
+  <button type="button" id="scroll-to-top" class="scroll-to-top" aria-label="Scroll to top" title="Back to top">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M12 19V5" />
+      <path d="m5 12 7-7 7 7" />
+    </svg>
+  </button>
+  <script>
+    (() => {
+      const btn = document.getElementById('scroll-to-top');
+      if (!btn) return;
+      const hero = document.querySelector('.hero');
+      const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+      const setVisible = show => {
+        btn.classList.toggle('is-visible', show);
+        btn.setAttribute('aria-hidden', show ? 'false' : 'true');
+        btn.tabIndex = show ? 0 : -1;
+      };
+      setVisible(false);
+
+      if (hero && 'IntersectionObserver' in window) {
+        const observer = new IntersectionObserver(entries => {
+          const entry = entries[0];
+          if (!entry) return;
+          setVisible(!entry.isIntersecting && entry.boundingClientRect.bottom < 0);
+        }, { threshold: 0 });
+        observer.observe(hero);
+      } else {
+        const threshold = () => Math.max(360, (hero?.offsetHeight || 520) * 0.85);
+        const onScroll = () => setVisible(window.scrollY > threshold());
+        window.addEventListener('scroll', onScroll, { passive: true });
+        onScroll();
+      }
+
+      btn.addEventListener('click', () => {
+        window.scrollTo({ top: 0, behavior: reducedMotion.matches ? 'auto' : 'smooth' });
+      });
+    })();
+  </script>
 </body>
 </html>
