@@ -8715,9 +8715,25 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
   }
 
   if (homepageHtml) {
+    const footerMatches = [...homepageHtml.matchAll(/<footer\b[\s\S]*?<\/footer>|<div\b[^>]*(?:class|id)=["'][^"']*\bfooter\b[^"']*["'][\s\S]*?<\/div>/gi)];
+    let footerCombinedHtml = '';
+    for (const fm of footerMatches) {
+      footerCombinedHtml += ' ' + fm[0];
+    }
+    if (footerCombinedHtml) {
+      for (const email of extractEmailsFromHtml(footerCombinedHtml, auditBase.hostname)) {
+        emails.add(email);
+        emailSources[email] ||= `${auditBase.origin} (Footer)`;
+      }
+    }
+
     const subLinks = [...homepageHtml.matchAll(/href\s*=\s*["']([^"'#]+)["']/gi)]
       .map(match => match[1])
-      .filter(href => /(contact|about|team|our-story|who-we-are|impressum|get-in-touch|reach-us|pages\/contact|pages\/about|policies\/contact-information)/i.test(href));
+      .filter(href => /(contact|about|team|our-story|who-we-are|impressum|get-in-touch|reach-us|support|help|pages\/contact|pages\/about|policies\/contact-information)/i.test(href));
+
+    const standardFallbacks = ['/contact', '/contact-us', '/about', '/about-us', '/pages/contact', '/pages/about', '/support'];
+    subLinks.unshift(...standardFallbacks);
+
     if (insights.platform === 'Shopify') {
       subLinks.unshift('/policies/contact-information', '/pages/contact');
     }
@@ -8728,7 +8744,7 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
         if (subUrl.hostname === auditBase.hostname && subUrl.href !== auditBase.href &&
             ['http:', 'https:'].includes(subUrl.protocol) && !uniqueSubUrls.includes(subUrl.href)) {
           uniqueSubUrls.push(subUrl.href);
-          if (uniqueSubUrls.length >= 4) break;
+          if (uniqueSubUrls.length >= 10) break;
         }
       } catch {
         // Ignore invalid sublink
@@ -8739,7 +8755,7 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
         const subHtml = await fetchHtml(subHref);
         if (subHtml) crawledPages.push(subHref);
         collectContactDetails(subHtml, subHref);
-        if (subHtml && /contact|get-in-touch|reach-us|impressum/i.test(subHref)) contactPage ||= subHref;
+        if (subHtml && /contact|get-in-touch|reach-us|impressum|support/i.test(subHref)) contactPage ||= subHref;
         for (const email of extractEmailsFromHtml(subHtml, auditBase.hostname)) {
           emails.add(email);
           emailSources[email] ||= subHref;
@@ -8755,7 +8771,7 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
           insights.aboutSummary = (insights.aboutSummary + '\n\n' + subInsights.aboutSummary).slice(0, 1500);
         }
         for (const h of subInsights.headings) {
-          if (insights.headings.length < 8 && !insights.headings.includes(h)) insights.headings.push(h);
+          if (insights.headings.length < 10 && !insights.headings.includes(h)) insights.headings.push(h);
         }
         for (const appName of subInsights.techStack || []) {
           if (!insights.techStack.includes(appName)) insights.techStack.push(appName);
