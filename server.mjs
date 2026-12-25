@@ -61,6 +61,7 @@ import { createSpecialistRegistry, createEvidenceQaAgent } from './agents/specia
 import { createModelAdapter, runGroundedSearchBrief, validateGeminiConnection, resolveGeminiApiKey } from './agents/model-adapter.mjs';
 import { createAgentRepository } from './agents/repository.mjs';
 import { computeAgentStudioMetrics } from './agents/metrics.mjs';
+import { createAgentQueueWaker, shouldContinueAgentQueue } from './agents/queue-scheduler.mjs';
 import { SIMULATION_SCENARIOS, runPipelineSimulation, runAllPipelineSimulations } from './agents/simulation.mjs';
 import { crawlBusinessWebsite, detectEcommerceStorefront } from './agents/crawlee-site-crawler.mjs';
 import { rankLeadsBySemanticMatch } from './agents/semantic-match.mjs';
@@ -458,6 +459,27 @@ function supabaseHeaders(extra = {}) {
     'Content-Type': 'application/json',
     ...extra
   };
+}
+
+async function fetchSupabaseRead(url, options = {}, timeoutMs = 7000) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
+      if (attempt === 0 && [408, 425, 429, 500, 502, 503, 504].includes(response.status)) {
+        await response.body?.cancel().catch(() => {});
+        await new Promise(resolve => setTimeout(resolve, 250));
+        continue;
+      }
+      return response;
+    } catch (error) {
+      lastError = error;
+      if (attempt > 0 || !['AbortError', 'TimeoutError', 'TypeError'].includes(error?.name)) throw error;
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+  }
+  if (lastError) throw lastError;
+  throw new Error('Supabase read request failed.');
 }
 
 function dbRowId(userId, leadId) {
@@ -1770,10 +1792,9 @@ async function findUserById(userId) {
   if (!userId) return null;
   if (supabaseConfigured) {
     try {
-      const res = await fetch(`${supabaseUrl}/rest/v1/jobhunta_users?id=eq.${encodeURIComponent(userId)}&select=*&limit=1`, {
+      const res = await fetchSupabaseRead(`${supabaseUrl}/rest/v1/jobhunta_users?id=eq.${encodeURIComponent(userId)}&select=*&limit=1`, {
         headers: supabaseHeaders(),
-        signal: AbortSignal.timeout(6000)
-      });
+      }, 6000);
       if (!res.ok) throw new Error(`Supabase returned HTTP ${res.status}.`);
       const rows = await res.json();
       if (!Array.isArray(rows)) throw new Error('Unexpected Supabase user response.');
@@ -6541,7 +6562,22 @@ async function discoveryRows(table, filters = {}, method = 'GET', body, prefer =
     }
   );
 
-  let response = await execFetch(filters, body);
+  let response;
+  if (method === 'GET') {
+    try {
+      response = await fetchSupabaseRead(
+        supabaseUrl + '/rest/v1/jobhunta_discovery_' + table + '?' + new URLSearchParams(filters),
+        { method, headers: supabaseHeaders({ Prefer: prefer }) },
+        7000
+      );
+    } catch {
+      const agentTables = new Set(['agent_runs', 'agent_tasks', 'agent_messages', 'business_evidence', 'business_audits', 'business_dossiers', 'commercial_opportunities', 'outreach_drafts', 'agent_memory', 'agent_activity']);
+      if (agentTables.has(table)) fail(503, 'Agent Studio storage is temporarily unreachable. Retry in a moment.');
+      fail(503, 'Recurring discovery storage is temporarily unreachable.');
+    }
+  } else {
+    response = await execFetch(filters, body);
+  }
   if (response.status === 400 && OPTIONAL_DISCOVERY_COLUMNS[table]) {
     const fallbackFilters = { ...filters };
     if (fallbackFilters.select) {
@@ -6557,7 +6593,10 @@ async function discoveryRows(table, filters = {}, method = 'GET', body, prefer =
   }
   if (!response.ok) {
     const agentTables = new Set(['agent_runs', 'agent_tasks', 'agent_messages', 'business_evidence', 'business_audits', 'business_dossiers', 'commercial_opportunities', 'outreach_drafts', 'agent_memory', 'agent_activity']);
-    if (agentTables.has(table)) fail(503, 'Agent Studio storage is unavailable. Check Supabase, then apply supabase/migrations/20261214163742_agentic_business_intelligence.sql.');
+    if (agentTables.has(table)) {
+      if (response.status >= 500) fail(503, 'Agent Studio storage is temporarily unavailable. Check the Supabase connection.');
+      fail(response.status, `Supabase rejected the Agent Studio ${method} on ${table} (HTTP ${response.status}). Check the database constraint or app schema version.`);
+    }
     fail(503, 'Recurring discovery storage is unavailable.');
   }
   return response.status === 204 || prefer.includes('return=minimal') ? [] : response.json();
@@ -8555,6 +8594,7 @@ export async function processAgentRuns({ deadline = Date.now() + CRON_SAFE_BUDGE
         }
         let runOutcome = 'deferred_budget';
         let processedThisRun = 0;
+        let hasRunnable = false;
         while (deadline - Date.now() >= 6500 && tasksProcessed < maxTasksPerInvocation && processedThisRun < 3) {
           const remaining = deadline - Date.now();
           const result = await advanceAgentRunForUser(runId, userId, account, workspace, {
@@ -8564,6 +8604,7 @@ export async function processAgentRuns({ deadline = Date.now() + CRON_SAFE_BUDGE
             taskTimeoutMs: Math.max(1000, Math.min(24_000, remaining - 1200))
           });
           runOutcome = result.outcome;
+          hasRunnable = Boolean(result.hasRunnable);
           const completedBatch = Array.isArray(result.taskOutcomes) ? result.taskOutcomes : [];
           if (completedBatch.length) {
             tasksProcessed += completedBatch.length;
@@ -8577,13 +8618,21 @@ export async function processAgentRuns({ deadline = Date.now() + CRON_SAFE_BUDGE
           }
           if (!completedBatch.length || result.run?.status !== 'running' || completedBatch.some(item => item.outcome === 'checkpointed')) break;
         }
-        outcomes.push({ runId, outcome: runOutcome, tasksProcessed: processedThisRun });
+        outcomes.push({ runId, outcome: runOutcome, tasksProcessed: processedThisRun, hasRunnable });
       } catch (error) {
         outcomes.push({ runId, outcome: 'error', error: String(error?.message || 'Task failed').slice(0, 200) });
       }
     }
     const endedAt = new Date().toISOString();
-      const continuationSuggested = deadline - Date.now() < 7000 && selectedRuns.length < activeRuns.length;
+    const continuationSuggested = shouldContinueAgentQueue({
+      dueWorkRemains: outcomes.some(item => item.hasRunnable),
+      selectedRuns: selectedRuns.length,
+      processedRuns: outcomes.length,
+      budgetLow: deadline - Date.now() < 7000,
+      capacityReached: tasksProcessed >= maxTasksPerInvocation,
+      unselectedRunsRemain: activeRuns.length > selectedRuns.length,
+      madeProgress: tasksProcessed > 0
+    });
     const priorProviderErrors = Number(workerStatus?.consecutive_provider_errors) || 0;
     const consecutiveProviderErrors = providerErrors
       ? priorProviderErrors + providerErrors
@@ -8636,6 +8685,22 @@ async function enqueueAgentContinuation(req) {
   if (!response.ok) throw new Error(`QStash returned HTTP ${response.status}.`);
   const result = await response.json().catch(() => ({}));
   return { enqueued: true, messageId: result.messageId || '' };
+}
+
+const wakeAgentQueue = createAgentQueueWaker({
+  isServerless,
+  processQueue: () => processAgentRuns({ deadline: Date.now() + CRON_SAFE_BUDGET_MS, maxRuns: 12 }),
+  enqueueContinuation: req => enqueueAgentContinuation(req),
+  onError: error => console.error('Agent worker queue wake failed:', String(error?.message || 'worker failed').slice(0, 180))
+});
+
+async function requestAgentQueueWake(req) {
+  try {
+    return await wakeAgentQueue(req);
+  } catch (error) {
+    console.error('Agent worker queue wake could not be scheduled:', String(error?.message || 'queue wake failed').slice(0, 180));
+    return { enqueued: false, reason: 'The worker wake could not be scheduled; the next configured cron tick will pick up this run.' };
+  }
 }
 
 async function runDiscoverySchedule(schedule, deadline = Date.now() + CRON_SAFE_BUDGET_MS) {
@@ -11700,7 +11765,7 @@ export async function handleRequest(req, res) {
       const result = await processAgentRuns({ deadline: Date.now() + CRON_SAFE_BUDGET_MS, maxRuns: 12 });
       if (result.continuationSuggested) {
         try {
-          result.continuation = await enqueueAgentContinuation(req);
+          result.continuation = await requestAgentQueueWake(req);
           await writeAgentWorkerHeartbeat({ continuation_enqueued: result.continuation.enqueued });
         } catch (error) {
           result.continuation = { enqueued: false, reason: String(error?.message || 'Could not enqueue worker continuation.').slice(0, 200) };
@@ -12070,7 +12135,8 @@ export async function handleRequest(req, res) {
           );
           if (activeDuplicate) {
             const existingTasks = await repository.listTasks(activeDuplicate.id);
-            return json({ ok: true, run: activeDuplicate, tasks: existingTasks, savedLeadId: savedLead.id, reused: true });
+            const workerWake = await requestAgentQueueWake(req);
+            return json({ ok: true, run: activeDuplicate, tasks: existingTasks, savedLeadId: savedLead.id, reused: true, workerWake });
           }
         }
         if (agentConfig.pauseNewRuns) fail(409, 'New Agent Studio runs are paused in Settings.');
@@ -12090,7 +12156,8 @@ export async function handleRequest(req, res) {
         await repository.createRun(run);
         await repository.createTasks(tasks);
         await repository.appendActivity(run.id, { type: 'run_started', message: `Investigation started for ${business.name}.`, created_at: run.created_at });
-        return json({ ok: true, run, tasks, savedLeadId: savedLead.id }, 201);
+        const workerWake = await requestAgentQueueWake(req);
+        return json({ ok: true, run, tasks, savedLeadId: savedLead.id, workerWake }, 201);
       }
 
       if (input.action === 'start_bulk') {
@@ -12179,6 +12246,7 @@ export async function handleRequest(req, res) {
         await repository.createTasks(createdTasks);
         await repository.appendActivities(createdActivities);
         const deferred = Math.max(0, createdRuns.length - availableToday);
+        const workerWake = createdRuns.length ? await requestAgentQueueWake(req) : { enqueued: false, reason: 'No new runs were queued.' };
 
         return json({
           ok: true,
@@ -12190,7 +12258,8 @@ export async function handleRequest(req, res) {
           startedToday: Math.min(createdRuns.length, availableToday),
           deferred,
           remainingToday: Math.max(0, availableToday - createdRuns.length),
-          runs: createdRuns
+          runs: createdRuns,
+          workerWake
         }, 201);
       }
 
@@ -12244,7 +12313,10 @@ export async function handleRequest(req, res) {
             await repository.updateRun(runId, { started_at: retriedAt, updated_at: retriedAt });
           }
           const result = await advanceAgentRunForUser(runId, session.userId, account, workspace, { forceDue: true });
-          return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome });
+          const workerWake = ['complete', 'failed', 'cancelled', 'paused'].includes(result.run?.status)
+            ? { enqueued: false, reason: 'This run has no active work to continue.' }
+            : await requestAgentQueueWake(req);
+          return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome, workerWake });
         }
         return json({ ok: true, run: updated, outcome: 'queued' });
       }
@@ -12287,7 +12359,10 @@ export async function handleRequest(req, res) {
             await repository.updateRun(runId, { started_at: resumedAt, updated_at: resumedAt });
           }
           const result = await advanceAgentRunForUser(runId, session.userId, account, workspace, { forceDue: true });
-          return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome });
+          const workerWake = ['complete', 'failed', 'cancelled', 'paused'].includes(result.run?.status)
+            ? { enqueued: false, reason: 'This run has no active work to continue.' }
+            : await requestAgentQueueWake(req);
+          return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome, workerWake });
         }
         return json({ ok: true, run: updated, outcome: 'queued' });
       }
@@ -12334,7 +12409,10 @@ export async function handleRequest(req, res) {
         }
         const forceDue = input.action === 'retry_now' || Boolean(input.forceRetry);
         const result = await advanceAgentRunForUser(runId, session.userId, account, workspace, { forceDue });
-        return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome });
+        const workerWake = ['complete', 'failed', 'cancelled', 'paused'].includes(result.run?.status)
+          ? { enqueued: false, reason: 'This run has no active work to continue.' }
+          : await requestAgentQueueWake(req);
+        return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome, workerWake });
       }
       fail(400, 'Choose start, advance, pause, stop, cancel, retry_now, retry_failed, or continue.');
     }

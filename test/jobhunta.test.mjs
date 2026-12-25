@@ -2851,15 +2851,22 @@ test('Agent Studio Pause, Stop, Resume controls and button audit work cleanly wi
 
   assert.ok(appJs.includes('agent-pause-btn'));
   assert.ok(appJs.includes('agent-stop-btn'));
+  assert.ok(appJs.includes("action: 'start'"));
   assert.ok(appJs.includes("action: 'pause'"));
   assert.ok(appJs.includes("action: 'stop'"));
+  assert.ok(appJs.includes("action: 'retry_failed', runNow: true"));
+  assert.ok(appJs.includes("action: 'retry_now', forceRetry: true"));
   assert.ok(appJs.includes("run.status === 'paused' ? 'Resume'"));
   assert.equal(appJs.match(/'Send email manually'/g)?.length || 0, 2); // primary action + readyBanner shortcut (duplicate removed)
   assert.ok(styleCss.includes('.agent-status-paused'));
   assert.ok(styleCss.includes('.agent-live-strip.is-paused'));
   assert.equal(serverMjs.match(/input\.action === 'continue'/g)?.length || 0, 1);
+  assert.ok(serverMjs.includes("input.action === 'start'"));
   assert.ok(serverMjs.includes("input.action === 'pause'"));
+  assert.ok(serverMjs.includes("input.action === 'retry_failed'"));
+  assert.ok(serverMjs.includes("input.action === 'advance' || input.action === 'retry_now'"));
   assert.ok(serverMjs.includes("input.action === 'cancel' || input.action === 'stop'"));
+  assert.ok(serverMjs.includes('requestAgentQueueWake(req)'));
 });
 
 test('Deep root website inspection combs footer/contact emails and handles e-commerce storefronts cleanly', async () => {

@@ -163,6 +163,17 @@ Website Audit and its progress/checkpoint flow also remain on Node/Crawlee for n
 service sleeps when idle; reliable low-latency worker calls need a paid, always-on instance. Keep
 `WORKER_TOKEN`, `PYTHON_WORKER_TOKEN`, and provider keys server-side only.
 
+#### Optional Hugging Face Smart Match embeddings
+
+Smart Match uses Gemini embeddings by default, including for image and audio queries. To try a
+Hugging Face text embedding model, set `HF_TOKEN` to a Hugging Face token with Inference Providers
+permission and `HF_EMBEDDING_MODEL` to a model supported by the Hugging Face embeddings endpoint.
+Text-only Smart Match queries then use Hugging Face; image and audio queries continue to use Gemini.
+Leave either setting empty to keep the current Gemini behavior. Compare relevance, response time,
+and provider usage against a fixed set of saved-lead searches before enabling this in production.
+Hugging Face uses the OpenAI-compatible `https://router.huggingface.co/v1/embeddings` endpoint;
+available models and provider support can change, so verify the selected model in its model card.
+
 Agent Studio endpoints:
 
 * `POST /api/agents/runs` with `{ "action": "start", "leadId": "..." }` or a business object starts a run.

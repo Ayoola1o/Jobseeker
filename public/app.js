@@ -1636,7 +1636,7 @@ function normalizeBusinessImageUrl(value) {
   try {
     const url = new URL(raw);
     const host = url.hostname.toLowerCase();
-    if (url.protocol === 'http:' && (host === 'cdn.shopify.com' || host.endsWith('.myshopify.com'))) {
+    if (url.protocol === 'http:') {
       url.protocol = 'https:';
     }
     return url.href;
@@ -3193,6 +3193,11 @@ function isValidOutreachEmail(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '').trim());
 }
 
+function agentWorkerWakeNotice(wake) {
+  if (wake?.enqueued) return wake.mode === 'local' ? 'The local worker was woken.' : 'The background worker was queued to start.';
+  return `The run is queued, but the worker could not be woken${wake?.reason ? `: ${wake.reason}` : '.'}`;
+}
+
 async function sendToAgentStudio(item, triggerBtn = null) {
   if (!item || !currentUser) return;
   if (triggerBtn) triggerBtn.disabled = true;
@@ -3236,10 +3241,14 @@ async function sendToAgentStudio(item, triggerBtn = null) {
     } else {
       location.hash = '#agents';
     }
+    if (result.workerWake && !result.workerWake.enqueued) {
+      report(agentWorkerWakeNotice(result.workerWake));
+      return;
+    }
     report(
       result.reused
-        ? `Opened active Agent Studio investigation for ${item.name || 'this business'}.`
-        : `Sent ${item.name || 'business'} to Agent Studio. Investigation started.`
+        ? `Opened active Agent Studio investigation for ${item.name || 'this business'}. ${agentWorkerWakeNotice(result.workerWake)}`
+        : `Sent ${item.name || 'business'} to Agent Studio. ${agentWorkerWakeNotice(result.workerWake)}`
     );
   } catch (error) {
     report(error.message, true);
@@ -4699,9 +4708,9 @@ async function renderAgentStudio() {
       studioViewMode = 'detail';
       studioDetailTab = 'process';
       await load();
-      status.textContent = result.reused
+      status.textContent = `${result.reused
         ? 'An active investigation already exists for this business—opened it below.'
-        : 'Investigation started. It advances automatically while this page is open; configure the agents cron worker to continue offline.';
+        : 'Investigation queued.'} ${agentWorkerWakeNotice(result.workerWake)}`;
     } catch (error) {
       status.textContent = error.message;
       report(error.message, true);
@@ -4775,6 +4784,7 @@ async function renderAgentStudio() {
       if (res.skippedDuplicate) parts.push(`${res.skippedDuplicate} already queued/done`);
       if (res.skippedNoWebsite) parts.push(`${res.skippedNoWebsite} missing website`);
       if (res.skippedLimit) parts.push(`${res.skippedLimit} beyond the ${bulkCap}-business bulk cap; run another batch later`);
+      if (res.started) parts.push(agentWorkerWakeNotice(res.workerWake));
       const summary = parts.join(' · ') + '.';
       status.textContent = summary;
       report(summary, res.started === 0);
@@ -7271,6 +7281,7 @@ async function renderAgentStudio() {
                     : res.outcome === 'queued'
                       ? 'Failed step reset and queued for retry.'
                       : `Retry outcome: ${res.outcome}.`;
+              if (res.workerWake && !res.workerWake.enqueued) status.textContent += ` ${agentWorkerWakeNotice(res.workerWake)}`;
               await load();
             } catch (error) {
               status.textContent = error.message;

@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { planBusinessInvestigation } from '../agents/task-planner.mjs';
+import { createAgentQueueWaker, shouldContinueAgentQueue } from '../agents/queue-scheduler.mjs';
 import { createSharedContext } from '../agents/shared-context.mjs';
-import { advanceAgentRun, cancelAgentRun } from '../agents/orchestrator.mjs';
+import { advanceAgentRun, cancelAgentRun, pauseAgentRun } from '../agents/orchestrator.mjs';
 import { createGeminiAdapter, mapGeminiError, validateGeminiConnection, resolveGeminiApiKey } from '../agents/model-adapter.mjs';
 import { createEvidenceQaAgent, createSpecialistRegistry } from '../agents/specialist-agents.mjs';
 import { createAgentRepository } from '../agents/repository.mjs';
@@ -23,10 +24,27 @@ function memoryRepository(run, initialTasks) {
     async listTasks() { return tasks; },
     async listMessages() { return messages; },
     async updateRun(_id, patch) { this.run = { ...this.run, ...patch }; return this.run; },
+    async updateRunIfStatus(_id, statuses, patch) {
+      if (!statuses.includes(this.run.status)) return null;
+      this.run = { ...this.run, ...patch };
+      return this.run;
+    },
     async updateTask(id, patch) {
       const index = tasks.findIndex(task => task.id === id);
       tasks[index] = { ...tasks[index], ...patch };
       return tasks[index];
+    },
+    async updateTaskIfStatus(id, statuses, patch) {
+      const current = tasks.find(item => item.id === id);
+      if (!current || !statuses.includes(current.status)) return null;
+      Object.assign(current, patch);
+      return current;
+    },
+    async updateClaimedTask(id, leaseUntil, patch) {
+      const current = tasks.find(item => item.id === id);
+      if (!current || current.status !== 'running' || current.lease_until !== leaseUntil) return null;
+      Object.assign(current, patch);
+      return current;
     },
     async claimTask(id, lease) {
       const task = tasks.find(item => item.id === id);
@@ -141,6 +159,29 @@ test('cancellation marks a run and prevents pending task execution', async () =>
   const result = await advanceAgentRun({ runId: 'run-1', repository: repo, registry: { never: async () => { throw new Error('should not run'); } } });
   assert.equal(result.outcome, 'cancelled');
   assert.equal(repo.tasks[0].status, 'cancelled');
+});
+
+test('pause and stop keep their state when a claimed task finishes in flight', async () => {
+  for (const control of [
+    { action: pauseAgentRun, expectedRun: 'paused', expectedTask: 'pending' },
+    { action: cancelAgentRun, expectedRun: 'cancelled', expectedTask: 'cancelled' }
+  ]) {
+    const repo = memoryRepository(minimalRun(), [task('t1', 'slow_task', 0)]);
+    let markStarted;
+    let releaseTask;
+    const started = new Promise(resolve => { markStarted = resolve; });
+    const gate = new Promise(resolve => { releaseTask = resolve; });
+    const advancing = advanceAgentRun({
+      runId: 'run-1', repository: repo,
+      registry: { slow_task: async () => { markStarted(); await gate; return { summary: 'Finished after stop request.' }; } }
+    });
+    await started;
+    await control.action('run-1', repo);
+    releaseTask();
+    await advancing;
+    assert.equal(repo.run.status, control.expectedRun);
+    assert.equal(repo.tasks[0].status, control.expectedTask);
+  }
 });
 
 test('Gemini adapter uses server API key and parses structured JSON', async () => {
@@ -339,6 +380,62 @@ test('orchestrator forceDue allows immediate manual retry of backed-off retrying
   const forced = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, forceDue: true, registry: { competitor_intelligence: async () => ({ summary: 'ok' }) } });
   assert.equal(forced.outcome, 'completed');
   assert.equal(repo.run.status, 'complete');
+});
+
+test('agent queue self-chains only when runnable work remains or an invocation left active work unprocessed', () => {
+  assert.equal(shouldContinueAgentQueue({ dueWorkRemains: true }), true);
+  assert.equal(shouldContinueAgentQueue({ selectedRuns: 2, processedRuns: 1, budgetLow: true }), true);
+  assert.equal(shouldContinueAgentQueue({ selectedRuns: 2, processedRuns: 1, capacityReached: true }), true);
+  assert.equal(shouldContinueAgentQueue({ unselectedRunsRemain: true, madeProgress: true }), true);
+  assert.equal(shouldContinueAgentQueue({ selectedRuns: 2, processedRuns: 2, budgetLow: true }), false);
+  assert.equal(shouldContinueAgentQueue({ dueWorkRemains: false, selectedRuns: 1, processedRuns: 1 }), false);
+});
+
+test('agent queue wake runs locally once per event turn and delegates to QStash in serverless', async () => {
+  const callbacks = [];
+  const completed = [];
+  let localPasses = 0;
+  const localWake = createAgentQueueWaker({
+    isServerless: false,
+    processQueue: async () => { localPasses++; },
+    schedule: callback => callbacks.push(callback),
+    onError: error => completed.push(String(error))
+  });
+  const first = await localWake({});
+  const coalesced = await localWake({});
+  assert.equal(first.enqueued, true);
+  assert.equal(first.mode, 'local');
+  assert.equal(coalesced.coalesced, true);
+  assert.equal(callbacks.length, 1);
+  await callbacks[0]();
+  assert.equal(localPasses, 1);
+  assert.deepEqual(completed, []);
+
+  let receivedRequest;
+  const serverlessWake = createAgentQueueWaker({
+    isServerless: true,
+    enqueueContinuation: async req => { receivedRequest = req; return { enqueued: true, mode: 'qstash' }; }
+  });
+  const req = { url: '/api/agents/runs' };
+  const delegated = await serverlessWake(req);
+  assert.equal(receivedRequest, req);
+  assert.equal(delegated.mode, 'qstash');
+});
+
+test('local agent queue wake immediately schedules another pass when the worker reports due work', async () => {
+  const callbacks = [];
+  let passes = 0;
+  const wake = createAgentQueueWaker({
+    processQueue: async () => ({ continuationSuggested: ++passes < 2 }),
+    schedule: callback => callbacks.push(callback)
+  });
+  await wake({});
+  await callbacks.shift()();
+  assert.equal(passes, 1);
+  assert.equal(callbacks.length, 1);
+  await callbacks.shift()();
+  assert.equal(passes, 2);
+  assert.equal(callbacks.length, 0);
 });
 
 test('mapGeminiError unwraps array-wrapped @google/genai API_KEY_INVALID errors instead of showing httpMeta', () => {

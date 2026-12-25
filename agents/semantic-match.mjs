@@ -120,6 +120,31 @@ async function embedSingleContent(ai, content) {
   return values;
 }
 
+async function embedHuggingFaceTexts(texts, { token, model }) {
+  const response = await fetch('https://router.huggingface.co/v1/embeddings', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ model, input: texts }),
+    signal: AbortSignal.timeout(20_000)
+  });
+  if (!response.ok) {
+    const error = new Error(`Hugging Face embeddings request failed (${response.status}).`);
+    error.status = response.status === 429 ? 429 : 502;
+    throw error;
+  }
+  const payload = await response.json();
+  const vectors = Array.isArray(payload?.data)
+    ? [...payload.data].sort((a, b) => Number(a.index) - Number(b.index)).map(item => item.embedding)
+    : [];
+  if (vectors.length !== texts.length || vectors.some(vector => !Array.isArray(vector) || !vector.length)) {
+    throw new Error('Hugging Face embeddings response did not include one vector per input.');
+  }
+  return vectors;
+}
+
 export async function rankLeadsBySemanticMatch({
   query = '',
   imageDataUrl = '',
@@ -132,6 +157,10 @@ export async function rankLeadsBySemanticMatch({
   const cleanQuery = String(query || '').trim().slice(0, 1000);
   const parsedImage = imageDataUrl ? parseDataUrl(imageDataUrl, ALLOWED_IMAGE_MIME, 'image') : null;
   const parsedAudio = audioDataUrl ? parseDataUrl(audioDataUrl, ALLOWED_AUDIO_MIME, 'audio') : null;
+  const hfToken = String(process.env.HF_TOKEN || '').trim();
+  const hfModel = String(process.env.HF_EMBEDDING_MODEL || '').trim();
+  const useHuggingFace = Boolean(cleanQuery && !parsedImage && !parsedAudio && hfToken && hfModel);
+  const selectedModel = useHuggingFace ? `hf:${hfModel}` : EMBEDDING_MODEL;
 
   if (!cleanQuery && !parsedImage && !parsedAudio) {
     const err = new Error('Enter a search description, or attach an image or audio clip to match leads.');
@@ -139,7 +168,51 @@ export async function rankLeadsBySemanticMatch({
     throw err;
   }
   if (!Array.isArray(leads) || !leads.length) {
-    return { model: EMBEDDING_MODEL, matches: [], totalCompared: 0, cachedCount: 0 };
+    return { model: selectedModel, matches: [], totalCompared: 0, cachedCount: 0 };
+  }
+
+  if (useHuggingFace) {
+    const candidates = leads.slice(0, 80);
+    let cachedCount = 0;
+    const results = [];
+    const toEmbed = [];
+    for (const lead of candidates) {
+      const text = buildLeadEmbeddingText(lead);
+      const hash = createHash('sha1').update(text).digest('hex').slice(0, 16);
+      const cacheKey = `${selectedModel}:${lead.id}:${hash}`;
+      const cached = getCachedEmbedding(cacheKey);
+      if (cached) {
+        cachedCount++;
+        results.push({ lead, vector: cached });
+      } else {
+        toEmbed.push({ lead, text, cacheKey });
+      }
+    }
+    const queryVectors = await embedHuggingFaceTexts(
+      [cleanQuery, ...toEmbed.map(entry => entry.text)],
+      { token: hfToken, model: hfModel }
+    );
+    const queryVector = queryVectors[0];
+    toEmbed.forEach((entry, index) => {
+      const vector = queryVectors[index + 1];
+      setCachedEmbedding(entry.cacheKey, vector);
+      results.push({ lead: entry.lead, vector });
+    });
+    const ranked = results
+      .map(({ lead, vector }) => {
+        const similarity = cosineSimilarity(queryVector, vector);
+        return {
+          id: lead.id,
+          name: lead.name || 'Unnamed Business',
+          industry: lead.industry || '',
+          city: lead.city || '',
+          similarity: Number(similarity.toFixed(4)),
+          scorePct: Math.max(0, Math.min(100, Math.round(similarity * 100)))
+        };
+      })
+      .sort((a, b) => b.similarity - a.similarity)
+      .slice(0, Math.max(1, Math.min(100, Number(topK) || 50)));
+    return { model: selectedModel, matches: ranked, totalCompared: candidates.length, cachedCount };
   }
 
   let ai = embedClient;
@@ -171,7 +244,7 @@ export async function rankLeadsBySemanticMatch({
   for (const lead of candidates) {
     const text = buildLeadEmbeddingText(lead);
     const hash = createHash('sha1').update(text).digest('hex').slice(0, 16);
-    const cacheKey = `${lead.id}:${hash}`;
+    const cacheKey = `${EMBEDDING_MODEL}:${lead.id}:${hash}`;
     const cached = getCachedEmbedding(cacheKey);
     if (cached) {
       cachedCount++;

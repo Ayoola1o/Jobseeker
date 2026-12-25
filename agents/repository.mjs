@@ -22,6 +22,13 @@ export function createAgentRepository({ userId, rows, claimTask }) {
       const [updated] = await rows('agent_runs', { ...owner, id: `eq.${runId}` }, 'PATCH', patch);
       return updated || { id: runId, ...patch };
     },
+    async updateRunIfStatus(runId, statuses, patch) {
+      const allowed = [...new Set((Array.isArray(statuses) ? statuses : [statuses]).map(String).filter(Boolean))];
+      const [updated] = await rows('agent_runs', {
+        ...owner, id: `eq.${runId}`, status: `in.(${allowed.join(',')})`
+      }, 'PATCH', patch);
+      return updated || null;
+    },
     async createTasks(tasks) {
       return rows('agent_tasks', {}, 'POST', tasks, 'return=representation');
     },
@@ -30,6 +37,19 @@ export function createAgentRepository({ userId, rows, claimTask }) {
     },
     async updateTask(taskId, patch) {
       const [updated] = await rows('agent_tasks', { ...owner, id: `eq.${taskId}` }, 'PATCH', patch);
+      return updated || null;
+    },
+    async updateTaskIfStatus(taskId, statuses, patch) {
+      const allowed = [...new Set((Array.isArray(statuses) ? statuses : [statuses]).map(String).filter(Boolean))];
+      const [updated] = await rows('agent_tasks', {
+        ...owner, id: `eq.${taskId}`, status: `in.(${allowed.join(',')})`
+      }, 'PATCH', patch);
+      return updated || null;
+    },
+    async updateClaimedTask(taskId, leaseUntil, patch) {
+      const [updated] = await rows('agent_tasks', {
+        ...owner, id: `eq.${taskId}`, status: 'eq.running', lease_until: `eq.${leaseUntil}`
+      }, 'PATCH', patch);
       return updated || null;
     },
     async claimTask(taskId, lease) {
