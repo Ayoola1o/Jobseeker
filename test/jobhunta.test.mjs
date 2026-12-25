@@ -2869,6 +2869,20 @@ test('Agent Studio Pause, Stop, Resume controls and button audit work cleanly wi
   assert.ok(serverMjs.includes('requestAgentQueueWake(req)'));
 });
 
+test('Python research enriches missing emails and persists evidence with the saved business', async () => {
+  const { readFile: rf } = await import('node:fs/promises');
+  const [appJs, serverMjs] = await Promise.all([
+    rf(new URL('../public/app.js', import.meta.url), 'utf8'),
+    rf(new URL('../server.mjs', import.meta.url), 'utf8')
+  ]);
+  assert.ok(appJs.includes("api('/api/enrich', emailEnrichmentPayload(lead))"));
+  assert.ok(appJs.includes("'emailResearch'"));
+  assert.ok(serverMjs.includes('if (!enriched.email && process.env.PYTHON_WORKER_URL?.trim()'));
+  assert.ok(serverMjs.includes('mergePythonEmailResearch(enriched, pythonResult)'));
+  assert.ok(serverMjs.includes("'emailResearch'"));
+  assert.ok(serverMjs.includes("path === '/api/leads/enrichment'"));
+});
+
 test('Deep root website inspection combs footer/contact emails and handles e-commerce storefronts cleanly', async () => {
   const { readFile: rf } = await import('node:fs/promises');
   const rootHtml = `

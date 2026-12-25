@@ -1204,7 +1204,7 @@ async function launchComposeWithFullAiBundle(lead, triggerBtn = null, overridePi
   try {
     if (lead.website && !(lead.crawledPages || []).length && !(lead.siteImages || []).length) {
       try {
-        const enriched = await api('/api/enrich', { website: lead.website });
+        const enriched = await api('/api/enrich', emailEnrichmentPayload(lead));
         lead.scanned = true;
         applyEnrichmentToItem(lead, enriched);
         persist();
@@ -1271,7 +1271,7 @@ function renderResearchEvidenceSection(lead) {
       btn.disabled = true;
       btn.textContent = 'Scanning website…';
       try {
-        const enriched = await api('/api/enrich', { website: lead.website });
+        const enriched = await api('/api/enrich', emailEnrichmentPayload(lead));
         lead.scanned = true;
         applyEnrichmentToItem(lead, enriched);
         persist();
@@ -1976,7 +1976,7 @@ function persist({ syncWorkspace = true } = {}) {
 }
 
 const leadEnrichmentSyncFields = [
-  'email', 'emails', 'emailSources', 'emailStatus', 'mxValid', 'mxHost', 'phone', 'phoneSource', 'contactPage',
+  'email', 'emails', 'emailSources', 'emailResearch', 'emailStatus', 'mxValid', 'mxHost', 'phone', 'phoneSource', 'contactPage',
   'contactFormSource', 'logoUrl', 'ogImage', 'siteImages', 'keyLinks', 'schemaTypes', 'ctaButtons', 'robotsTxtUrl', 'sitemapXmlUrl', 'roleTitle', 'headings', 'signals',
   'blockingScriptUrls', 'serverMeta', 'crawledPages', 'robotsTxtOk', 'sitemapXmlOk', 'brokenLinks', 'brokenAssets',
   'channelMeta', 'discoveredUrl', 'mainWebpage', 'rootDomain', 'pageRelation', 'websiteHierarchy', 'parentHomepageInspected',
@@ -2021,7 +2021,7 @@ async function persistLeadEnrichment(items = []) {
 function mergeCachedLeadEnrichment(serverLead, cachedLead) {
   if (!serverLead || !cachedLead || typeof serverLead !== 'object' || typeof cachedLead !== 'object') return serverLead;
   const fields = [
-    'email', 'phone', 'emailStatus', 'mxValid', 'mxHost', 'emailSources', 'emails', 'logoUrl', 'ogImage',
+    'email', 'phone', 'emailStatus', 'mxValid', 'mxHost', 'emailSources', 'emails', 'emailResearch', 'logoUrl', 'ogImage',
     'siteImages', 'keyLinks', 'schemaTypes', 'ctaButtons', 'blockingScriptUrls', 'serverMeta', 'crawledPages', 'robotsTxtUrl', 'sitemapXmlUrl', 'roleTitle', 'headings',
     'scanned', 'robotsTxtOk', 'sitemapXmlOk', 'brokenLinks', 'brokenAssets', 'channelMeta', 'discoveredUrl',
     'mainWebpage', 'rootDomain', 'pageRelation', 'websiteHierarchy', 'parentHomepageInspected',
@@ -2270,6 +2270,7 @@ function applyEnrichmentToItem(item, found) {
   if (found.emailSources && typeof found.emailSources === 'object') {
     item.emailSources = { ...(item.emailSources || {}), ...found.emailSources };
   }
+  if (found.emailResearch && typeof found.emailResearch === 'object') item.emailResearch = found.emailResearch;
   if (found.channelResolution && typeof found.channelResolution === 'object') {
     const cr = found.channelResolution;
     item.channelMeta = {
@@ -2371,7 +2372,7 @@ async function enrichItemEmail(item, triggerButton) {
     triggerButton.textContent = 'Combing…';
   }
   try {
-    const found = await api('/api/enrich', { website: item.website });
+    const found = await api('/api/enrich', emailEnrichmentPayload(item));
     item.scanned = true;
     applyEnrichmentToItem(item, found);
     const savedMatch = duplicate(item);
@@ -2390,7 +2391,9 @@ async function enrichItemEmail(item, triggerButton) {
     if (found.email || found.aboutSummary) {
       report(`Combed ${item.name}'s website: ${found.email ? 'found ' + found.email : 'extracted website insights'}.`);
     } else {
-      report(`Scanned ${item.name}'s website; no public email address listed.`, true);
+      report(found.emailResearchError
+        ? `Scanned ${item.name}'s website; Python email research could not finish: ${found.emailResearchError}`
+        : `Scanned ${item.name}'s website; no public email address listed.`, true);
       if (triggerButton) triggerButton.textContent = 'Scanned';
     }
   } catch (error) {
@@ -2401,6 +2404,18 @@ async function enrichItemEmail(item, triggerButton) {
       triggerButton.textContent = 'Comb site';
     }
   }
+}
+
+function emailEnrichmentPayload(item = {}) {
+  return {
+    website: item.website,
+    business: {
+      name: String(item.name || '').slice(0, 180),
+      website: String(item.website || '').slice(0, 2000),
+      city: String(item.city || item.registeredLocation || '').slice(0, 100),
+      industry: String(item.industry || '').slice(0, 120)
+    }
+  };
 }
 
 let activeWorkers = 0;
@@ -2416,7 +2431,7 @@ function triggerEnrichmentWorkers(generation) {
     updateScrapeBanner();
     (async () => {
       try {
-        const found = await api('/api/enrich', { website: nextItem.website });
+        const found = await api('/api/enrich', emailEnrichmentPayload(nextItem));
         if (generation !== searchGeneration) return;
         applyEnrichmentToItem(nextItem, found);
         const savedLead = duplicate(nextItem);
@@ -11222,7 +11237,7 @@ function renderBusinessPage() {
         try {
           if (lead.website && (!lead.aboutSummary || !lead.auditReport || !Array.isArray(lead.crawledPages))) {
             try {
-              const enriched = await api('/api/enrich', { website: lead.website });
+              const enriched = await api('/api/enrich', emailEnrichmentPayload(lead));
               lead.scanned = true;
               applyEnrichmentToItem(lead, enriched);
             } catch {}
@@ -14476,6 +14491,7 @@ async function enrichMissingEmails() {
   enrichingAll = true;
   renderLeads();
   let foundCount = 0;
+  let pythonFailures = 0;
   let processed = 0;
   let cursor = 0;
   const concurrency = Math.min(4, targets.length);
@@ -14486,10 +14502,13 @@ async function enrichMissingEmails() {
         const lead = targets[cursor++];
         if (!lead) break;
         try {
-          const res = await api('/api/enrich', { website: lead.website });
+        const res = await api('/api/enrich', emailEnrichmentPayload(lead));
           applyEnrichmentToItem(lead, res);
           if (res.email) foundCount++;
-        } catch {}
+          if (res.emailResearchError) pythonFailures++;
+        } catch {
+          pythonFailures++;
+        }
         lead.scanned = true;
         processed++;
         if (enrichBtn) {
@@ -14503,7 +14522,10 @@ async function enrichMissingEmails() {
     try {
       await persist({ syncWorkspace: false });
       await persistLeadEnrichment(targets);
-      report(foundCount ? `Found emails for ${foundCount} of ${targets.length} business(es) and saved them.` : `Scanned ${targets.length} website(s); no new public emails found. Results saved.`);
+      const summary = foundCount
+        ? `Found emails for ${foundCount} of ${targets.length} business(es) and saved them.`
+        : `Scanned ${targets.length} website(s); no new public emails found. Results saved.`;
+      report(pythonFailures ? `${summary} Python research failed for ${pythonFailures} business(es); check the worker and API key.` : summary, pythonFailures > 0);
     } catch (error) {
       report(`Enrichment finished, but saved leads could not sync to Supabase: ${error.message}. Results remain in this browser.`, true);
     }
@@ -15682,7 +15704,10 @@ $('#inspect-url').onsubmit = async event => {
   if (!/^https?:\/\//i.test(rawUrl)) rawUrl = 'https://' + rawUrl;
   submit.disabled = true; submit.textContent = 'Combing URL…'; report();
   try {
-    const enriched = await api('/api/enrich', { website: rawUrl });
+    const enriched = await api('/api/enrich', {
+      website: rawUrl,
+      business: { name: '', website: rawUrl, city: cityVal, industry: '' }
+    });
     const parsedHost = new URL(enriched.website || rawUrl).hostname.replace(/^www\./, '');
     const newItem = {
       id: crypto.randomUUID(), savedAt: Date.now(),

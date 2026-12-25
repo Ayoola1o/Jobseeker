@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { planBusinessInvestigation } from '../agents/task-planner.mjs';
 import { createAgentQueueWaker, shouldContinueAgentQueue } from '../agents/queue-scheduler.mjs';
+import { mergePythonEmailResearch } from '../agents/email-enrichment.mjs';
 import { createSharedContext } from '../agents/shared-context.mjs';
 import { advanceAgentRun, cancelAgentRun, pauseAgentRun } from '../agents/orchestrator.mjs';
 import { createGeminiAdapter, mapGeminiError, validateGeminiConnection, resolveGeminiApiKey } from '../agents/model-adapter.mjs';
@@ -436,6 +437,28 @@ test('local agent queue wake immediately schedules another pass when the worker 
   await callbacks.shift()();
   assert.equal(passes, 2);
   assert.equal(callbacks.length, 0);
+});
+
+test('Python email research only attaches domain-matched contacts and preserves business enrichment details', () => {
+  const result = mergePythonEmailResearch({
+    email: '', emails: [], emailSources: {}, platform: 'Shopify', techStack: ['Klaviyo']
+  }, {
+    summary: 'Public research summary.',
+    reason: 'Evidence found on the business website.',
+    candidateContacts: [
+      { email: 'hello@shop.example', url: 'https://shop.example/contact', domainMatch: true },
+      { email: 'hello@unrelated.example', url: 'https://directory.example/result', domainMatch: false },
+      { email: 'not-an-email', url: 'https://shop.example/about', domainMatch: true }
+    ],
+    sources: [{ url: 'https://shop.example/contact', title: 'Contact', kind: 'website', content: 'not persisted' }]
+  });
+  assert.equal(result.email, 'hello@shop.example');
+  assert.deepEqual(result.emails, ['hello@shop.example']);
+  assert.equal(result.emailSources['hello@shop.example'], 'https://shop.example/contact');
+  assert.equal(result.aboutSummary, 'Public research summary.');
+  assert.deepEqual(result.techStack, ['Klaviyo']);
+  assert.deepEqual(result.emailResearch.candidateContacts.map(item => item.email), ['hello@shop.example']);
+  assert.deepEqual(result.emailResearch.sources, [{ url: 'https://shop.example/contact', title: 'Contact', kind: 'website' }]);
 });
 
 test('mapGeminiError unwraps array-wrapped @google/genai API_KEY_INVALID errors instead of showing httpMeta', () => {

@@ -60,6 +60,7 @@ import { advanceAgentRun, cancelAgentRun, pauseAgentRun } from './agents/orchest
 import { createSpecialistRegistry, createEvidenceQaAgent } from './agents/specialist-agents.mjs';
 import { createModelAdapter, runGroundedSearchBrief, validateGeminiConnection, resolveGeminiApiKey } from './agents/model-adapter.mjs';
 import { createAgentRepository } from './agents/repository.mjs';
+import { mergePythonEmailResearch } from './agents/email-enrichment.mjs';
 import { computeAgentStudioMetrics } from './agents/metrics.mjs';
 import { createAgentQueueWaker, shouldContinueAgentQueue } from './agents/queue-scheduler.mjs';
 import { SIMULATION_SCENARIOS, runPipelineSimulation, runAllPipelineSimulations } from './agents/simulation.mjs';
@@ -518,7 +519,7 @@ function leadToSupabaseRow(lead, userId = 'default') {
 }
 
 const LEAD_ENRICHMENT_FIELDS = new Set([
-  'email', 'emails', 'emailSources', 'emailStatus', 'mxValid', 'mxHost', 'phone', 'phoneSource', 'contactPage',
+  'email', 'emails', 'emailSources', 'emailResearch', 'emailStatus', 'mxValid', 'mxHost', 'phone', 'phoneSource', 'contactPage',
   'contactFormSource', 'logoUrl', 'ogImage', 'siteImages', 'keyLinks', 'schemaTypes', 'ctaButtons', 'robotsTxtUrl', 'sitemapXmlUrl', 'roleTitle', 'headings', 'signals',
   'blockingScriptUrls', 'serverMeta', 'crawledPages', 'robotsTxtOk', 'sitemapXmlOk', 'brokenLinks', 'brokenAssets',
   'channelMeta', 'scanned', 'siteTitle', 'metaDescription', 'aboutSummary', 'platform', 'techStack', 'shopifyMeta',
@@ -13250,9 +13251,46 @@ export async function handleRequest(req, res) {
     }
     if (req.method === 'POST' && path === '/api/enrich') {
       if (!session.userId) fail(401, 'Sign in to your Job Hunta account first.');
-      const { website } = await readJson(req);
+      const { website, business = {} } = await readJson(req);
       if (typeof website !== 'string' || !website.trim()) fail(400, 'Provide a website URL to scan.');
-      return json(await fetchWebsiteEmails(website.trim()));
+      let enriched = await fetchWebsiteEmails(website.trim(), { businessName: business?.name || '' });
+      if (!enriched.email && process.env.PYTHON_WORKER_URL?.trim() && resolveGeminiApiKey().configured) {
+        try {
+          const pythonResult = await runPythonBusinessResearch({
+            business: {
+              name: String(business?.name || enriched.brandName || '').slice(0, 180),
+              website: String(enriched.website || website).slice(0, 2000),
+              city: String(business?.city || '').slice(0, 100),
+              industry: String(business?.industry || '').slice(0, 120)
+            },
+            deadline: Date.now() + 20_000,
+            maxPages: normalizeResearchConfig(getWorkspace(session.userId).settings?.researchConfig).websiteCrawlMaxPages
+          });
+          if (pythonResult) {
+            enriched = mergePythonEmailResearch(enriched, pythonResult);
+            if (enriched.email) {
+              const mx = await verifyEmailDomainMx(enriched.email).catch(() => ({ mxValid: false, mxHost: '' }));
+              enriched.mxValid = Boolean(mx.mxValid);
+              enriched.mxHost = mx.mxHost || '';
+              enriched.emailStatus = mx.mxValid ? 'mx_valid' : 'unverified';
+            }
+            const candidate = enriched.emailResearch?.candidateContacts?.[0];
+            if (candidate?.email) {
+              upsertB2bCompanyRecord({
+                name: String(business?.name || enriched.brandName || '').slice(0, 180),
+                website: enriched.website || website.trim(),
+                email: candidate.email,
+                phone: enriched.phone || '',
+                platform: enriched.platform || '',
+                techStack: enriched.techStack || []
+              }, { mxValid: Boolean(enriched.mxValid), emailStatus: enriched.emailStatus || 'unverified' });
+            }
+          }
+        } catch (error) {
+          enriched.emailResearchError = String(error?.message || 'Python email research did not finish.').replace(/[\r\n]+/g, ' ').slice(0, 220);
+        }
+      }
+      return json(enriched);
     }
     if (req.method === 'POST' && path === '/api/leads/semantic-match') {
       if (!session.userId) fail(401, 'Sign in to use Smart Search & Match.');
