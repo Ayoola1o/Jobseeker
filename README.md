@@ -147,6 +147,22 @@ a follow-up tick when its time budget is nearly exhausted. Without QStash, the n
 five-minute scheduler tick resumes queued work. The Agent Studio Metrics tab reports queue depth,
 running tasks, expired leases, task latency, and recent provider errors.
 
+#### Optional Python research service
+
+The Agent Studio queue remains owned by the Node app. To run business research with the Python
+research and crawling service, deploy the `python-worker` folder as a Render web service using the
+repository's `render.yaml` Blueprint. Create a long random `WORKER_TOKEN` in Render, then configure
+the same value as `PYTHON_WORKER_TOKEN` in Vercel and set `PYTHON_WORKER_URL` to the Render service
+origin. The Node worker sends business details and the configured Gemini/Tavily keys over HTTPS; the
+Python service does not store those provider keys or connect to Supabase. It returns structured
+evidence, findings, and public email candidates, and Node records them through the existing queue.
+Deep Research continues to use Node's existing multi-pass checkpoint path.
+
+Without `PYTHON_WORKER_URL`, business research continues through the existing Node implementation.
+Website Audit and its progress/checkpoint flow also remain on Node/Crawlee for now. Render's free web
+service sleeps when idle; reliable low-latency worker calls need a paid, always-on instance. Keep
+`WORKER_TOKEN`, `PYTHON_WORKER_TOKEN`, and provider keys server-side only.
+
 Agent Studio endpoints:
 
 * `POST /api/agents/runs` with `{ "action": "start", "leadId": "..." }` or a business object starts a run.

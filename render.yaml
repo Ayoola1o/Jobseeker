@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: jobhunta-python-research
+    runtime: python
+    rootDir: python-worker
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: WORKER_TOKEN
+        sync: false

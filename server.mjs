@@ -7916,6 +7916,59 @@ function safeAgentBusiness(raw = {}) {
   return out;
 }
 
+async function runPythonBusinessResearch({ business, deadline, signal, maxPages = 8 }) {
+  const configuredUrl = String(process.env.PYTHON_WORKER_URL || '').trim();
+  if (!configuredUrl) return null;
+  const token = String(process.env.PYTHON_WORKER_TOKEN || '').trim();
+  if (!token) throw new Error('PYTHON_WORKER_TOKEN is required when PYTHON_WORKER_URL is configured.');
+  let base;
+  try {
+    base = new URL(/^https?:\/\//i.test(configuredUrl) ? configuredUrl : `https://${configuredUrl}`);
+  } catch {
+    throw new Error('PYTHON_WORKER_URL is not a valid service URL.');
+  }
+  if (base.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(base.hostname)) {
+    throw new Error('PYTHON_WORKER_URL must use HTTPS outside local development.');
+  }
+  base.pathname = '/v1/research';
+  base.search = '';
+  base.hash = '';
+  const availableMs = Math.floor(deadline - Date.now() - 1200);
+  if (availableMs < 2500) throw new Error('Worker time budget is too short to start Python research.');
+  const timeoutMs = Math.max(2500, Math.min(18_000, availableMs));
+  const pythonSignal = AbortSignal.timeout(timeoutMs);
+  const requestSignal = signal ? AbortSignal.any([signal, pythonSignal]) : pythonSignal;
+  let response;
+  try {
+    response = await fetch(base, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        business,
+        max_pages: Math.min(12, Math.max(1, Number(maxPages) || 8)),
+        gemini_api_key: resolveGeminiApiKey().value,
+        tavily_api_key: String(process.env.TAVILY_API_KEY || '')
+      }),
+      signal: requestSignal
+    });
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason || error;
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+      throw new Error('Python research worker timed out; the task will retry safely.');
+    }
+    throw new Error('Python research worker is unreachable.');
+  }
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const detail = String(payload?.detail || '').replace(/[\r\n]+/g, ' ').slice(0, 180);
+    throw new Error(`Python research worker returned HTTP ${response.status}${detail ? `: ${detail}` : '.'}`);
+  }
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.sources)) {
+    throw new Error('Python research worker returned an invalid result.');
+  }
+  return payload;
+}
+
 function createBusinessAgentRegistry({ userId, account, workspace, repository, deadline = Number.POSITIVE_INFINITY }) {
   const model = createModelAdapter();
   const agentConfig = normalizeAgentConfig(workspace.settings?.agentConfig);
@@ -7951,28 +8004,87 @@ function createBusinessAgentRegistry({ userId, account, workspace, repository, d
           });
           if (resetRows[0]) job = resetRows[0];
         }
-        const outcome = await runResearchJob(job, {
-          deadline: Math.min(deadline, Date.now() + modelTimeout(18500)),
-          preloadedAccount: account,
-          preloadedWorkspace: workspace,
-          signal,
-          forceImmediate: true
-        });
-        [job] = await discoveryRows('research_jobs', { user_id: `eq.${userId}`, fingerprint: `eq.${fingerprint}` });
-        if (outcome.outcome === 'failed') {
-          throw new Error(job?.last_error || 'Business research failed.');
+        const requestedMode = business._researchMode || agentConfig.defaultMode;
+        const usePythonWorker = requestedMode !== 'deep' && Boolean(String(process.env.PYTHON_WORKER_URL || '').trim());
+        let pythonResult = null;
+        let pythonLease = '';
+        if (usePythonWorker) {
+          const claimNow = new Date().toISOString();
+          pythonLease = new Date(Date.now() + 4 * 60_000).toISOString();
+          const [claimedJob] = await discoveryRows('research_jobs', {
+            user_id: `eq.${userId}`, fingerprint: `eq.${fingerprint}`, stage: 'in.(queued,evidence)',
+            or: `(lease_until.is.null,lease_until.lt.${claimNow})`
+          }, 'PATCH', { lease_until: pythonLease, updated_at: claimNow });
+          if (!claimedJob) {
+            return {
+              __checkpoint: true,
+              checkpoint: { fingerprint, stage: job.stage || 'queued' },
+              availableAt: new Date(Date.now() + 15_000).toISOString(),
+              message: 'Another worker owns this research job; this run will resume after its lease.'
+            };
+          }
+          try {
+            pythonResult = await runPythonBusinessResearch({
+              business, deadline, signal,
+              maxPages: normalizeResearchConfig(workspace.settings?.researchConfig).websiteCrawlMaxPages
+            });
+          } catch (error) {
+            await discoveryRows('research_jobs', {
+              user_id: `eq.${userId}`, fingerprint: `eq.${fingerprint}`, lease_until: `eq.${pythonLease}`
+            }, 'PATCH', { lease_until: null, updated_at: new Date().toISOString() }).catch(() => {});
+            throw error;
+          }
         }
-        if (outcome.outcome === 'deferred' || outcome.outcome === 'skipped') {
-          const nextDelayMs = outcome.outcome === 'deferred' && job?.stage === 'evidence' ? 2_000 : 15_000;
-          return {
-            __checkpoint: true,
-            checkpoint: { fingerprint, stage: job?.stage || outcome.stage || 'queued' },
-            availableAt: new Date(Date.now() + nextDelayMs).toISOString(),
-            message: 'Research evidence saved; the next worker step will resume this business.'
+        if (pythonResult) {
+          const evidence = {
+            mode: business._researchMode || agentConfig.defaultMode,
+            pass: 1,
+            sources: Array.isArray(pythonResult.sources) ? pythonResult.sources : [],
+            candidateContacts: Array.isArray(pythonResult.candidateContacts) ? pythonResult.candidateContacts : [],
+            pythonWorker: true
           };
-        }
-        if (outcome.outcome === 'completed') {
+          const dossier = {
+            summary: String(pythonResult.summary || '').slice(0, 1000),
+            findings: Array.isArray(pythonResult.findings) ? pythonResult.findings : [],
+            reason: String(pythonResult.reason || '').slice(0, 500),
+            sourceCount: evidence.sources.length,
+            candidateContacts: evidence.candidateContacts,
+            contact: pythonResult.contact && typeof pythonResult.contact === 'object' ? pythonResult.contact : null
+          };
+          const [savedJob] = await discoveryRows('research_jobs', {
+            user_id: `eq.${userId}`, fingerprint: `eq.${fingerprint}`, lease_until: `eq.${pythonLease}`
+          }, 'PATCH', {
+            stage: 'review', research_mode: evidence.mode, evidence, dossier,
+            lease_until: null, attempts: 0, last_error: null,
+            updated_at: new Date().toISOString()
+          });
+          if (!savedJob) throw new Error('Python research lost its Supabase lease before saving results.');
           await recordCompletedResearchRuns(userId, 1, normalizeResearchConfig(workspace.settings?.researchConfig).timeZone);
+          [job] = await discoveryRows('research_jobs', { user_id: `eq.${userId}`, fingerprint: `eq.${fingerprint}` });
+        } else {
+          const outcome = await runResearchJob(job, {
+            deadline: Math.min(deadline, Date.now() + modelTimeout(18500)),
+            preloadedAccount: account,
+            preloadedWorkspace: workspace,
+            signal,
+            forceImmediate: true
+          });
+          [job] = await discoveryRows('research_jobs', { user_id: `eq.${userId}`, fingerprint: `eq.${fingerprint}` });
+          if (outcome.outcome === 'failed') {
+            throw new Error(job?.last_error || 'Business research failed.');
+          }
+          if (outcome.outcome === 'deferred' || outcome.outcome === 'skipped') {
+            const nextDelayMs = outcome.outcome === 'deferred' && job?.stage === 'evidence' ? 2_000 : 15_000;
+            return {
+              __checkpoint: true,
+              checkpoint: { fingerprint, stage: job?.stage || outcome.stage || 'queued' },
+              availableAt: new Date(Date.now() + nextDelayMs).toISOString(),
+              message: 'Research evidence saved; the next worker step will resume this business.'
+            };
+          }
+          if (outcome.outcome === 'completed') {
+            await recordCompletedResearchRuns(userId, 1, normalizeResearchConfig(workspace.settings?.researchConfig).timeZone);
+          }
         }
       }
       if (!job) throw new Error('Research checkpoint disappeared before it could be read.');

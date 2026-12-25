@@ -4,6 +4,9 @@ client_secret*.json
 .jobhunta-data.json
 keep.txt
 node_modules/
+.venv/
+__pycache__/
+*.py[cod]
 mapleedsscapper/
 keep.txt
 Job-Seeker-figma
