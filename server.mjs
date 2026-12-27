@@ -67,7 +67,7 @@ import { SIMULATION_SCENARIOS, runPipelineSimulation, runAllPipelineSimulations 
 import { crawlBusinessWebsite, detectEcommerceStorefront } from './agents/crawlee-site-crawler.mjs';
 import { rankLeadsBySemanticMatch } from './agents/semantic-match.mjs';
 import { resolveHuggingFaceConfig, callHuggingFaceChat, probeHuggingFaceModels } from './agents/huggingface-adapter.mjs';
-import { getLocalEmbeddingSnapshot, probeLocalEmbeddings } from './agents/local-embeddings.mjs';
+import { getLocalEmbeddingSnapshot, probeLocalEmbeddings, runLocalEmbeddingsDiagnostics } from './agents/local-embeddings.mjs';
 import { resolveSenderIdentity, applySenderIdentityToText, applySenderIdentityToDraft } from './public/sender-identity.mjs';
 import { normalizeCustomTags, DEFAULT_STARTER_TAGS } from './public/tags.mjs';
 import { readFile, writeFile } from 'node:fs/promises';
@@ -78,6 +78,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   LOG_WINDOWS,
+  DEFAULT_AI_ROUTING,
   createDefaultOpsState,
   normalizeOpsState,
   addToMetricRollups,
@@ -87,10 +88,19 @@ import {
   resolveTelegramRuntimeConfig,
   sanitizeTelegramPublicConfig,
   formatTelegramErrorAlert,
+  formatTelegramPaymentAlert,
+  formatTelegramSignupAlert,
+  formatTelegramOutageAlert,
+  formatTelegramAnomalyAlert,
   formatTelegramSummaryAlert,
   formatTelegramReport,
   sendTelegramMessage,
   verifyTelegramWebhookSecret,
+  verifyTelegramBot,
+  setTelegramWebhook,
+  getTelegramWebhookInfo,
+  deleteTelegramWebhook,
+  isTelegramDigestDue,
   buildTelegramCommandReply
 } from './ops-guardrails.mjs';
 
@@ -861,7 +871,9 @@ export function trackApiUsage({
   inputTokens = 0,
   outputTokens = 0,
   source = 'internal',
-  message = ''
+  message = '',
+  userId = '',
+  userEmail = ''
 } = {}) {
   try {
     const s = getAdminState();
@@ -870,6 +882,16 @@ export function trackApiUsage({
     const safeStatus = Number.isFinite(parsedStatus) ? Math.round(parsedStatus) : 200;
     const safeLatency = Math.max(0, Math.round(Number(latencyMs) || 0));
     const safeTokens = Math.max(0, Number(tokens) || (Number(inputTokens) || 0) + (Number(outputTokens) || 0));
+    const safeUserId = String(userId || '').trim().slice(0, 80);
+    const safeUserEmail = String(userEmail || '').trim().toLowerCase().slice(0, 120);
+    const costUsd = (safeService === 'gemini' || safeService === 'ai' || safeService === 'huggingface')
+      ? estimateAiCostUsd({
+          tokens: safeTokens,
+          inputTokens,
+          outputTokens,
+          aiSpendingCap: s.opsConfig.aiSpendingCap
+        })
+      : 0;
     const derivedSeverity = (safeStatus === 0 || safeStatus >= 500)
       ? 'critical'
       : (safeStatus === 429 || (safeService === 'huggingface' && safeStatus === 402) || (safeStatus < 400 && safeLatency >= 5000))
@@ -887,8 +909,11 @@ export function trackApiUsage({
       status: safeStatus,
       latencyMs: safeLatency,
       tokens: safeTokens,
+      estUsd: safeService === 'local_transformers' ? 0 : Number((Number(costUsd) || 0).toFixed(6)),
       source: String(source || 'internal').slice(0, 60),
-      message: redactSensitiveErrorText(message || '', 240)
+      message: redactSensitiveErrorText(message || '', 240),
+      ...(safeUserId ? { userId: safeUserId } : {}),
+      ...(safeUserEmail ? { userEmail: safeUserEmail } : {})
     };
     s.apiUsageLogs.unshift(entry);
     if (s.apiUsageLogs.length > 1500) s.apiUsageLogs.length = 1500;
@@ -897,12 +922,6 @@ export function trackApiUsage({
     if (safeService === 'gemini' || safeService === 'ai') {
       addToMetricRollups(s, 'aiCalls', 1);
       if (safeTokens > 0) addToMetricRollups(s, 'aiTokens', safeTokens);
-      const costUsd = estimateAiCostUsd({
-        tokens: safeTokens,
-        inputTokens,
-        outputTokens,
-        aiSpendingCap: s.opsConfig.aiSpendingCap
-      });
       if (costUsd > 0) addToMetricRollups(s, 'aiSpendUsd', costUsd);
     }
     return entry;
@@ -1641,6 +1660,7 @@ export async function processBillingWebhookEvent({ rawBody = '', headers = {}, p
       actor: tx.email,
       eventSummary: `${tx.provider} ${tx.kind}: $${tx.amountUsd} (${tierKey.toUpperCase()} · ${billingCycle}) for ${tx.email}`
     });
+    notifyTelegramOnPayment({ ...tx, event: eventType }).catch(() => {});
   }
   await saveAdminState(true);
   return {
@@ -2833,6 +2853,53 @@ async function checkPythonWorkerStatus({ force = false, logProbe = false } = {})
         checkedAt
       };
     } else {
+      let diagnostics = null;
+      if (res.status === 404) {
+        const probeSub = async subpath => {
+          try {
+            const subUrl = new URL(urlCfg.base.toString());
+            subUrl.pathname = subpath;
+            const r = await fetch(subUrl.toString(), {
+              headers: token ? { Authorization: `Bearer ${token}` } : {},
+              signal: AbortSignal.timeout(3000)
+            });
+            let preview = '';
+            if (subpath === '/') {
+              const ct = String(r.headers.get('content-type') || '');
+              const txt = await r.text().catch(() => '');
+              preview = ct.includes('html')
+                ? txt.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140)
+                : txt.replace(/\s+/g, ' ').trim().slice(0, 140);
+            }
+            return { status: r.status, preview: redactSensitiveErrorText(preview, 140) };
+          } catch (subErr) {
+            return { status: 0, preview: redactSensitiveErrorText(String(subErr?.message || 'unreachable'), 100) };
+          }
+        };
+        const [rootProbe, docsProbe] = await Promise.all([probeSub('/'), probeSub('/docs')]);
+        let likelyCause = 'PYTHON_WORKER_URL appears to point to a service that does not serve FastAPI GET /healthz.';
+        if (docsProbe.status === 200) {
+          likelyCause = 'FastAPI docs (/docs) responded HTTP 200, but /healthz returned 404 — deploy the latest python-worker/main.py that includes @app.get("/healthz").';
+        } else if (rootProbe.status === 200 && /job\s*hunta/i.test(rootProbe.preview)) {
+          likelyCause = 'PYTHON_WORKER_URL appears to point to the main Node.js web app instead of the separate Python worker service.';
+        } else if (rootProbe.status === 404 && docsProbe.status === 404) {
+          likelyCause = 'Both /, /docs, and /healthz returned 404 — verify the Render service rootDir is python-worker and startCommand runs uvicorn main:app.';
+        }
+        diagnostics = {
+          healthzStatus: 404,
+          rootStatus: rootProbe.status,
+          docsStatus: docsProbe.status,
+          rootPreview: rootProbe.preview,
+          likelyCause,
+          checklist: [
+            'Render Root Directory: python-worker',
+            'Start Command: uvicorn main:app --host 0.0.0.0 --port $PORT',
+            'Health Check Path: /healthz',
+            'Env var match: PYTHON_WORKER_TOKEN (Node) === WORKER_TOKEN (Python)',
+            'PYTHON_WORKER_URL should be the base HTTPS origin only (no /v1/research suffix)'
+          ]
+        };
+      }
       out = {
         configured: true,
         tokenConfigured: Boolean(token),
@@ -2843,6 +2910,7 @@ async function checkPythonWorkerStatus({ force = false, logProbe = false } = {})
         detail: res.status === 404
           ? 'Python Worker HTTP 404 — check PYTHON_WORKER_URL (FastAPI worker should serve GET /healthz)'
           : `Python Worker HTTP ${res.status}`,
+        ...(diagnostics ? { diagnostics } : {}),
         checkedAt
       };
     }
@@ -2884,6 +2952,9 @@ async function checkPythonWorkerStatus({ force = false, logProbe = false } = {})
         source: 'health_probe',
         message: out.detail
       });
+    }
+    if (prevStatus && prevStatus !== 'outage') {
+      notifyTelegramOnOutage({ service: 'Python Research Worker', status: 'outage', detail: out.detail, latencyMs, checkedAt }).catch(() => {});
     }
     healthProbeCache.python = { value: out, at: Date.now() };
     return out;
@@ -2948,6 +3019,7 @@ function buildPythonWorkerDiagnostics(adminState, probeResult = {}) {
     status: probeResult.status || 'offline',
     latencyMs: probeResult.latencyMs ?? null,
     detail: probeResult.detail || 'Not checked yet',
+    diagnostics: probeResult.diagnostics || null,
     checkedAt: probeResult.checkedAt || null,
     stats: {
       totalCalls: pyLogs.length,
@@ -2963,7 +3035,62 @@ function buildPythonWorkerDiagnostics(adminState, probeResult = {}) {
   };
 }
 
-function recordHuggingFaceTelemetry(info = {}, source = 'agent_studio') {
+function getEffectiveAiRouting() {
+  const s = getAdminState();
+  const stored = s?.opsConfig?.aiRouting && typeof s.opsConfig.aiRouting === 'object'
+    ? s.opsConfig.aiRouting
+    : {};
+  return {
+    embeddingProvider: stored.embeddingProvider || DEFAULT_AI_ROUTING.embeddingProvider,
+    chatProvider: stored.chatProvider || DEFAULT_AI_ROUTING.chatProvider,
+    localEmbeddingModel: stored.localEmbeddingModel || String(process.env.LOCAL_EMBEDDING_MODEL || '').trim() || DEFAULT_AI_ROUTING.localEmbeddingModel,
+    hfChatModel: stored.hfChatModel || String(process.env.HF_CHAT_MODEL || '').trim() || '',
+    hfFastModel: stored.hfFastModel || String(process.env.HF_FAST_MODEL || '').trim() || '',
+    fallbackToGemini: stored.fallbackToGemini !== undefined ? Boolean(stored.fallbackToGemini) : DEFAULT_AI_ROUTING.fallbackToGemini
+  };
+}
+
+function buildPerUserAiUsage(adminState) {
+  const logs = Array.isArray(adminState?.apiUsageLogs) ? adminState.apiUsageLogs : [];
+  const buckets = new Map();
+  for (const log of logs) {
+    if (!log) continue;
+    const svc = String(log.service || '');
+    if (!['local_transformers', 'gemini', 'ai', 'huggingface'].includes(svc)) continue;
+    const email = String(log.userEmail || '').trim().toLowerCase();
+    const uid = String(log.userId || '').trim();
+    const key = email || uid || 'system';
+    if (!buckets.has(key)) {
+      buckets.set(key, {
+        userKey: key,
+        userEmail: email || (uid ? uid : 'System / Probes'),
+        totalCalls: 0,
+        localCalls: 0,
+        geminiCalls: 0,
+        hfCalls: 0,
+        tokens: 0,
+        estUsd: 0,
+        lastSeenAt: log.time || null
+      });
+    }
+    const row = buckets.get(key);
+    row.totalCalls += 1;
+    if (svc === 'local_transformers') row.localCalls += 1;
+    else if (svc === 'huggingface') row.hfCalls += 1;
+    else row.geminiCalls += 1;
+    row.tokens += Number(log.tokens) || 0;
+    row.estUsd += Number(log.estUsd) || 0;
+    if (log.time && (!row.lastSeenAt || Date.parse(log.time) > Date.parse(row.lastSeenAt))) {
+      row.lastSeenAt = log.time;
+    }
+  }
+  return [...buckets.values()]
+    .map(r => ({ ...r, estUsd: Number(r.estUsd.toFixed(4)) }))
+    .sort((a, b) => (b.estUsd - a.estUsd) || (b.totalCalls - a.totalCalls))
+    .slice(0, 40);
+}
+
+function recordHuggingFaceTelemetry(info = {}, source = 'agent_studio', userMeta = {}) {
   const endpoint = String(info.endpoint || '/v1/chat/completions');
   const status = info.status !== undefined ? Number(info.status) : (info.ok ? 200 : 502);
   const latencyMs = Number(info.latencyMs) || 0;
@@ -2972,7 +3099,7 @@ function recordHuggingFaceTelemetry(info = {}, source = 'agent_studio') {
   const outputTokens = Number(info.outputTokens) || 0;
   const message = String(info.message || '').slice(0, 220);
   trackApiUsage({
-    service: 'huggingface',
+    service: info.provider === 'gemini' ? 'gemini' : 'huggingface',
     endpoint,
     method: 'POST',
     status,
@@ -2981,27 +3108,36 @@ function recordHuggingFaceTelemetry(info = {}, source = 'agent_studio') {
     inputTokens,
     outputTokens,
     source,
-    message
+    message,
+    userId: userMeta.userId || '',
+    userEmail: userMeta.userEmail || ''
   });
   if (!info.ok || status === 0 || status >= 400) {
     const isGracefulFallback = Boolean(info.fallbackUsed && (status === 402 || status === 400));
     logAppError({
-      source: 'huggingface',
+      source: info.provider === 'gemini' ? 'api' : 'huggingface',
       severity: isGracefulFallback ? 'warn' : ((status === 0 || status >= 500) ? 'critical' : (status === 429 || status === 402 ? 'warn' : 'error')),
       status: status || 502,
       code: isGracefulFallback ? 'HF_FALLBACK_GEMINI' : (info.role ? `HF_${String(info.role).toUpperCase()}_ERROR` : 'HF_ERROR'),
       route: endpoint,
       method: 'POST',
-      message: message || `Hugging Face ${info.role || 'model'} request failed (HTTP ${status})`
+      message: message || `Hugging Face ${info.role || 'model'} request failed (HTTP ${status})`,
+      userId: userMeta.userId || null,
+      userEmail: userMeta.userEmail || ''
     });
   }
 }
 
-function createTrackedModelAdapter({ role = 'chat', source = 'agent_studio' } = {}) {
+function createTrackedModelAdapter({ role = 'chat', source = 'agent_studio', userId = '', userEmail = '' } = {}) {
+  const routing = getEffectiveAiRouting();
+  const provider = routing.chatProvider === 'gemini' ? 'gemini' : routing.chatProvider;
+  const modelOverride = role === 'fast' ? routing.hfFastModel : routing.hfChatModel;
   return createModelAdapter({
-    provider: 'auto',
+    provider,
     role,
-    onTelemetry: info => recordHuggingFaceTelemetry(info, source)
+    ...(modelOverride ? { model: modelOverride } : {}),
+    fallbackToGemini: routing.fallbackToGemini,
+    onTelemetry: info => recordHuggingFaceTelemetry(info, source, { userId, userEmail })
   });
 }
 
@@ -3133,6 +3269,10 @@ async function checkHuggingFaceHealth({ force = false, logProbe = false } = {}) 
     }
   }
 
+  if (out.status === 'outage' && prevStatus && prevStatus !== 'outage') {
+    notifyTelegramOnOutage({ service: 'Hugging Face AI Worker', status: out.status, detail: out.detail, latencyMs: out.latencyMs, checkedAt: out.checkedAt }).catch(() => {});
+  }
+
   healthProbeCache.huggingface = { value: out, at: Date.now() };
   return out;
 }
@@ -3245,6 +3385,10 @@ async function dispatchTelegramToAdmins(text = '', { kind = 'manual' } = {}) {
   s.opsConfig.telegram.lastDeliveryError = anyOk ? '' : firstErr;
   if (anyOk) {
     if (kind === 'error') s.opsConfig.telegram.lastErrorSentAt = nowIso;
+    if (kind === 'payment') s.opsConfig.telegram.lastPaymentSentAt = nowIso;
+    if (kind === 'signup') s.opsConfig.telegram.lastSignupSentAt = nowIso;
+    if (kind === 'outage') s.opsConfig.telegram.lastOutageSentAt = nowIso;
+    if (kind === 'anomaly') s.opsConfig.telegram.lastAnomalySentAt = nowIso;
     if (kind === 'summary') s.opsConfig.telegram.lastSummarySentAt = nowIso;
     if (kind === 'report') s.opsConfig.telegram.lastReportSentAt = nowIso;
   }
@@ -3256,15 +3400,68 @@ async function notifyTelegramOnError(ev = {}) {
   const s = getAdminState();
   const rt = resolveTelegramRuntimeConfig(s);
   if (!rt.enabled || !rt.ready || !rt.errorAlertsEnabled) return { skipped: true };
-  const sevOrder = { warn: 1, error: 2, critical: 3 };
-  const evSev = sevOrder[String(ev.severity || 'error').toLowerCase()] || 2;
-  const minSev = sevOrder[String(rt.minErrorSeverity || 'error').toLowerCase()] || 2;
+  const sevOrder = { info: 0, warn: 1, warning: 1, error: 2, critical: 3 };
+  const evSev = sevOrder[String(ev.severity || 'error').toLowerCase()] ?? 2;
+  const minSev = sevOrder[String(rt.minErrorSeverity || 'error').toLowerCase()] ?? 2;
   if (evSev < minSev) return { skipped: true };
   const lastMs = rt.lastErrorSentAt ? Date.parse(rt.lastErrorSentAt) : 0;
   if (lastMs && (Date.now() - lastMs) < (Number(rt.errorCooldownSec) || 60) * 1000) {
     return { skipped: true, reason: 'cooldown' };
   }
   return dispatchTelegramToAdmins(formatTelegramErrorAlert(ev), { kind: 'error' });
+}
+
+async function notifyTelegramOnPayment(tx = {}) {
+  const s = getAdminState();
+  const rt = resolveTelegramRuntimeConfig(s);
+  if (!rt.enabled || !rt.ready || !rt.paymentAlertsEnabled) return { skipped: true };
+  return dispatchTelegramToAdmins(formatTelegramPaymentAlert(tx), { kind: 'payment' });
+}
+
+async function notifyTelegramOnSignup(user = {}) {
+  const s = getAdminState();
+  const rt = resolveTelegramRuntimeConfig(s);
+  if (!rt.enabled || !rt.ready || !rt.signupAlertsEnabled) return { skipped: true };
+  return dispatchTelegramToAdmins(formatTelegramSignupAlert(user), { kind: 'signup' });
+}
+
+async function notifyTelegramOnOutage(info = {}) {
+  const s = getAdminState();
+  const rt = resolveTelegramRuntimeConfig(s);
+  if (!rt.enabled || !rt.ready || !rt.outageAlertsEnabled) return { skipped: true };
+  const lastMs = rt.lastOutageSentAt ? Date.parse(rt.lastOutageSentAt) : 0;
+  if (lastMs && (Date.now() - lastMs) < 120_000) return { skipped: true, reason: 'cooldown' };
+  return dispatchTelegramToAdmins(formatTelegramOutageAlert(info), { kind: 'outage' });
+}
+
+let telegramDigestTickRunning = false;
+async function checkScheduledTelegramDigests(nowMs = Date.now()) {
+  if (telegramDigestTickRunning) return { skipped: true };
+  const s = getAdminState();
+  const rt = resolveTelegramRuntimeConfig(s);
+  const summaryDue = isTelegramDigestDue(rt, 'summary', nowMs);
+  const reportDue = isTelegramDigestDue(rt, 'report', nowMs);
+  if (!summaryDue && !reportDue) return { skipped: true };
+  telegramDigestTickRunning = true;
+  try {
+    const overview = await computeAdminOverview();
+    const sent = [];
+    if (summaryDue) {
+      const label = rt.summaryInterval === 'hourly'
+        ? 'Hourly Ops Summary'
+        : (rt.summaryInterval === 'weekly' ? 'Weekly Ops Summary' : 'Daily Health Digest');
+      const res = await dispatchTelegramToAdmins(formatTelegramSummaryAlert(overview, label), { kind: 'summary' });
+      sent.push({ kind: 'summary', ok: res.ok });
+    }
+    if (reportDue) {
+      const win = LOG_WINDOWS.includes(rt.reportCadence) ? rt.reportCadence : 'weekly';
+      const res = await dispatchTelegramToAdmins(formatTelegramReport(overview, win), { kind: 'report' });
+      sent.push({ kind: 'report', ok: res.ok });
+    }
+    return { ok: true, sent };
+  } finally {
+    telegramDigestTickRunning = false;
+  }
 }
 
 async function runSelfHealingCycle({ reason = 'manual_probe', forceResetCircuit = false } = {}) {
@@ -3421,11 +3618,17 @@ async function buildLiveSystemStatus({ runProbes = false, windowKey = '7d' } = {
     {
       id: 'telegram',
       name: 'Telegram Ops Relay',
-      status: tgPublic.enabled && tgPublic.ready ? 'operational' : (tgPublic.ready ? 'degraded' : 'degraded'),
+      status: tgPublic.enabled && tgPublic.ready && tgPublic.lastDeliveryOk !== false
+        ? 'operational'
+        : 'degraded',
       latencyMs: null,
-      detail: tgPublic.enabled && tgPublic.ready
-        ? `Connected (${tgPublic.tokenSource})`
-        : (tgPublic.ready ? 'Ready (disabled)' : 'Not configured')
+      detail: !tgPublic.ready
+        ? 'Not configured (Bot Token / Chat ID missing)'
+        : !tgPublic.enabled
+          ? 'Ready (relay disabled)'
+          : tgPublic.lastDeliveryOk === false
+            ? `Last delivery failed: ${tgPublic.lastDeliveryError || 'Check token & chat ID'}`
+            : `Connected (${tgPublic.tokenSource})`
     }
   ];
 
@@ -3442,6 +3645,8 @@ async function buildLiveSystemStatus({ runProbes = false, windowKey = '7d' } = {
     pythonWorker,
     huggingface,
     localEmbeddings,
+    aiRouting: getEffectiveAiRouting(),
+    perUserAiUsage: buildPerUserAiUsage(s),
     geminiApiHealth: gmProbe,
     aiSpending,
     workers: {
@@ -3792,6 +3997,8 @@ export async function computeAdminOverview() {
     geminiApiHealth,
     huggingfaceHealth,
     localEmbeddingsHealth,
+    aiRouting: getEffectiveAiRouting(),
+    perUserAiUsage: buildPerUserAiUsage(s),
     opsConfig: {
       ...s.opsConfig,
       telegram: sanitizeTelegramPublicConfig(s)
@@ -8897,7 +9104,7 @@ async function runPythonBusinessResearch({ business, deadline, signal, maxPages 
 }
 
 function createBusinessAgentRegistry({ userId, account, workspace, repository, deadline = Number.POSITIVE_INFINITY }) {
-  const model = createTrackedModelAdapter({ role: 'chat', source: 'agent_studio' });
+  const model = createTrackedModelAdapter({ role: 'chat', source: 'agent_studio', userId: userId || '', userEmail: account?.email || '' });
   const agentConfig = normalizeAgentConfig(workspace.settings?.agentConfig);
   const modelTimeout = maximum => {
     const available = Math.floor(deadline - Date.now() - 900);
@@ -12084,6 +12291,7 @@ export async function handleRequest(req, res) {
         actor: user.email,
         eventSummary: `New account registered: ${user.name} (${user.email})${acceptedAt ? ' [policies accepted]' : ''}`
       });
+      notifyTelegramOnSignup(user).catch(() => {});
       session.user = user;
       session.userId = user.id;
       delete session.mailbox;
@@ -14201,12 +14409,16 @@ export async function handleRequest(req, res) {
           tagNames: Array.isArray(lead.tags) ? lead.tags.map(id => tagById.get(id)).filter(Boolean) : []
         }));
       try {
+        const routing = getEffectiveAiRouting();
         const result = await rankLeadsBySemanticMatch({
           query: typeof body.query === 'string' ? body.query : '',
           imageDataUrl: typeof body.imageDataUrl === 'string' ? body.imageDataUrl : '',
           audioDataUrl: typeof body.audioDataUrl === 'string' ? body.audioDataUrl : '',
           leads: candidateLeads,
           topK: Number(body.topK) || 50,
+          providerOverride: routing.embeddingProvider,
+          localModelOverride: routing.localEmbeddingModel,
+          fallbackToGeminiOverride: routing.fallbackToGemini,
           onTelemetry: info => {
             const svc = info.provider === 'local'
               ? 'local_transformers'
@@ -14219,7 +14431,9 @@ export async function handleRequest(req, res) {
               latencyMs: info.latencyMs,
               tokens: svc === 'local_transformers' ? 0 : (info.tokens || 0),
               source: 'semantic_match',
-              message: info.message || ''
+              message: info.message || '',
+              userId: session.userId || '',
+              userEmail: userRecord?.email || ''
             });
             if (!info.ok) {
               const isFallbackWarn = Boolean(info.fallbackUsed && (info.status === 402 || info.status === 400 || svc === 'local_transformers'));
@@ -15786,6 +16000,18 @@ export async function handleRequest(req, res) {
           }
         }
         if (count > 0) logAdminAudit(adminRecord.email, 'resolve_all_errors', '', `Marked ${count} error events as resolved`);
+      } else if (action === 'resolve_warnings') {
+        const nowIso = new Date().toISOString();
+        let count = 0;
+        for (const ev of s.errorEvents) {
+          if (!ev.resolved && (ev.severity === 'warn' || ev.severity === 'warning' || ev.code === 'EXTERNAL_SITE_UNREACHABLE' || ev.code === 'HF_FALLBACK_GEMINI')) {
+            ev.resolved = true;
+            ev.resolvedAt = nowIso;
+            ev.resolvedBy = adminRecord.email;
+            count += 1;
+          }
+        }
+        if (count > 0) logAdminAudit(adminRecord.email, 'resolve_warning_errors', '', `Marked ${count} warning event(s) as resolved`);
       } else if (action === 'clear_resolved') {
         const before = s.errorEvents.length;
         s.errorEvents = s.errorEvents.filter(ev => !ev.resolved);
@@ -15831,12 +16057,29 @@ export async function handleRequest(req, res) {
         cfg.autoRestart = { ...cfg.autoRestart, ...body.autoRestart };
         updatedSections.push('autoRestart');
       }
+      if (body?.aiRouting && typeof body.aiRouting === 'object') {
+        cfg.aiRouting = {
+          ...(cfg.aiRouting || {}),
+          ...(body.aiRouting.embeddingProvider !== undefined ? { embeddingProvider: body.aiRouting.embeddingProvider } : {}),
+          ...(body.aiRouting.chatProvider !== undefined ? { chatProvider: body.aiRouting.chatProvider } : {}),
+          ...(body.aiRouting.localEmbeddingModel !== undefined ? { localEmbeddingModel: body.aiRouting.localEmbeddingModel } : {}),
+          ...(body.aiRouting.hfChatModel !== undefined ? { hfChatModel: body.aiRouting.hfChatModel } : {}),
+          ...(body.aiRouting.hfFastModel !== undefined ? { hfFastModel: body.aiRouting.hfFastModel } : {}),
+          ...(body.aiRouting.fallbackToGemini !== undefined ? { fallbackToGemini: Boolean(body.aiRouting.fallbackToGemini) } : {})
+        };
+        updatedSections.push('aiRouting');
+      }
       if (body?.telegram && typeof body.telegram === 'object') {
         const nextTg = { ...cfg.telegram };
         if (body.telegram.enabled !== undefined) nextTg.enabled = Boolean(body.telegram.enabled);
         if (body.telegram.chatId !== undefined) nextTg.chatId = String(body.telegram.chatId || '').trim();
         if (Array.isArray(body.telegram.extraChatIds)) nextTg.extraChatIds = body.telegram.extraChatIds;
         if (body.telegram.errorAlertsEnabled !== undefined) nextTg.errorAlertsEnabled = Boolean(body.telegram.errorAlertsEnabled);
+        if (body.telegram.paymentAlertsEnabled !== undefined) nextTg.paymentAlertsEnabled = Boolean(body.telegram.paymentAlertsEnabled);
+        if (body.telegram.signupAlertsEnabled !== undefined) nextTg.signupAlertsEnabled = Boolean(body.telegram.signupAlertsEnabled);
+        if (body.telegram.outageAlertsEnabled !== undefined) nextTg.outageAlertsEnabled = Boolean(body.telegram.outageAlertsEnabled);
+        if (body.telegram.anomalyAlertsEnabled !== undefined) nextTg.anomalyAlertsEnabled = Boolean(body.telegram.anomalyAlertsEnabled);
+        if (body.telegram.webhookUrlOverride !== undefined) nextTg.webhookUrlOverride = String(body.telegram.webhookUrlOverride || '').trim();
         if (body.telegram.minErrorSeverity !== undefined) nextTg.minErrorSeverity = String(body.telegram.minErrorSeverity);
         if (body.telegram.errorCooldownSec !== undefined) nextTg.errorCooldownSec = body.telegram.errorCooldownSec;
         if (body.telegram.summaryAlertsEnabled !== undefined) nextTg.summaryAlertsEnabled = Boolean(body.telegram.summaryAlertsEnabled);
@@ -15889,6 +16132,51 @@ export async function handleRequest(req, res) {
         const status = await buildLiveSystemStatus({ runProbes: false, windowKey: LOG_WINDOWS.includes(body?.window) ? body.window : '7d' });
         return json({ ok: true, probe: localProbe, status });
       }
+      if (action === 'test_local_embeddings') {
+        const routing = getEffectiveAiRouting();
+        const rawSnippets = Array.isArray(body?.snippets)
+          ? body.snippets.map(s => String(s || '').trim()).filter(Boolean).slice(0, 8)
+          : null;
+        const modelId = String(body?.model || routing.localEmbeddingModel || 'Xenova/all-MiniLM-L6-v2').trim().slice(0, 120);
+        const diag = await runLocalEmbeddingsDiagnostics({
+          model: modelId,
+          query: typeof body?.query === 'string' ? body.query : '',
+          snippets: rawSnippets
+        });
+        trackApiUsage({
+          service: 'local_transformers',
+          endpoint: 'local/diagnostics',
+          method: 'POST',
+          status: diag.ok ? 200 : 503,
+          latencyMs: diag.latencyMs || 0,
+          tokens: 0,
+          source: 'diagnostics_runner',
+          message: diag.summary,
+          userId: adminRecord.id || '',
+          userEmail: adminRecord.email || ''
+        });
+        healthProbeCache.localEmbeddings = {
+          value: {
+            configured: true,
+            enabled: true,
+            ok: diag.ok,
+            status: diag.ok ? 'operational' : 'degraded',
+            model: diag.model,
+            runtime: diag.runtime,
+            dimensions: diag.dimensions,
+            latencyMs: diag.latencyMs || null,
+            loaded: Boolean(diag.dimensions > 0),
+            costLabel: '$0.00 / 0 credits',
+            detail: diag.summary,
+            checkedAt: diag.checkedAt
+          },
+          at: Date.now()
+        };
+        logAdminAudit(adminRecord.email, 'test_local_embeddings', '', diag.summary);
+        await saveAdminState(false).catch(() => {});
+        const status = await buildLiveSystemStatus({ runProbes: false, windowKey: LOG_WINDOWS.includes(body?.window) ? body.window : '7d' });
+        return json({ ok: diag.ok, diagnostics: diag, status });
+      }
       const heal = await runSelfHealingCycle({ reason, forceResetCircuit: Boolean(body?.forceResetCircuit) });
       logAdminAudit(adminRecord.email, 'self_heal_probe', '', `Recovered ${heal.recoveredTasks} stuck task(s) (${reason})`);
       const status = await buildLiveSystemStatus({ runProbes: true, windowKey: LOG_WINDOWS.includes(body?.window) ? body.window : '7d' });
@@ -15907,8 +16195,43 @@ export async function handleRequest(req, res) {
           route: '/api/admin/telegram/test',
           method: 'POST',
           userEmail: adminRecord.email,
-          message: 'Test error alert from Job Hunta Admin Status & Ops Guardrails.',
+          message: 'Test system error alert from Job Hunta Admin Settings.',
           count: 1,
+          time: new Date().toISOString()
+        });
+      } else if (kind === 'payment') {
+        text = formatTelegramPaymentAlert({
+          provider: 'Paystack',
+          event: 'charge.success',
+          tier: 'gold',
+          billingCycle: 'monthly',
+          amountUsd: 79,
+          currency: 'USD',
+          email: adminRecord.email,
+          reference: `jh_test_${Date.now().toString(36)}`,
+          time: new Date().toISOString()
+        });
+      } else if (kind === 'signup') {
+        text = formatTelegramSignupAlert({
+          name: 'Test Customer',
+          email: adminRecord.email,
+          tier: 'basic',
+          time: new Date().toISOString()
+        });
+      } else if (kind === 'outage') {
+        text = formatTelegramOutageAlert({
+          service: 'AI Worker / Python Research Service',
+          status: 'outage',
+          detail: 'Simulated HTTP 503 health check timeout (test notification).',
+          latencyMs: 4000,
+          checkedAt: new Date().toISOString()
+        });
+      } else if (kind === 'anomaly') {
+        text = formatTelegramAnomalyAlert({
+          category: 'rate_limit_abuse',
+          userEmail: adminRecord.email,
+          reason: 'Simulated burst traffic test alert (45 req/min).',
+          route: '/api/discover/search',
           time: new Date().toISOString()
         });
       } else if (kind === 'report') {
@@ -15918,9 +16241,78 @@ export async function handleRequest(req, res) {
         text = formatTelegramSummaryAlert(overview, 'Test Summary Alert');
       }
       const delivery = await dispatchTelegramToAdmins(text, { kind });
-      if (!delivery.ok) fail(502, delivery.error || 'Telegram test alert failed.');
+      if (!delivery.ok) {
+        return json({
+          error: delivery.error || 'Telegram test alert failed.',
+          telegram: sanitizeTelegramPublicConfig(getAdminState()),
+          results: delivery.results || []
+        }, 502);
+      }
       logAdminAudit(adminRecord.email, 'telegram_test', '', `Sent test Telegram ${kind} alert`);
-      return json({ ok: true, kind, delivered: delivery.results.filter(r => r.ok).length });
+      return json({
+        ok: true,
+        kind,
+        delivered: delivery.results.filter(r => r.ok).length,
+        telegram: sanitizeTelegramPublicConfig(getAdminState())
+      });
+    }
+    if (req.method === 'POST' && path === '/api/admin/telegram/verify') {
+      const adminRecord = await requireAdmin(session);
+      const s = getAdminState();
+      const rt = resolveTelegramRuntimeConfig(s);
+      if (!rt.tokenConfigured) {
+        return json({ ok: false, error: 'Telegram Bot Token is not configured (save it above or set TELEGRAM_BOT_TOKEN).', telegram: sanitizeTelegramPublicConfig(s) }, 400);
+      }
+      const bot = await verifyTelegramBot({ botToken: rt.botToken });
+      logAdminAudit(adminRecord.email, 'telegram_verify', '', bot.ok ? `Verified bot @${bot.username}` : `Verification failed: ${bot.error}`);
+      if (!bot.ok) {
+        return json({ ok: false, error: bot.error, telegram: sanitizeTelegramPublicConfig(s) }, 502);
+      }
+      return json({
+        ok: true,
+        bot,
+        telegram: sanitizeTelegramPublicConfig(s),
+        webhookReady: Boolean(rt.webhookSecretConfigured),
+        webhookPath: '/api/telegram/webhook'
+      });
+    }
+    if (req.method === 'POST' && path === '/api/admin/telegram/webhook') {
+      const adminRecord = await requireAdmin(session);
+      const body = await readJson(req, 8192).catch(() => ({}));
+      const action = String(body?.action || 'info').trim().toLowerCase();
+      const s = getAdminState();
+      const rt = resolveTelegramRuntimeConfig(s);
+      if (!rt.tokenConfigured) {
+        return json({ ok: false, error: 'Configure Telegram Bot Token first.', telegram: sanitizeTelegramPublicConfig(s) }, 400);
+      }
+      if (action === 'set') {
+        const defaultOrigin = (() => {
+          try {
+            const proto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+            const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+            return host ? `${proto}://${host}` : '';
+          } catch { return ''; }
+        })();
+        const targetUrl = String(body?.webhookUrl || rt.webhookUrlOverride || (defaultOrigin ? `${defaultOrigin}/api/telegram/webhook` : '')).trim();
+        const res = await setTelegramWebhook({
+          botToken: rt.botToken,
+          webhookUrl: targetUrl,
+          secretToken: rt.webhookSecret
+        });
+        if (res.ok) {
+          s.opsConfig.telegram.webhookUrlOverride = res.url;
+          await saveAdminState(true);
+        }
+        logAdminAudit(adminRecord.email, 'telegram_webhook_set', '', res.ok ? `Registered webhook ${res.url}` : `Webhook failed: ${res.error}`);
+        return json({ ...res, telegram: sanitizeTelegramPublicConfig(s) }, res.ok ? 200 : 502);
+      }
+      if (action === 'delete') {
+        const res = await deleteTelegramWebhook({ botToken: rt.botToken });
+        logAdminAudit(adminRecord.email, 'telegram_webhook_delete', '', res.ok ? 'Removed Telegram webhook' : `Delete failed: ${res.error}`);
+        return json({ ...res, telegram: sanitizeTelegramPublicConfig(s) }, res.ok ? 200 : 502);
+      }
+      const info = await getTelegramWebhookInfo({ botToken: rt.botToken });
+      return json({ ...info, telegram: sanitizeTelegramPublicConfig(s) }, info.ok ? 200 : 502);
     }
     if (req.method === 'POST' && (path === '/api/telegram/webhook' || path === '/api/webhooks/telegram')) {
       const s = getAdminState();
@@ -16138,7 +16530,10 @@ export async function handleRequest(req, res) {
       if (gmailSession.mailbox !== mailbox) fail(403, 'Connect the Gmail account that sent this conversation.');
       const apiKey = resolveGeminiApiKey().value;
       const hfCfg = resolveHuggingFaceConfig();
-      const useHfFast = Boolean(hfCfg.tokenConfigured && hfCfg.fastModel);
+      const routing = getEffectiveAiRouting();
+      const effectiveHfFastModel = routing.hfFastModel || hfCfg.fastModel;
+      const useHfFast = Boolean(routing.chatProvider !== 'gemini' && hfCfg.tokenConfigured && effectiveHfFastModel);
+      const effectiveFallbackToGemini = Boolean(routing.fallbackToGemini && hfCfg.fallbackToGemini);
       if (!apiKey && !useHfFast) fail(503, 'Inbox Copilot requires Gemini or Hugging Face (HF_TOKEN + HF_FAST_MODEL / HF_CHAT_MODEL) to be configured.');
       const conversation = await thread(gmailSession, id);
       const latest = conversation.at(-1);
@@ -16189,7 +16584,7 @@ export async function handleRequest(req, res) {
       if (useHfFast) {
         try {
           const hfRes = await callHuggingFaceChat({
-            model: hfCfg.fastModel,
+            model: effectiveHfFastModel,
             system: `${copilotSystemPrompt} Return strictly valid JSON with string keys: ${fields.join(', ')}.`,
             prompt: JSON.stringify(context),
             temperature: 0.2,
@@ -16198,7 +16593,7 @@ export async function handleRequest(req, res) {
             token: hfCfg.token,
             responseFormatJson: true
           });
-          const out = formatCopilotPayload(parseLooseJson(hfRes.text), 'huggingface', hfRes.model || hfCfg.fastModel);
+          const out = formatCopilotPayload(parseLooseJson(hfRes.text), 'huggingface', hfRes.model || effectiveHfFastModel);
           recordHuggingFaceTelemetry({
             provider: 'huggingface',
             role: 'fast',
@@ -16209,11 +16604,11 @@ export async function handleRequest(req, res) {
             inputTokens: hfRes.inputTokens,
             outputTokens: hfRes.outputTokens,
             ok: true,
-            message: `${hfCfg.fastModel} (inbox_copilot) — intent ${out.intent}`
-          }, 'inbox_copilot');
+            message: `${effectiveHfFastModel} (inbox_copilot) — intent ${out.intent}`
+          }, 'inbox_copilot', { userId: session.userId || '', userEmail: user?.email || '' });
           return json(out);
         } catch (hfErr) {
-          const willFallback = Boolean(hfCfg.fallbackToGemini && apiKey);
+          const willFallback = Boolean(effectiveFallbackToGemini && apiKey);
           const hfStatus = Number(hfErr?.httpStatus ?? 502);
           recordHuggingFaceTelemetry({
             provider: 'huggingface',
@@ -16225,9 +16620,9 @@ export async function handleRequest(req, res) {
             ok: false,
             fallbackUsed: willFallback,
             message: (hfStatus === 402 && willFallback)
-              ? `${hfCfg.fastModel} (inbox_copilot): HF credits required (HTTP 402) — falling back to Gemini`
-              : `${hfCfg.fastModel} (inbox_copilot): ${String(hfErr?.message || 'failed')}`
-          }, 'inbox_copilot');
+              ? `${effectiveHfFastModel} (inbox_copilot): HF credits required (HTTP 402) — falling back to Gemini`
+              : `${effectiveHfFastModel} (inbox_copilot): ${String(hfErr?.message || 'failed')}`
+          }, 'inbox_copilot', { userId: session.userId || '', userEmail: user?.email || '' });
           if (!willFallback) {
             fail(502, 'Inbox Copilot could not generate a suggestion. Try again.');
           }
@@ -16235,6 +16630,7 @@ export async function handleRequest(req, res) {
       }
 
       try {
+        const gStart = Date.now();
         const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent', {
           method: 'POST',
           headers: { ...jsonHeaders, 'x-goog-api-key': apiKey },
@@ -16248,8 +16644,24 @@ export async function handleRequest(req, res) {
           }),
           signal: AbortSignal.timeout(20000)
         });
+        const gLatency = Date.now() - gStart;
         if (!response.ok) throw new Error();
         const result = await response.json();
+        const usage = result?.usageMetadata || {};
+        trackApiUsage({
+          service: 'gemini',
+          endpoint: '/models/gemini-2.5-flash:generateContent',
+          method: 'POST',
+          status: response.status,
+          latencyMs: gLatency,
+          tokens: Number(usage.totalTokenCount) || 0,
+          inputTokens: Number(usage.promptTokenCount) || 0,
+          outputTokens: Number(usage.candidatesTokenCount) || 0,
+          source: 'inbox_copilot',
+          message: 'gemini-2.5-flash (inbox_copilot)',
+          userId: session.userId || '',
+          userEmail: user?.email || ''
+        });
         const parsed = JSON.parse(result.candidates?.[0]?.content?.parts?.[0]?.text || '');
         return json(formatCopilotPayload(parsed, 'gemini', 'gemini-2.5-flash'));
       } catch {
@@ -16296,4 +16708,9 @@ export default handleRequest;
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   server.listen(port, '0.0.0.0', () => console.log('Job Hunta is running at ' + localOrigin));
+  if (!isServerless) {
+    setInterval(() => {
+      checkScheduledTelegramDigests().catch(() => {});
+    }, 5 * 60_000).unref?.();
+  }
 }

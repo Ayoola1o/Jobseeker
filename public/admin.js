@@ -40,6 +40,318 @@ let statusLoading = false;
 let statusError = '';
 let statusLogFilter = 'all';
 let statusSeverityFilters = { info: true, warning: true, error: true, critical: true };
+let pyAutoPingSec = 0;
+let pyAutoPingTimer = null;
+let pyAutoPingInFlight = false;
+let pyPingHistory = [];
+let localDiagQuery = '24/7 emergency plumber offering leak detection and burst pipe repair';
+let localDiagSnippets = [
+  'Apex Plumbing & Drain — 24 hour emergency pipe repair, leak detection, and water heater installation.',
+  'Bright Smile Dental — cosmetic teeth whitening, Invisalign, and routine family dentistry.',
+  'Rapid Rooters LLC — residential sewer line clearing, drain snaking, and urgent plumbing dispatch.',
+  'Metro Bakery & Cafe — artisan sourdough bread, wedding cakes, and morning espresso bar.'
+].join('\n');
+let localDiagResult = null;
+let localDiagRunning = false;
+let tgVerifyResult = null;
+let tgWebhookInfo = null;
+
+function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
+  const tgCard = el('section', '', 'card stack');
+  tgCard.id = 'telegram-notification-panel';
+  tgCard.append(
+    el('h2', 'Telegram Webhook & Real-Time Phone Notifications'),
+    el('p', 'Configure your Telegram bot webhook, choose which real-time events trigger phone alerts, and send one-click test notifications for system errors, payment webhooks, new user registrations, AI worker outages, and security anomalies.', 'card-sub')
+  );
+  const tgForm = el('form', '', 'stack');
+  const tgReady = Boolean(tgCfg.ready);
+  const tgStatusCls = tgCfg.lastDeliveryOk === false
+    ? 'tg-status-strip is-danger'
+    : (tgCfg.enabled && tgReady ? 'tg-status-strip is-ok' : 'tg-status-strip');
+  const tgStatusBox = el('div', '', tgStatusCls);
+  const tgHeadline = !tgReady
+    ? 'Not configured — add a Bot Token (from @BotFather) and Admin Chat ID below, or set TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID in env.'
+    : !tgCfg.enabled
+      ? `Ready (relay currently disabled) · Token source: ${tgCfg.tokenSource || 'none'} · Webhook secret: ${tgCfg.webhookSecretConfigured ? 'Configured' : 'Not set'}`
+      : tgCfg.lastDeliveryOk === false
+        ? `Last delivery failed: ${tgCfg.lastDeliveryError || 'Check token & chat ID'}`
+        : `Connected & active · Token source: ${tgCfg.tokenSource || 'saved'} · Webhook secret: ${tgCfg.webhookSecretConfigured ? 'Configured' : 'Not set'}`;
+  tgStatusBox.append(el('strong', tgHeadline));
+  const fmtAt = iso => (iso ? new Date(iso).toLocaleString() : 'Never');
+  tgStatusBox.append(el('small', [
+    `Error: ${fmtAt(tgCfg.lastErrorSentAt)}`,
+    `Payment: ${fmtAt(tgCfg.lastPaymentSentAt)}`,
+    `Signup: ${fmtAt(tgCfg.lastSignupSentAt)}`,
+    `Outage: ${fmtAt(tgCfg.lastOutageSentAt)}`,
+    `Summary: ${fmtAt(tgCfg.lastSummarySentAt)}`
+  ].join(' · ')));
+  if (tgVerifyResult) {
+    tgStatusBox.append(el('small', tgVerifyResult.ok
+      ? `Verified bot: @${tgVerifyResult.bot?.username || 'bot'} (${tgVerifyResult.bot?.firstName || ''}) · Webhook ${tgVerifyResult.webhookReady ? 'secret configured' : 'secret missing'}`
+      : `Bot verification failed: ${tgVerifyResult.error || 'Unknown error'}`));
+  }
+  if (tgWebhookInfo) {
+    tgStatusBox.append(el('small', tgWebhookInfo.ok
+      ? `Telegram webhook: ${tgWebhookInfo.url || 'Not registered yet'} · Pending updates: ${tgWebhookInfo.pendingUpdateCount || 0}${tgWebhookInfo.lastErrorMessage ? ` · Last webhook error: ${tgWebhookInfo.lastErrorMessage}` : ''}`
+      : `Webhook check failed: ${tgWebhookInfo.error || 'Unknown error'}`));
+  }
+
+  const syncTgPayload = tg => {
+    if (!tg) return;
+    if (liveStatusData) liveStatusData.telegram = tg;
+    if (overviewData?.opsConfig) overviewData.opsConfig.telegram = tg;
+  };
+
+  const tgEnRow = el('label', '', 'broadcast-check-row');
+  const tgEnCheck = document.createElement('input');
+  tgEnCheck.type = 'checkbox';
+  tgEnCheck.checked = Boolean(tgCfg.enabled);
+  tgEnRow.append(tgEnCheck, document.createTextNode('Enable Telegram Real-Time Phone Alert Relay'));
+
+  const tgGrid = el('div', '', 'grid-2');
+  const botTokPlaceholder = tgCfg.tokenConfigured
+    ? `Configured (${tgCfg.tokenSource || 'saved'} · ${tgCfg.tokenMasked || 'hidden'}) — leave blank to keep`
+    : '123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ';
+  const botTokF = field('Telegram Bot Token', 'botToken', '', { type: 'password', placeholder: botTokPlaceholder, autocomplete: 'new-password' });
+  const chatIdF = field('Admin Chat ID', 'chatId', tgCfg.chatId || '', { placeholder: '-100123456789 or 987654321' });
+  tgGrid.append(botTokF, chatIdF);
+
+  const tgExtraGrid = el('div', '', 'grid-2');
+  const extraChatsF = field('Extra Admin Chat IDs (comma-separated, optional)', 'extraChatIds', Array.isArray(tgCfg.extraChatIds) ? tgCfg.extraChatIds.join(', ') : '', { placeholder: '111222333, -100999888' });
+  const cooldownF = field('Error Alert Cooldown (seconds)', 'errorCooldownSec', String(tgCfg.errorCooldownSec ?? 60), { type: 'number', min: '10', max: '3600' });
+  tgExtraGrid.append(extraChatsF, cooldownF);
+
+  // Real-time event subscription toggles
+  const eventsWrap = el('div', '', 'stack');
+  eventsWrap.append(el('strong', 'Real-Time Notification Events'));
+  const eventsGrid = el('div', '', 'tg-events-grid');
+  const makeCheck = (lbl, checked) => {
+    const row = el('label', '', 'broadcast-check-row');
+    const inp = document.createElement('input');
+    inp.type = 'checkbox';
+    inp.checked = Boolean(checked);
+    row.append(inp, document.createTextNode(lbl));
+    return { row, inp };
+  };
+  const errCheck = makeCheck('System Errors & Exceptions', tgCfg.errorAlertsEnabled !== false);
+  const payCheck = makeCheck('Payment Webhooks (Charges & Refunds)', tgCfg.paymentAlertsEnabled !== false);
+  const sigCheck = makeCheck('New User Registrations', tgCfg.signupAlertsEnabled !== false);
+  const outCheck = makeCheck('AI Worker & Python Outages', tgCfg.outageAlertsEnabled !== false);
+  const anoCheck = makeCheck('Security & Rate-Limit Anomalies', tgCfg.anomalyAlertsEnabled !== false);
+  const sumCheck = makeCheck('Scheduled Summary Digests', tgCfg.summaryAlertsEnabled !== false);
+  const repCheck = makeCheck('Scheduled Performance Reports', tgCfg.reportsEnabled !== false);
+  eventsGrid.append(errCheck.row, payCheck.row, sigCheck.row, outCheck.row, anoCheck.row, sumCheck.row, repCheck.row);
+  eventsWrap.append(eventsGrid);
+
+  const tgSchedGrid = el('div', '', 'ai-routing-grid');
+  const makeTgSel = (lbl, cur, opts) => {
+    const w = el('label', '', 'ai-routing-field');
+    w.append(el('span', lbl));
+    const s = el('select');
+    for (const [v, t] of opts) {
+      const o = el('option', t); o.value = v; if (v === cur) o.selected = true; s.append(o);
+    }
+    w.append(s);
+    return { w, s };
+  };
+  const minSevSel = makeTgSel('Minimum Error Severity', tgCfg.minErrorSeverity || 'error', [
+    ['warn', 'Warning & above'],
+    ['error', 'Error & Critical'],
+    ['critical', 'Critical only']
+  ]);
+  const sumIntSel = makeTgSel('Summary Digest Interval', tgCfg.summaryInterval || 'daily', [
+    ['hourly', 'Hourly'],
+    ['daily', 'Daily'],
+    ['weekly', 'Weekly']
+  ]);
+  const repCadSel = makeTgSel('Performance Report Cadence', tgCfg.reportCadence || 'weekly', [
+    ['7d', 'Every 7 days'],
+    ['weekly', 'Weekly'],
+    ['monthly', 'Monthly'],
+    ['yearly', 'Yearly']
+  ]);
+  tgSchedGrid.append(minSevSel.w, sumIntSel.w, repCadSel.w);
+
+  // Webhook URL & Registration Controls
+  const defaultWebhookUrl = tgCfg.webhookUrlOverride || `${location.origin}/api/telegram/webhook`;
+  const whControls = el('div', '', 'tg-webhook-controls');
+  whControls.append(el('strong', 'Telegram Bot Webhook Configuration'));
+  const whGrid = el('div', '', 'grid-2');
+  const webhookUrlF = field('Public HTTPS Webhook URL', 'webhookUrlOverride', defaultWebhookUrl, { placeholder: `${location.origin}/api/telegram/webhook` });
+  const webhookPlaceholder = tgCfg.webhookSecretConfigured
+    ? 'Configured — leave blank to keep existing secret'
+    : 'secret_token_verify';
+  const webhookSecF = field('Webhook Secret Token (Recommended)', 'webhookSecret', '', { type: 'password', placeholder: webhookPlaceholder, autocomplete: 'new-password' });
+  whGrid.append(webhookUrlF, webhookSecF);
+
+  const whActs = el('div', '', 'actions');
+  const callWebhook = async (action, okMsg) => {
+    try {
+      const res = await api('/api/admin/telegram/webhook', {
+        action,
+        webhookUrl: webhookUrlF.lastChild.value.trim()
+      });
+      syncTgPayload(res.telegram);
+      if (action === 'info') tgWebhookInfo = res;
+      else if (action === 'set') tgWebhookInfo = { ok: true, url: res.url, pendingUpdateCount: 0 };
+      else if (action === 'delete') tgWebhookInfo = { ok: true, url: '', pendingUpdateCount: 0 };
+      toast(okMsg || 'Webhook updated.');
+    } catch (err) {
+      tgWebhookInfo = { ok: false, error: err.message };
+      toast(err.message || 'Webhook action failed.', true);
+    } finally {
+      renderCurrentPage();
+    }
+  };
+  whActs.append(
+    btn('Register Webhook', () => callWebhook('set', 'Registered Telegram webhook!'), 'btn-secondary btn-sm', 'zap'),
+    btn('Check Webhook Info', () => callWebhook('info', 'Fetched live webhook status from Telegram.'), 'btn-soft btn-sm', 'refresh'),
+    btn('Copy Webhook URL', async () => {
+      const urlVal = webhookUrlF.lastChild.value.trim() || defaultWebhookUrl;
+      try { await navigator.clipboard.writeText(urlVal); toast('Copied Telegram webhook URL.'); }
+      catch { toast('Copy failed.', true); }
+    }, 'btn-soft btn-sm', 'copy'),
+    btn('Remove Webhook', () => callWebhook('delete', 'Removed Telegram webhook.'), 'btn-danger btn-sm')
+  );
+  whControls.append(whGrid, whActs);
+
+  // Save & Verify Bot Actions
+  const tgActs = el('div', '', 'actions');
+  const saveTgBtn = btn('Save Telegram Settings', async () => {
+    saveTgBtn.disabled = true;
+    try {
+      const tgPatch = {
+        enabled: tgEnCheck.checked,
+        chatId: chatIdF.lastChild.value.trim(),
+        extraChatIds: extraChatsF.lastChild.value.split(',').map(x => x.trim()).filter(Boolean),
+        errorCooldownSec: Number(cooldownF.lastChild.value) || 60,
+        minErrorSeverity: minSevSel.s.value,
+        summaryInterval: sumIntSel.s.value,
+        reportCadence: repCadSel.s.value,
+        webhookUrlOverride: webhookUrlF.lastChild.value.trim(),
+        errorAlertsEnabled: errCheck.inp.checked,
+        paymentAlertsEnabled: payCheck.inp.checked,
+        signupAlertsEnabled: sigCheck.inp.checked,
+        outageAlertsEnabled: outCheck.inp.checked,
+        anomalyAlertsEnabled: anoCheck.inp.checked,
+        summaryAlertsEnabled: sumCheck.inp.checked,
+        reportsEnabled: repCheck.inp.checked
+      };
+      const newBotToken = botTokF.lastChild.value.trim();
+      if (newBotToken) tgPatch.botToken = newBotToken;
+      const newWebhookSecret = webhookSecF.lastChild.value.trim();
+      if (newWebhookSecret) tgPatch.webhookSecret = newWebhookSecret;
+      const res = await api('/api/admin/ops-config', { telegram: tgPatch });
+      syncTgPayload(res.opsConfig?.telegram);
+      toast('Saved Telegram webhook & notification settings.');
+      if (typeof onReload === 'function') onReload();
+      else renderCurrentPage();
+    } catch (err) { toast(err.message, true); }
+    finally { saveTgBtn.disabled = false; }
+  }, 'btn-primary', 'check');
+
+  const verifyTgBtn = btn('Verify Bot Token', async () => {
+    verifyTgBtn.disabled = true;
+    try {
+      const res = await api('/api/admin/telegram/verify', {});
+      tgVerifyResult = res;
+      syncTgPayload(res.telegram);
+      toast(`Verified Telegram bot @${res.bot?.username || 'bot'}!`);
+    } catch (err) {
+      tgVerifyResult = { ok: false, error: err.message };
+      toast(err.message, true);
+    } finally {
+      verifyTgBtn.disabled = false;
+      renderCurrentPage();
+    }
+  }, 'btn-soft', 'shieldCheck');
+
+  tgActs.append(saveTgBtn, verifyTgBtn);
+  if (tgCfg.tokenSource === 'saved') {
+    tgActs.append(btn('Clear Saved Token', () => {
+      openConfirmDialog({
+        title: 'Clear Saved Telegram Bot Token',
+        message: 'Remove the saved Telegram bot token from the admin store? Any TELEGRAM_BOT_TOKEN env var will still work as fallback.',
+        confirmLabel: 'Clear Token',
+        danger: true,
+        onConfirm: async () => {
+          const res = await api('/api/admin/ops-config', { telegram: { clearBotToken: true } });
+          syncTgPayload(res.opsConfig?.telegram);
+          tgVerifyResult = null;
+          tgWebhookInfo = null;
+          toast('Cleared saved Telegram bot token.');
+          renderCurrentPage();
+        }
+      });
+    }, 'btn-danger btn-sm'));
+  }
+
+  // Real-Time Test Alert Buttons
+  const testPanel = el('div', '', 'tg-test-panel');
+  testPanel.append(
+    el('strong', 'Test Real-Time Phone Alerts'),
+    el('small', 'Send a simulated notification to your configured Telegram chat(s) right now:')
+  );
+  const sendTgTest = async (kind, label) => {
+    try {
+      const res = await api('/api/admin/telegram/test', { kind });
+      syncTgPayload(res.telegram);
+      toast(`Sent test ${label} to ${res.delivered || 1} chat(s)!`);
+      renderCurrentPage();
+    } catch (err) {
+      toast(err.message, true);
+      if (typeof onReload === 'function') onReload();
+    }
+  };
+  const testActs = el('div', '', 'actions');
+  testActs.append(
+    btn('Test System Error', () => sendTgTest('error', 'system error alert'), 'btn-secondary btn-sm', 'alertTriangle'),
+    btn('Test Payment Webhook', () => sendTgTest('payment', 'payment webhook alert'), 'btn-secondary btn-sm', 'zap'),
+    btn('Test New User Signup', () => sendTgTest('signup', 'new user registration alert'), 'btn-secondary btn-sm', 'users'),
+    btn('Test AI Worker Outage', () => sendTgTest('outage', 'AI worker outage alert'), 'btn-secondary btn-sm', 'activity'),
+    btn('Test Security Anomaly', () => sendTgTest('anomaly', 'security anomaly alert'), 'btn-secondary btn-sm', 'shieldCheck'),
+    btn('Test Daily Summary', () => sendTgTest('summary', 'daily summary digest'), 'btn-soft btn-sm', 'mail'),
+    btn('Test Weekly Report', () => sendTgTest('report', 'weekly report'), 'btn-soft btn-sm', 'fileText')
+  );
+  testPanel.append(testActs);
+
+  tgForm.append(tgStatusBox, tgEnRow, tgGrid, tgExtraGrid, eventsWrap, tgSchedGrid, whControls, tgActs, testPanel);
+  tgCard.append(tgForm);
+  return tgCard;
+}
+
+function recordPyPingSample(probe) {
+  if (!probe) return;
+  const st = String(probe.status || 'offline').toLowerCase();
+  pyPingHistory.push({
+    at: new Date().toISOString(),
+    status: st,
+    latencyMs: probe.latencyMs ?? null,
+    detail: probe.detail || st
+  });
+  if (pyPingHistory.length > 12) pyPingHistory = pyPingHistory.slice(-12);
+}
+
+function stopPyAutoPing() {
+  if (pyAutoPingTimer) {
+    clearInterval(pyAutoPingTimer);
+    pyAutoPingTimer = null;
+  }
+}
+
+function configurePyAutoPing(sec, runPingFn) {
+  stopPyAutoPing();
+  pyAutoPingSec = Number(sec) || 0;
+  if (pyAutoPingSec > 0 && typeof runPingFn === 'function') {
+    pyAutoPingTimer = setInterval(() => {
+      if (activePage !== 'status') {
+        stopPyAutoPing();
+        return;
+      }
+      runPingFn(true);
+    }, pyAutoPingSec * 1000);
+  }
+}
 
 function el(tag, text = '', className = '') {
   const node = document.createElement(tag);
@@ -3319,6 +3631,7 @@ function renderCurrentPage() {
       ['GEMINI_API_KEY', h.geminiConfigured, 'AI outreach personalization'],
       ['SERPER_API_KEY', h.serperConfigured, 'Google Maps & SERP discovery'],
       ['TAVILY_API_KEY', h.tavilyConfigured, 'Deep web enrichment'],
+      ['TELEGRAM_BOT_TOKEN / CHAT_ID', Boolean(d.opsConfig?.telegram?.ready), 'Real-time phone alerts & webhook bot'],
       ['GOOGLE_MAPS / TWILIO', h.googleMapsConfigured || h.twilioConfigured, 'Places / SMS outreach optional']
     ]) {
       const box = el('div', '', 'readiness-item');
@@ -3469,10 +3782,15 @@ function renderCurrentPage() {
     }
     apiLogsCard.append(apiHead, apiFeed);
 
+    const tgSettingsCard = buildTelegramNotificationPanel({
+      tgCfg: d.opsConfig?.telegram || {},
+      onReload: () => loadOverview(false)
+    });
+
     const quotaBanner = buildQuotaAlertBanner(apiU);
     const sysNodes = [head];
     if (quotaBanner) sysNodes.push(quotaBanner);
-    sysNodes.push(kpis, envCard, quotaCard, apiLogsCard, g, logCard);
+    sysNodes.push(kpis, tgSettingsCard, envCard, quotaCard, apiLogsCard, g, logCard);
     main.replaceChildren(...sysNodes);
     return;
   }
@@ -3582,21 +3900,27 @@ function renderCurrentPage() {
       el('h2', 'Python Research Service & Gemini Engine'),
       el('p', 'Live status, latency, request totals, error rates, and configuration checks for the Python research worker (/healthz & /v1/research) and Gemini AI.', 'card-sub')
     );
-    const pyActs = el('div', '', 'actions');
-    const probePyBtn = btn('Probe Python Worker', async () => {
+    const runPyPing = async (silent = false) => {
+      if (pyAutoPingInFlight) return;
+      pyAutoPingInFlight = true;
       probePyBtn.disabled = true;
       try {
         const res = await api('/api/admin/self-heal', { action: 'probe_python', window: statusWindow });
         liveStatusData = res.status;
         statusError = '';
-        toast(`Python probe: ${res.probe?.detail || res.probe?.status || 'done'}`);
+        recordPyPingSample(res.probe || res.status?.pythonWorker);
+        if (!silent) toast(`Python probe: ${res.probe?.detail || res.probe?.status || 'done'}`);
       } catch (err) {
-        toast(err.message, true);
+        recordPyPingSample({ status: 'outage', latencyMs: null, detail: err.message });
+        if (!silent) toast(err.message, true);
       } finally {
+        pyAutoPingInFlight = false;
         probePyBtn.disabled = false;
-        renderCurrentPage();
+        if (activePage === 'status') renderCurrentPage();
       }
-    }, 'btn-primary btn-sm', 'zap');
+    };
+    const pyActs = el('div', '', 'actions');
+    const probePyBtn = btn('Probe Python Worker', () => runPyPing(false), 'btn-primary btn-sm', 'zap');
     const viewPyLogsBtn = btn('Filter Python Logs', () => {
       statusLogFilter = 'python_worker';
       renderCurrentPage();
@@ -3626,7 +3950,85 @@ function renderCurrentPage() {
     addMeta('Health Detail', py.detail || '—');
     addMeta('Last Checked', py.checkedAt ? new Date(py.checkedAt).toLocaleTimeString() : 'Never');
 
-    pyCard.append(pyHead, pyKpis, pyMeta);
+    // Automatic Ping Health Monitoring Widget
+    const pyMonitor = el('div', '', 'py-monitor-bar');
+    const monLeft = el('div', '', 'actions');
+    monLeft.append(el('strong', 'Auto-Ping Monitor:'));
+    const pingSel = el('select');
+    pingSel.setAttribute('aria-label', 'Python worker auto-ping interval');
+    for (const [secVal, secLbl] of [[0, 'Off'], [15, 'Every 15s'], [30, 'Every 30s'], [60, 'Every 60s']]) {
+      const opt = el('option', secLbl);
+      opt.value = String(secVal);
+      if (Number(pyAutoPingSec) === secVal) opt.selected = true;
+      pingSel.append(opt);
+    }
+    pingSel.onchange = () => {
+      const nextSec = Number(pingSel.value) || 0;
+      configurePyAutoPing(nextSec, runPyPing);
+      toast(nextSec > 0 ? `Python worker auto-ping enabled (every ${nextSec}s).` : 'Python worker auto-ping paused.');
+      if (nextSec > 0) runPyPing(true);
+      else renderCurrentPage();
+    };
+    monLeft.append(pingSel);
+
+    const pingOkCount = pyPingHistory.filter(p => p.status === 'operational').length;
+    const pingUptime = pyPingHistory.length ? `${Math.round((pingOkCount / pyPingHistory.length) * 100)}%` : '—';
+    const monRight = el('div', '', 'actions');
+    monRight.append(el('small', `Session Pings: ${pyPingHistory.length} · Uptime: ${pingUptime}`));
+    const dotsWrap = el('div', '', 'py-ping-dots');
+    const padded = [...Array(Math.max(0, 12 - pyPingHistory.length)).fill(null), ...pyPingHistory];
+    for (const sample of padded) {
+      const dot = el('span', '', `py-ping-dot${sample ? (sample.status === 'operational' ? ' is-ok' : (sample.status === 'outage' ? ' is-err' : ' is-warn')) : ''}`);
+      dot.title = sample
+        ? `${new Date(sample.at).toLocaleTimeString()} · ${sample.status.toUpperCase()}${sample.latencyMs !== null ? ` · ${sample.latencyMs}ms` : ''} · ${sample.detail}`
+        : 'No ping recorded yet';
+      dotsWrap.append(dot);
+    }
+    monRight.append(dotsWrap);
+    pyMonitor.append(monLeft, monRight);
+
+    // Guided Setup & Troubleshooting Instructions (auto-expanded on 404/degraded/outage)
+    const pyNeedsAttention = py.status !== 'operational';
+    const pyGuide = el('details', '', 'py-guide-details');
+    if (pyNeedsAttention) pyGuide.open = true;
+    pyGuide.append(el('summary', 'Guided Setup & Troubleshooting Instructions (FastAPI / Render)'));
+    const pyGuideBody = el('div', '', 'py-guide-body');
+    if (py.diagnostics && py.diagnostics.healthzStatus === 404) {
+      const d = py.diagnostics;
+      const pRow = el('div', '', 'py-diag-probes');
+      const pTag = (lbl, code) => el('span', `${lbl}: ${code === 0 ? 'UNREACHABLE' : `HTTP ${code}`}`, code === 200 ? 'status-label ok' : (code === 404 || code === 0 ? 'status-label err' : 'status-label warn'));
+      pRow.append(pTag('GET /healthz', d.healthzStatus), pTag('GET /', d.rootStatus), pTag('GET /docs', d.docsStatus));
+      pyGuideBody.append(pRow, el('strong', d.likelyCause || ''));
+      if (d.rootPreview) pyGuideBody.append(el('small', `GET / preview: ${d.rootPreview}`));
+    } else if (!py.configured) {
+      pyGuideBody.append(el('div', 'PYTHON_WORKER_URL is not set. Deploy the python-worker/ folder as a separate FastAPI service on Render, Railway, or Fly.io to enable deep crawling & email enrichment.'));
+    }
+    const pyChecklistLines = (py.diagnostics?.checklist && py.diagnostics.checklist.length)
+      ? py.diagnostics.checklist
+      : [
+          'Render Root Directory: python-worker',
+          'Start Command: uvicorn main:app --host 0.0.0.0 --port $PORT',
+          'Health Check Path: /healthz',
+          'Env var match: PYTHON_WORKER_TOKEN (Node) === WORKER_TOKEN (Python)',
+          'PYTHON_WORKER_URL: base HTTPS origin only (no /v1/research suffix)'
+        ];
+    const pyChecklistText = pyChecklistLines.join('\n');
+    const pyEnvSnippet = 'PYTHON_WORKER_URL=https://your-python-worker.onrender.com\nPYTHON_WORKER_TOKEN=<matching_WORKER_TOKEN>';
+    const guideActs = el('div', '', 'actions');
+    guideActs.append(
+      btn('Copy Render Checklist', async () => {
+        try { await navigator.clipboard.writeText(pyChecklistText); toast('Copied Render / FastAPI checklist.'); }
+        catch { toast('Copy failed — select text manually.', true); }
+      }, 'btn-soft btn-sm', 'copy'),
+      btn('Copy Env Template', async () => {
+        try { await navigator.clipboard.writeText(pyEnvSnippet); toast('Copied Python worker env template.'); }
+        catch { toast('Copy failed — select text manually.', true); }
+      }, 'btn-secondary btn-sm', 'copy')
+    );
+    pyGuideBody.append(el('pre', pyChecklistText, 'py-diag-checklist'), guideActs);
+    pyGuide.append(pyGuideBody);
+
+    pyCard.append(pyHead, pyKpis, pyMeta, pyMonitor, pyGuide);
     if (Array.isArray(py.recentErrors) && py.recentErrors.length) {
       const pyErrBox = el('div', '', 'python-errors-box');
       pyErrBox.append(el('h3', `Recent Python Worker Errors (${py.recentErrors.length})`));
@@ -3934,81 +4336,10 @@ function renderCurrentPage() {
 
     formsGrid.append(aiCapCard, opsCard);
 
-    const tgCard = el('section', '', 'card stack');
-    tgCard.append(el('h2', 'Telegram Phone Alerts, Summaries & Bot Commands'), el('p', 'Configure Telegram bot token and chat ID to receive real-time error alerts, daily summaries, and interactive bot reports.', 'card-sub'));
-    const tgForm = el('form', '', 'stack');
-    const tgCfg = overviewData?.opsConfig?.telegram || st.telegram || {};
-
-    const tgEnRow = el('label', '', 'broadcast-check-row');
-    const tgEnCheck = document.createElement('input'); tgEnCheck.type = 'checkbox'; tgEnCheck.checked = Boolean(tgCfg.enabled);
-    tgEnRow.append(tgEnCheck, document.createTextNode('Enable Telegram Phone Alert Relay'));
-
-    const tgGrid = el('div', '', 'grid-2');
-    const botTokPlaceholder = tgCfg.tokenConfigured
-      ? `Configured (${tgCfg.tokenSource || 'saved'} · ${tgCfg.tokenMasked || 'hidden'}) — leave blank to keep`
-      : '123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ';
-    const botTokF = field('Telegram Bot Token', 'botToken', '', { type: 'password', placeholder: botTokPlaceholder, autocomplete: 'new-password' });
-    const chatIdF = field('Admin Chat ID', 'chatId', tgCfg.chatId || '', { placeholder: '-100123456789 or 987654321' });
-    tgGrid.append(botTokF, chatIdF);
-
-    const tgSubRow = el('div', '', 'grid-3');
-    const errAlertCheck = el('label', '', 'broadcast-check-row');
-    const errCheckIn = document.createElement('input'); errCheckIn.type = 'checkbox'; errCheckIn.checked = tgCfg.errorAlertsEnabled !== false;
-    errAlertCheck.append(errCheckIn, document.createTextNode('Error Alerts'));
-
-    const sumAlertCheck = el('label', '', 'broadcast-check-row');
-    const sumCheckIn = document.createElement('input'); sumCheckIn.type = 'checkbox'; sumCheckIn.checked = tgCfg.summaryAlertsEnabled !== false;
-    sumAlertCheck.append(sumCheckIn, document.createTextNode('Summary Digests'));
-
-    const repAlertCheck = el('label', '', 'broadcast-check-row');
-    const repCheckIn = document.createElement('input'); repCheckIn.type = 'checkbox'; repCheckIn.checked = tgCfg.reportsEnabled !== false;
-    repAlertCheck.append(repCheckIn, document.createTextNode('Reports'));
-    tgSubRow.append(errAlertCheck, sumAlertCheck, repAlertCheck);
-
-    const webhookPlaceholder = tgCfg.webhookSecretConfigured
-      ? 'Configured — leave blank to keep existing secret'
-      : 'secret_token_verify';
-    const webhookSecF = field('Webhook Secret Token (Optional)', 'webhookSecret', '', { type: 'password', placeholder: webhookPlaceholder, autocomplete: 'new-password' });
-
-    const tgActs = el('div', '', 'actions');
-    const saveTgBtn = btn('Save Telegram Config', async () => {
-      saveTgBtn.disabled = true;
-      try {
-        const tgPatch = {
-          enabled: tgEnCheck.checked,
-          chatId: chatIdF.lastChild.value.trim(),
-          errorAlertsEnabled: errCheckIn.checked,
-          summaryAlertsEnabled: sumCheckIn.checked,
-          reportsEnabled: repCheckIn.checked
-        };
-        const newBotToken = botTokF.lastChild.value.trim();
-        if (newBotToken) tgPatch.botToken = newBotToken;
-        const newWebhookSecret = webhookSecF.lastChild.value.trim();
-        if (newWebhookSecret) tgPatch.webhookSecret = newWebhookSecret;
-        await api('/api/admin/ops-config', { telegram: tgPatch });
-        toast('Saved Telegram bot configuration.');
-        loadStatus(false);
-      } catch (err) { toast(err.message, true); }
-      finally { saveTgBtn.disabled = false; }
-    }, 'btn-primary', 'check');
-
-    const testErrBtn = btn('Send Test Error Alert', async () => {
-      try {
-        await api('/api/admin/telegram/test', { kind: 'error' });
-        toast('Dispatched test error alert to Telegram!');
-      } catch (err) { toast(err.message, true); }
-    }, 'btn-secondary', 'mail');
-
-    const testSumBtn = btn('Send Test Summary', async () => {
-      try {
-        await api('/api/admin/telegram/test', { kind: 'summary' });
-        toast('Dispatched test summary digest to Telegram!');
-      } catch (err) { toast(err.message, true); }
-    }, 'btn-secondary', 'zap');
-
-    tgActs.append(saveTgBtn, testErrBtn, testSumBtn);
-    tgForm.append(tgEnRow, tgGrid, tgSubRow, webhookSecF, tgActs);
-    tgCard.append(tgForm);
+    const tgCard = buildTelegramNotificationPanel({
+      tgCfg: overviewData?.opsConfig?.telegram || st.telegram || {},
+      onReload: () => loadStatus(false)
+    });
 
     const statusLogsCard = el('section', '', 'card stack');
     statusLogsCard.id = 'status-live-logs-card';
@@ -4246,9 +4577,34 @@ function renderCurrentPage() {
     }
 
     const hActs = el('div', '', 'actions');
+    const resolveWarnBtn = btn('Resolve Warning Noise', async () => {
+      resolveWarnBtn.disabled = true;
+      try {
+        await api('/api/admin/events', { action: 'resolve_warnings' });
+        toast('Marked open warning events as resolved.');
+        await loadAiModelsStatus(false);
+      } catch (err) {
+        toast(err.message || 'Could not resolve warning events.', true);
+      } finally {
+        resolveWarnBtn.disabled = false;
+      }
+    }, 'btn-soft btn-sm', 'check');
+    const sendDigestBtn = btn('Send Daily Health Digest', async () => {
+      sendDigestBtn.disabled = true;
+      try {
+        const res = await api('/api/admin/telegram/test', { kind: 'summary' });
+        toast(`Sent daily health digest to ${res.delivered || 1} Telegram chat(s).`);
+      } catch (err) {
+        toast(err.message || 'Configure Telegram in Status & Ops Guardrails to send digests.', true);
+      } finally {
+        sendDigestBtn.disabled = false;
+      }
+    }, 'btn-secondary btn-sm', 'send');
     hActs.append(
       btn(statusLoading ? 'Probing…' : 'Probe All Models', () => loadAiModelsStatus(true), 'btn-primary', 'zap'),
       btn('Refresh', () => loadAiModelsStatus(false), 'btn-secondary', 'refresh'),
+      resolveWarnBtn,
+      sendDigestBtn,
       btn('Open Status & Logs', () => {
         statusLogFilter = 'huggingface';
         location.hash = '#status';
@@ -4359,7 +4715,221 @@ function renderCurrentPage() {
     addLocKv('Runtime', loc.runtime || '@huggingface/transformers (ONNX q8 CPU)');
     addLocKv('Cost & Fallback', `${loc.costLabel || '$0.00 / 0 credits'} · Gemini fallback on error`);
     locCard.append(locHead, locKv, el('div', loc.detail || 'Ready to embed locally on first search (0 API credits).', `ai-remediation-note${loc.status === 'operational' ? ' is-ok' : ''}`));
+
+    // Local Embeddings Diagnostics Test Runner (Xenova/all-MiniLM-L6-v2)
+    const diagBox = el('div', '', 'diag-runner-box');
+    const diagHead = el('div', '', 'card-head');
+    const diagTitle = el('div');
+    diagTitle.append(
+      el('strong', 'Diagnostics Test Runner (Xenova/all-MiniLM-L6-v2)'),
+      el('p', 'Verify zero-credit local embeddings generation, L2 normalization, and cosine similarity ranking against custom test text snippets.', 'card-sub')
+    );
+    diagHead.append(diagTitle);
+
+    const diagQLabel = el('label', '', 'ai-routing-field');
+    diagQLabel.append(el('span', 'Test Query'));
+    const diagQInp = el('input');
+    diagQInp.type = 'text';
+    diagQInp.value = localDiagQuery;
+    diagQInp.oninput = () => { localDiagQuery = diagQInp.value; };
+    diagQLabel.append(diagQInp);
+
+    const diagSLabel = el('label', '', 'ai-routing-field');
+    diagSLabel.append(el('span', 'Test Text Snippets (one per line, up to 8)'));
+    const diagSTxt = el('textarea');
+    diagSTxt.value = localDiagSnippets;
+    diagSTxt.oninput = () => { localDiagSnippets = diagSTxt.value; };
+    diagSLabel.append(diagSTxt);
+
+    const diagActs = el('div', '', 'actions');
+    const runDiagBtn = btn(localDiagRunning ? 'Running Diagnostics…' : 'Run Diagnostics Test', async () => {
+      localDiagRunning = true;
+      runDiagBtn.disabled = true;
+      try {
+        toast('Running local Transformers embeddings diagnostics test…');
+        const snippets = diagSTxt.value.split('\n').map(s => s.trim()).filter(Boolean).slice(0, 8);
+        const res = await api('/api/admin/self-heal', {
+          action: 'test_local_embeddings',
+          model: st.aiRouting?.localEmbeddingModel || loc.model || 'Xenova/all-MiniLM-L6-v2',
+          query: diagQInp.value.trim(),
+          snippets,
+          window: statusWindow
+        });
+        localDiagResult = res.diagnostics || null;
+        if (res.status) liveStatusData = res.status;
+        toast(localDiagResult?.ok ? 'Diagnostics PASSED (0 API credits used).' : (localDiagResult?.summary || 'Diagnostics completed with warnings.'), !localDiagResult?.ok);
+      } catch (err) {
+        localDiagResult = { ok: false, status: 'fail', summary: err.message || 'Diagnostics request failed.' };
+        toast(err.message || 'Diagnostics failed.', true);
+      } finally {
+        localDiagRunning = false;
+        runDiagBtn.disabled = false;
+        renderCurrentPage();
+      }
+    }, 'btn-primary btn-sm', 'zap');
+    runDiagBtn.disabled = localDiagRunning;
+
+    const resetDiagBtn = btn('Reset Sample Snippets', () => {
+      localDiagQuery = '24/7 emergency plumber offering leak detection and burst pipe repair';
+      localDiagSnippets = [
+        'Apex Plumbing & Drain — 24 hour emergency pipe repair, leak detection, and water heater installation.',
+        'Bright Smile Dental — cosmetic teeth whitening, Invisalign, and routine family dentistry.',
+        'Rapid Rooters LLC — residential sewer line clearing, drain snaking, and urgent plumbing dispatch.',
+        'Metro Bakery & Cafe — artisan sourdough bread, wedding cakes, and morning espresso bar.'
+      ].join('\n');
+      renderCurrentPage();
+    }, 'btn-secondary btn-sm', 'refresh');
+    diagActs.append(runDiagBtn, resetDiagBtn);
+
+    diagBox.append(diagHead, diagQLabel, diagSLabel, diagActs);
+
+    if (localDiagResult) {
+      const dr = localDiagResult;
+      const bannerCls = dr.ok ? 'ai-remediation-note is-ok' : (dr.status === 'fail' ? 'ai-remediation-note is-danger' : 'ai-remediation-note');
+      diagBox.append(el('div', dr.summary || (dr.ok ? 'PASS' : 'FAIL'), bannerCls));
+
+      const statsRow = el('div', '', 'diag-stats-row');
+      const addSt = (k, v) => { const s = el('span'); s.append(document.createTextNode(`${k}: `), el('strong', v)); statsRow.append(s); };
+      addSt('Model', dr.model || loc.model || 'Xenova/all-MiniLM-L6-v2');
+      addSt('Dimensions', dr.dimensions ? `${dr.dimensions}d` : '0');
+      addSt('Avg Norm', dr.avgVectorNorm !== undefined ? `${dr.avgVectorNorm} (${dr.normCheckOk ? 'OK' : 'Check'})` : '—');
+      addSt('Latency', dr.latencyMs ? `${dr.latencyMs}ms (${dr.msPerText || 0}ms/text)` : '—');
+      addSt('Cost', dr.costLabel || '$0.00 / 0 credits');
+      diagBox.append(statsRow);
+
+      if (Array.isArray(dr.results) && dr.results.length) {
+        const wrap = el('div', '', 'usage-table-wrap');
+        const tbl = el('table', '', 'usage-table');
+        const th = el('thead');
+        const hr = el('tr');
+        for (const [l, n] of [['Rank', true], ['Test Snippet', false], ['Cosine', true], ['Score %', true], ['Grade', false]]) {
+          hr.append(el('th', l, n ? 'num' : ''));
+        }
+        th.append(hr);
+        const tb = el('tbody');
+        dr.results.forEach((row, i) => {
+          const tr = el('tr');
+          const snippetCell = el('td', row.text);
+          snippetCell.style.whiteSpace = 'normal';
+          tr.append(
+            el('td', `#${i + 1}`, 'num'),
+            snippetCell,
+            el('td', Number(row.similarity || 0).toFixed(4), 'num'),
+            el('td', `${row.scorePct || 0}%`, 'num'),
+            el('td', row.grade || '—')
+          );
+          tb.append(tr);
+        });
+        tbl.append(th, tb);
+        wrap.append(tbl);
+        diagBox.append(wrap);
+      }
+    }
+
+    locCard.append(diagBox);
     pageNodes.push(locCard);
+
+    // Live Provider Routing & Model Selector Card (non-secret policy saved to opsConfig.aiRouting)
+    const routingCfg = st.aiRouting || overviewData?.aiRouting || {
+      embeddingProvider: 'local',
+      chatProvider: 'gemini',
+      localEmbeddingModel: 'Xenova/all-MiniLM-L6-v2',
+      hfChatModel: '',
+      hfFastModel: '',
+      fallbackToGemini: true
+    };
+    const routingCard = el('section', '', 'card stack');
+    const rtHead = el('div', '', 'card-head');
+    const rtTitle = el('div');
+    rtTitle.append(
+      el('h2', 'Live Provider Routing & Model Selector'),
+      el('p', 'Switch active embedding and chat engines immediately without restarting the server. API keys remain strictly server-side.', 'card-sub')
+    );
+    const saveRoutingPolicy = async (payload, okMsg) => {
+      try {
+        const res = await api('/api/admin/ops-config', { aiRouting: payload });
+        if (liveStatusData) liveStatusData.aiRouting = res.opsConfig?.aiRouting || payload;
+        if (overviewData) overviewData.aiRouting = res.opsConfig?.aiRouting || payload;
+        toast(okMsg || 'Saved AI routing policy.');
+        renderCurrentPage();
+      } catch (err) {
+        toast(err.message || 'Unable to save AI routing policy.', true);
+      }
+    };
+    const presetZeroCreditBtn = btn('Switch to Zero-Credit Local + Gemini', async () => {
+      presetZeroCreditBtn.disabled = true;
+      await saveRoutingPolicy({
+        embeddingProvider: 'local',
+        chatProvider: 'gemini',
+        localEmbeddingModel: 'Xenova/all-MiniLM-L6-v2',
+        fallbackToGemini: true
+      }, 'Switched to Zero-Credit Local Embeddings + Gemini Chat.');
+      presetZeroCreditBtn.disabled = false;
+    }, 'btn-primary btn-sm', 'sparkles');
+    rtHead.append(rtTitle, presetZeroCreditBtn);
+
+    const rtGrid = el('div', '', 'ai-routing-grid');
+    const makeSelectField = (labelText, value, options) => {
+      const wrap = el('label', '', 'ai-routing-field');
+      wrap.append(el('span', labelText));
+      const sel = el('select');
+      for (const [optVal, optLabel] of options) {
+        const o = el('option', optLabel);
+        o.value = optVal;
+        if (optVal === value) o.selected = true;
+        sel.append(o);
+      }
+      wrap.append(sel);
+      return { wrap, sel };
+    };
+    const makeTextField = (labelText, value, placeholder) => {
+      const wrap = el('label', '', 'ai-routing-field');
+      wrap.append(el('span', labelText));
+      const inp = el('input');
+      inp.type = 'text';
+      inp.value = value || '';
+      inp.placeholder = placeholder || '';
+      wrap.append(inp);
+      return { wrap, inp };
+    };
+    const embField = makeSelectField('Embedding Provider (Smart Match)', routingCfg.embeddingProvider || 'local', [
+      ['local', 'Local Transformers (0 Credits)'],
+      ['gemini', 'Gemini Multimodal (gemini-embedding-2)'],
+      ['huggingface', 'Hugging Face Router (/v1/embeddings)'],
+      ['auto', 'Auto (HF if configured, else Local)']
+    ]);
+    const chatField = makeSelectField('Chat & Copilot Provider', routingCfg.chatProvider || 'gemini', [
+      ['gemini', 'Gemini (Recommended)'],
+      ['huggingface', 'Hugging Face Router (/v1/chat/completions)'],
+      ['auto', 'Auto (HF if configured, else Gemini)']
+    ]);
+    const localModelField = makeTextField('Local Embedding Model', routingCfg.localEmbeddingModel || 'Xenova/all-MiniLM-L6-v2', 'Xenova/all-MiniLM-L6-v2');
+    const hfChatField = makeTextField('HF Chat Model Override (optional)', routingCfg.hfChatModel || '', 'Qwen/Qwen2.5-72B-Instruct');
+    const hfFastField = makeTextField('HF Fast Model Override (optional)', routingCfg.hfFastModel || '', 'Qwen/Qwen2.5-7B-Instruct');
+    rtGrid.append(embField.wrap, chatField.wrap, localModelField.wrap, hfChatField.wrap, hfFastField.wrap);
+
+    const fbWrap = el('label', '', 'ai-routing-check');
+    const fbCheck = el('input');
+    fbCheck.type = 'checkbox';
+    fbCheck.checked = routingCfg.fallbackToGemini !== false;
+    fbWrap.append(fbCheck, el('span', 'Automatically fall back to Gemini on Hugging Face errors or HTTP 402 billing limits'));
+
+    const rtFoot = el('div', '', 'actions');
+    const saveRtBtn = btn('Save Routing Policy', async () => {
+      saveRtBtn.disabled = true;
+      await saveRoutingPolicy({
+        embeddingProvider: embField.sel.value,
+        chatProvider: chatField.sel.value,
+        localEmbeddingModel: localModelField.inp.value.trim() || 'Xenova/all-MiniLM-L6-v2',
+        hfChatModel: hfChatField.inp.value.trim(),
+        hfFastModel: hfFastField.inp.value.trim(),
+        fallbackToGemini: fbCheck.checked
+      }, 'AI routing policy updated and active immediately.');
+      saveRtBtn.disabled = false;
+    }, 'btn-secondary btn-sm', 'check');
+    rtFoot.append(saveRtBtn);
+    routingCard.append(rtHead, rtGrid, fbWrap, rtFoot);
+    pageNodes.push(routingCard);
 
     // Connected Hugging Face Models Section
     const modelsSection = el('section', '', 'card stack');
@@ -4488,6 +5058,43 @@ function renderCurrentPage() {
         : py.detail;
       pyCardModel.append(el('div', pyHint, `ai-remediation-note${py.status === 'operational' ? ' is-ok' : (isPyBad ? ' is-danger' : '')}`));
     }
+    if (py.diagnostics && py.diagnostics.healthzStatus === 404) {
+      const diag = py.diagnostics;
+      const diagBox = el('div', '', 'py-diag-panel');
+      diagBox.append(el('strong', 'HTTP 404 Guided Debugger'));
+      const probesRow = el('div', '', 'py-diag-probes');
+      const statusBadge = (label, code) => {
+        const cls = code === 200 ? 'status-label ok' : (code === 404 || code === 0 ? 'status-label err' : 'status-label warn');
+        return el('span', `${label}: ${code === 0 ? 'UNREACHABLE' : `HTTP ${code}`}`, cls);
+      };
+      probesRow.append(
+        statusBadge('GET /healthz', diag.healthzStatus),
+        statusBadge('GET /', diag.rootStatus),
+        statusBadge('GET /docs', diag.docsStatus)
+      );
+      diagBox.append(probesRow);
+      if (diag.likelyCause) {
+        diagBox.append(el('div', diag.likelyCause));
+      }
+      if (diag.rootPreview) {
+        diagBox.append(el('small', `GET / preview: ${diag.rootPreview}`));
+      }
+      const checklistLines = Array.isArray(diag.checklist) ? diag.checklist : [];
+      if (checklistLines.length) {
+        const checklistText = checklistLines.join('\n');
+        const pre = el('pre', checklistText, 'py-diag-checklist');
+        const copyBtn = btn('Copy Render Checklist', async () => {
+          try {
+            await navigator.clipboard.writeText(checklistText);
+            toast('Copied Render / FastAPI checklist.');
+          } catch {
+            toast('Could not copy to clipboard — select the text above.', true);
+          }
+        }, 'btn-soft btn-sm', 'copy');
+        diagBox.append(pre, copyBtn);
+      }
+      pyCardModel.append(diagBox);
+    }
 
     const gmCard = el('section', '', 'card stack');
     gmCard.append(
@@ -4506,6 +5113,57 @@ function renderCurrentPage() {
     }
     engGrid.append(pyCardModel, gmCard);
     pageNodes.push(engGrid);
+
+    // Per-User AI Usage & Cost Tracking Table
+    const usageRows = Array.isArray(st.perUserAiUsage)
+      ? st.perUserAiUsage
+      : (Array.isArray(overviewData?.perUserAiUsage) ? overviewData.perUserAiUsage : []);
+    const usageCard = el('section', '', 'card stack');
+    const uHead = el('div', '', 'card-head');
+    const uTitle = el('div');
+    uTitle.append(
+      el('h2', 'Per-User AI Usage & Cost Tracking'),
+      el('p', 'Recent AI calls grouped by user across zero-credit Local Transformers, Gemini, and Hugging Face.', 'card-sub')
+    );
+    uHead.append(uTitle);
+    if (usageRows.length) {
+      const wrap = el('div', '', 'usage-table-wrap');
+      const table = el('table', '', 'usage-table');
+      const thead = el('thead');
+      const hRow = el('tr');
+      for (const [label, isNum] of [
+        ['User', false],
+        ['Total Calls', true],
+        ['Local (0 Credits)', true],
+        ['Gemini', true],
+        ['Hugging Face', true],
+        ['Tokens', true],
+        ['Est. USD', true]
+      ]) {
+        hRow.append(el('th', label, isNum ? 'num' : ''));
+      }
+      thead.append(hRow);
+      const tbody = el('tbody');
+      for (const row of usageRows) {
+        const tr = el('tr');
+        tr.append(
+          el('td', row.userEmail || row.userKey || 'System / Probes'),
+          el('td', String(row.totalCalls || 0), 'num'),
+          el('td', String(row.localCalls || 0), 'num'),
+          el('td', String(row.geminiCalls || 0), 'num'),
+          el('td', String(row.hfCalls || 0), 'num'),
+          el('td', Number(row.tokens || 0).toLocaleString(), 'num'),
+          el('td', `$${Number(row.estUsd || 0).toFixed(4)}`, 'num')
+        );
+        tbody.append(tr);
+      }
+      table.append(thead, tbody);
+      wrap.append(table);
+      usageCard.append(uHead, wrap);
+    } else {
+      usageCard.append(uHead, el('p', 'No per-user AI requests logged yet. Usage appears automatically as users run Smart Match, Agent Studio, or Inbox Copilot.', 'card-sub'));
+    }
+    pageNodes.push(usageCard);
 
     // Recent Probe & Model Logs
     const logsCard = el('section', '', 'card stack');

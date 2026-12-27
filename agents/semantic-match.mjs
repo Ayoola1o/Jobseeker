@@ -181,6 +181,9 @@ export async function rankLeadsBySemanticMatch({
   apiKey = null,
   embedClient = null,
   localPipelineFactory = null,
+  providerOverride = '',
+  localModelOverride = '',
+  fallbackToGeminiOverride = null,
   onTelemetry = null
 } = {}) {
   const cleanQuery = String(query || '').trim().slice(0, 1000);
@@ -188,12 +191,20 @@ export async function rankLeadsBySemanticMatch({
   const parsedAudio = audioDataUrl ? parseDataUrl(audioDataUrl, ALLOWED_AUDIO_MIME, 'audio') : null;
   const isTextOnly = Boolean(cleanQuery && !parsedImage && !parsedAudio);
 
-  const localCfg = resolveLocalEmbeddingConfig();
-  const explicitProvider = String(process.env.EMBEDDING_PROVIDER || '').trim().toLowerCase();
+  const rawLocalCfg = resolveLocalEmbeddingConfig();
+  const localCfg = localModelOverride && String(localModelOverride).trim()
+    ? { ...rawLocalCfg, model: String(localModelOverride).trim().slice(0, 120) }
+    : rawLocalCfg;
+  const overrideProv = String(providerOverride || '').trim().toLowerCase();
+  const explicitProvider = ['local', 'gemini', 'huggingface', 'auto'].includes(overrideProv)
+    ? (overrideProv === 'auto' ? '' : overrideProv)
+    : String(process.env.EMBEDDING_PROVIDER || '').trim().toLowerCase();
   const hfToken = String(process.env.HF_TOKEN || '').trim();
   const hfModel = String(process.env.HF_EMBEDDING_MODEL || '').trim();
   const fallbackRaw = String(process.env.HF_FALLBACK_TO_GEMINI ?? 'true').trim().toLowerCase();
-  const fallbackToGemini = !(fallbackRaw === 'false' || fallbackRaw === '0' || fallbackRaw === 'no');
+  const fallbackToGemini = typeof fallbackToGeminiOverride === 'boolean'
+    ? fallbackToGeminiOverride
+    : !(fallbackRaw === 'false' || fallbackRaw === '0' || fallbackRaw === 'no');
   const hasGeminiFallback = Boolean(embedClient || apiKey || resolveGeminiApiKey().configured);
   const isValidHfModel = Boolean(hfModel && hfModel.includes('/') && !/^gemini-/i.test(hfModel));
 
@@ -203,7 +214,7 @@ export async function rankLeadsBySemanticMatch({
     isTextOnly &&
     explicitProvider !== 'gemini' &&
     explicitProvider !== 'huggingface' &&
-    !hasExplicitHf &&
+    (!hasExplicitHf || explicitProvider === 'local') &&
     (!embedClient || explicitProvider === 'local' || typeof localPipelineFactory === 'function')
   );
   const useHuggingFace = Boolean(hasExplicitHf && explicitProvider !== 'local');

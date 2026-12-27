@@ -3474,6 +3474,316 @@ test('Local Transformers.js embeddings run zero-credit semantic matching with ca
   assert.ok(envEx.includes('LOCAL_EMBEDDING_MODEL=Xenova/all-MiniLM-L6-v2'));
 });
 
+test('aiRouting defaults to zero-credit local embeddings + Gemini chat, honors overrides, and wires Admin diagnostics & customer Smart Match feedback', async () => {
+  const { createDefaultOpsState, normalizeOpsState, DEFAULT_AI_ROUTING } = await import('../ops-guardrails.mjs');
+  const { rankLeadsBySemanticMatch } = await import('../agents/semantic-match.mjs');
+  const { readFile: rf } = await import('node:fs/promises');
+
+  const state = createDefaultOpsState();
+  assert.equal(state.opsConfig.aiRouting.embeddingProvider, 'local');
+  assert.equal(state.opsConfig.aiRouting.chatProvider, 'gemini');
+  assert.equal(state.opsConfig.aiRouting.localEmbeddingModel, DEFAULT_AI_ROUTING.localEmbeddingModel);
+  assert.equal(state.opsConfig.aiRouting.fallbackToGemini, true);
+
+  // Invalid enums safely fall back to defaults
+  state.opsConfig.aiRouting = {
+    embeddingProvider: 'invalid_provider',
+    chatProvider: 'bogus',
+    localEmbeddingModel: '  Xenova/bge-small-en-v1.5\n ',
+    hfChatModel: 'Qwen/Qwen2.5-72B-Instruct',
+    hfFastModel: '',
+    fallbackToGemini: false
+  };
+  normalizeOpsState(state);
+  assert.equal(state.opsConfig.aiRouting.embeddingProvider, 'local');
+  assert.equal(state.opsConfig.aiRouting.chatProvider, 'gemini');
+  assert.equal(state.opsConfig.aiRouting.localEmbeddingModel, 'Xenova/bge-small-en-v1.5');
+  assert.equal(state.opsConfig.aiRouting.hfChatModel, 'Qwen/Qwen2.5-72B-Instruct');
+  assert.equal(state.opsConfig.aiRouting.fallbackToGemini, false);
+
+  // rankLeadsBySemanticMatch honors providerOverride: 'gemini' even when local factory is provided
+  const fakeEmbedClient = { models: { embedContent: async () => ({ embeddings: [{ values: [0.2, 0.8, 0.1] }] }) } };
+  const geminiRes = await rankLeadsBySemanticMatch({
+    query: 'emergency dentist',
+    leads: [{ id: 'g-1', name: 'Bright Smile', industry: 'Dental' }],
+    providerOverride: 'gemini',
+    embedClient: fakeEmbedClient
+  });
+  assert.equal(geminiRes.provider, 'gemini');
+
+  // rankLeadsBySemanticMatch honors providerOverride: 'local' with custom local model override
+  const fakeLocalFactory = async () => async texts => ({
+    tolist: () => texts.map((_, i) => [i === 0 ? 0.9 : 0.8, 0.1, 0.1])
+  });
+  const localRes = await rankLeadsBySemanticMatch({
+    query: 'roof repair',
+    leads: [{ id: 'l-1', name: 'Apex Roofing', industry: 'Roofing' }],
+    providerOverride: 'local',
+    localModelOverride: 'Xenova/all-MiniLM-L6-v2',
+    localPipelineFactory: fakeLocalFactory
+  });
+  assert.equal(localRes.provider, 'local');
+  assert.equal(localRes.creditsUsed, 0);
+
+  const [serverMjs, adminJs, appJs] = await Promise.all([
+    rf(new URL('../server.mjs', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.js', import.meta.url), 'utf8'),
+    rf(new URL('../public/app.js', import.meta.url), 'utf8')
+  ]);
+
+  assert.ok(serverMjs.includes('function getEffectiveAiRouting()'));
+  assert.ok(serverMjs.includes('function buildPerUserAiUsage('));
+  assert.ok(serverMjs.includes("action === 'resolve_warnings'"));
+  assert.ok(serverMjs.includes('likelyCause'));
+  assert.ok(serverMjs.includes('checklist: ['));
+
+  assert.ok(adminJs.includes('Live Provider Routing & Model Selector'));
+  assert.ok(adminJs.includes('Switch to Zero-Credit Local + Gemini'));
+  assert.ok(adminJs.includes('HTTP 404 Guided Debugger'));
+  assert.ok(adminJs.includes('Copy Render Checklist'));
+  assert.ok(adminJs.includes('Per-User AI Usage & Cost Tracking'));
+  assert.ok(adminJs.includes('Resolve Warning Noise'));
+  assert.ok(adminJs.includes('Send Daily Health Digest'));
+
+  assert.ok(appJs.includes('Local AI · 0 Credits'));
+  assert.ok(appJs.includes('Strong match'));
+  assert.ok(appJs.includes('Good match'));
+  assert.ok(appJs.includes('Fallback used'));
+});
+
+test('local embeddings diagnostics runner, Python auto-ping health monitor widget, and Telegram verification/scheduler work cleanly', async () => {
+  const { runLocalEmbeddingsDiagnostics } = await import('../agents/local-embeddings.mjs');
+  const { verifyTelegramBot, isTelegramDigestDue } = await import('../ops-guardrails.mjs');
+  const { readFile: rf } = await import('node:fs/promises');
+
+  const fakePipelineFactory = async () => async texts => ({
+    tolist: () => texts.map((_, i) => {
+      if (i === 0) return [1, 0, 0];
+      if (i === 1) return [0.95, 0.3122, 0];
+      return [0, 1, 0];
+    })
+  });
+
+  const diag = await runLocalEmbeddingsDiagnostics({
+    query: 'emergency plumber',
+    snippets: ['24 hour emergency plumber', 'bakery and coffee shop'],
+    pipelineFactory: fakePipelineFactory
+  });
+  assert.equal(diag.ok, true);
+  assert.equal(diag.status, 'pass');
+  assert.equal(diag.dimensions, 3);
+  assert.equal(diag.normCheckOk, true);
+  assert.equal(diag.rankingCheckOk, true);
+  assert.equal(diag.creditsUsed, 0);
+  assert.equal(diag.results[0].text, '24 hour emergency plumber');
+
+  const badDiag = await runLocalEmbeddingsDiagnostics({
+    pipelineFactory: async () => { throw new Error('ONNX load error'); }
+  });
+  assert.equal(badDiag.ok, false);
+  assert.equal(badDiag.status, 'fail');
+  assert.match(badDiag.summary, /FAIL/);
+
+  const botOk = await verifyTelegramBot({
+    botToken: '123:abc',
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, result: { id: 99, username: 'jobhunta_ops_bot', first_name: 'Job Hunta' } })
+    })
+  });
+  assert.equal(botOk.ok, true);
+  assert.equal(botOk.username, 'jobhunta_ops_bot');
+
+  const botFail = await verifyTelegramBot({
+    botToken: 'bad',
+    fetchFn: async () => ({
+      ok: false,
+      status: 401,
+      json: async () => ({ ok: false, description: 'Unauthorized' })
+    })
+  });
+  assert.equal(botFail.ok, false);
+  assert.equal(botFail.error, 'Unauthorized');
+
+  const now = Date.parse('2026-12-27T12:00:00Z');
+  assert.equal(isTelegramDigestDue({ enabled: false, ready: true, summaryAlertsEnabled: true }, 'summary', now), false);
+  assert.equal(isTelegramDigestDue({ enabled: true, ready: true, summaryAlertsEnabled: true, summaryInterval: 'daily', lastSummarySentAt: null }, 'summary', now), true);
+  assert.equal(isTelegramDigestDue({ enabled: true, ready: true, summaryAlertsEnabled: true, summaryInterval: 'daily', lastSummarySentAt: '2026-12-27T11:30:00Z' }, 'summary', now), false);
+  assert.equal(isTelegramDigestDue({ enabled: true, ready: true, reportsEnabled: true, reportCadence: 'weekly', lastReportSentAt: '2026-12-19T12:00:00Z' }, 'report', now), true);
+
+  const [serverMjs, adminJs, envEx] = await Promise.all([
+    rf(new URL('../server.mjs', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.js', import.meta.url), 'utf8'),
+    rf(new URL('../.env.example', import.meta.url), 'utf8')
+  ]);
+
+  assert.ok(serverMjs.includes("action === 'test_local_embeddings'"));
+  assert.ok(serverMjs.includes("path === '/api/admin/telegram/verify'"));
+  assert.ok(serverMjs.includes('checkScheduledTelegramDigests'));
+  assert.ok(serverMjs.includes('warning: 1'));
+
+  assert.ok(adminJs.includes('Diagnostics Test Runner (Xenova/all-MiniLM-L6-v2)'));
+  assert.ok(adminJs.includes('Run Diagnostics Test'));
+  assert.ok(adminJs.includes('Auto-Ping Monitor:'));
+  assert.ok(adminJs.includes('Guided Setup & Troubleshooting Instructions (FastAPI / Render)'));
+  assert.ok(adminJs.includes('Verify Bot Token'));
+  assert.ok(adminJs.includes('Test Weekly Report'));
+
+  assert.ok(envEx.includes('TELEGRAM_BOT_TOKEN='));
+  assert.ok(envEx.includes('TELEGRAM_CHAT_ID='));
+  assert.ok(envEx.includes('TELEGRAM_WEBHOOK_SECRET='));
+});
+
+test('Telegram webhook helpers, real-time alert formatters, and Admin Settings panel wiring', async () => {
+  const {
+    normalizeOpsState,
+    formatTelegramPaymentAlert,
+    formatTelegramSignupAlert,
+    formatTelegramOutageAlert,
+    formatTelegramAnomalyAlert,
+    setTelegramWebhook,
+    getTelegramWebhookInfo,
+    deleteTelegramWebhook
+  } = await import('../ops-guardrails.mjs');
+
+  // Normalization preserves and defaults new webhook/alert fields
+  const defaulted = normalizeOpsState({});
+  assert.equal(defaulted.opsConfig.telegram.paymentAlertsEnabled, true);
+  assert.equal(defaulted.opsConfig.telegram.signupAlertsEnabled, true);
+  assert.equal(defaulted.opsConfig.telegram.outageAlertsEnabled, true);
+  assert.equal(defaulted.opsConfig.telegram.anomalyAlertsEnabled, true);
+  assert.equal(defaulted.opsConfig.telegram.webhookUrlOverride, '');
+
+  const customized = normalizeOpsState({
+    opsConfig: {
+      telegram: {
+        paymentAlertsEnabled: false,
+        signupAlertsEnabled: true,
+        outageAlertsEnabled: false,
+        anomalyAlertsEnabled: true,
+        webhookUrlOverride: 'https://ops.jobhunta.example/api/telegram/webhook'
+      }
+    }
+  });
+  assert.equal(customized.opsConfig.telegram.paymentAlertsEnabled, false);
+  assert.equal(customized.opsConfig.telegram.outageAlertsEnabled, false);
+  assert.equal(customized.opsConfig.telegram.webhookUrlOverride, 'https://ops.jobhunta.example/api/telegram/webhook');
+
+  // Formatters produce concise, readable phone notifications
+  const payMsg = formatTelegramPaymentAlert({
+    event: 'charge.success',
+    reference: 'PS_123',
+    amountUsd: 49,
+    currency: 'USD',
+    email: 'buyer@example.com',
+    tier: 'gold'
+  });
+  assert.match(payMsg, /PS_123/);
+  assert.match(payMsg, /buyer@example\.com/);
+
+  const signupMsg = formatTelegramSignupAlert({
+    email: 'newuser@example.com',
+    name: 'Ada Lovelace',
+    tier: 'basic'
+  });
+  assert.match(signupMsg, /newuser@example\.com/);
+  assert.match(signupMsg, /Ada Lovelace/);
+
+  const outageMsg = formatTelegramOutageAlert({
+    service: 'Python Research Worker',
+    status: 'outage',
+    detail: 'HTTP 404 on /healthz',
+    latencyMs: 126
+  });
+  assert.match(outageMsg, /Python Research Worker/);
+  assert.match(outageMsg, /HTTP 404/);
+
+  const anomalyMsg = formatTelegramAnomalyAlert({
+    category: 'rate_limit',
+    userEmail: 'bot@example.com',
+    reason: '42 blocked requests from single IP',
+    route: '/api/search'
+  });
+  assert.match(anomalyMsg, /RATE_LIMIT/);
+  assert.match(anomalyMsg, /42 blocked requests/);
+
+  // setTelegramWebhook rejects non-HTTPS URLs
+  const nonHttps = await setTelegramWebhook({
+    botToken: '123:abc',
+    webhookUrl: 'http://insecure.example.com/api/telegram/webhook',
+    fetchFn: async () => { throw new Error('should not be called'); }
+  });
+  assert.equal(nonHttps.ok, false);
+  assert.match(nonHttps.error, /https/i);
+
+  // setTelegramWebhook posts valid HTTPS URL + secret_token
+  let capturedSet = null;
+  const setOk = await setTelegramWebhook({
+    botToken: '123:abc',
+    webhookUrl: 'https://ops.jobhunta.example/api/telegram/webhook',
+    secretToken: 'sec_tok_99',
+    fetchFn: async (url, init) => {
+      capturedSet = { url, body: JSON.parse(init.body) };
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: true }) };
+    }
+  });
+  assert.equal(setOk.ok, true);
+  assert.equal(setOk.url, 'https://ops.jobhunta.example/api/telegram/webhook');
+  assert.match(capturedSet.url, /\/setWebhook$/);
+  assert.equal(capturedSet.body.url, 'https://ops.jobhunta.example/api/telegram/webhook');
+  assert.equal(capturedSet.body.secret_token, 'sec_tok_99');
+
+  // getTelegramWebhookInfo parses live metadata
+  const infoOk = await getTelegramWebhookInfo({
+    botToken: '123:abc',
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        result: {
+          url: 'https://ops.jobhunta.example/api/telegram/webhook',
+          pending_update_count: 2,
+          last_error_message: ''
+        }
+      })
+    })
+  });
+  assert.equal(infoOk.ok, true);
+  assert.equal(infoOk.url, 'https://ops.jobhunta.example/api/telegram/webhook');
+  assert.equal(infoOk.pendingUpdateCount, 2);
+
+  // deleteTelegramWebhook succeeds
+  const delOk = await deleteTelegramWebhook({
+    botToken: '123:abc',
+    fetchFn: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, result: true }) })
+  });
+  assert.equal(delOk.ok, true);
+
+  // Server & Admin UI wiring
+  const { readFile: rf } = await import('node:fs/promises');
+  const [serverMjs, adminJs, iconsMjs] = await Promise.all([
+    rf(new URL('../server.mjs', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.js', import.meta.url), 'utf8'),
+    rf(new URL('../public/icons.mjs', import.meta.url), 'utf8')
+  ]);
+
+  assert.ok(serverMjs.includes("path === '/api/admin/telegram/webhook'"));
+  assert.ok(serverMjs.includes('notifyTelegramOnPayment'));
+  assert.ok(serverMjs.includes('notifyTelegramOnSignup'));
+  assert.ok(serverMjs.includes('notifyTelegramOnOutage'));
+
+  assert.ok(adminJs.includes('function buildTelegramNotificationPanel'));
+  assert.ok(adminJs.includes('Telegram Webhook & Real-Time Phone Notifications'));
+  assert.ok(adminJs.includes('Test Payment Webhook'));
+  assert.ok(adminJs.includes('Test New User Signup'));
+  assert.ok(adminJs.includes('Test AI Worker Outage'));
+  assert.ok(adminJs.includes('Register Webhook'));
+
+  assert.ok(iconsMjs.includes('activity:'));
+});
+
 
 
 

@@ -9343,15 +9343,24 @@ function openSmartMatchModal(prefillQuery = '') {
       if (imageDataUrl) labelParts.push('image attachment');
       if (audioDataUrl) labelParts.push('audio attachment');
       smartMatchQueryLabel = labelParts.join(' + ') || 'Smart Match';
+      const modelId = data?.model || 'gemini-embedding-2';
+      const inferredProvider = data?.provider || (String(modelId).startsWith('local:') ? 'local' : (String(modelId).startsWith('hf:') ? 'huggingface' : 'gemini'));
       smartMatchMeta = {
-        model: data?.model || 'gemini-embedding-2',
+        provider: inferredProvider,
+        model: modelId,
         totalCompared: Number(data?.totalCompared) || matches.length,
-        cachedCount: Number(data?.cachedCount) || 0
+        cachedCount: Number(data?.cachedCount) || 0,
+        latencyMs: Number(data?.latencyMs) || 0,
+        fallbackUsed: Boolean(data?.fallbackUsed),
+        creditsUsed: inferredProvider === 'local' ? 0 : null
       };
+      const engineLabel = inferredProvider === 'local'
+        ? 'Local AI · 0 Credits'
+        : (inferredProvider === 'huggingface' ? 'Hugging Face' : 'Gemini');
       leadsPage = 1;
       dialog.close();
       renderLeads();
-      report(`Ranked ${matches.length} lead${matches.length === 1 ? '' : 's'} using ${smartMatchMeta.model} (${smartMatchMeta.totalCompared} compared).`);
+      report(`Ranked ${matches.length} lead${matches.length === 1 ? '' : 's'} with ${engineLabel}${smartMatchMeta.latencyMs ? ` in ${smartMatchMeta.latencyMs}ms` : ''} (${smartMatchMeta.totalCompared} compared).`);
     } catch (err) {
       errBox.textContent = err.message || 'Smart Match failed.';
       errBox.hidden = false;
@@ -9871,10 +9880,21 @@ function renderLeads() {
     } else if (smartMatchScoresById.size > 0) {
       const metaBar = create('div', '', 'table-meta-bar smart-match-bar');
       const label = create('div', '', 'smart-match-summary-text');
+      const engineProvider = smartMatchMeta?.provider || (String(smartMatchMeta?.model || '').startsWith('local:') ? 'local' : (String(smartMatchMeta?.model || '').startsWith('hf:') ? 'huggingface' : 'gemini'));
+      const engineText = engineProvider === 'local'
+        ? 'Local AI · 0 Credits'
+        : (engineProvider === 'huggingface' ? 'Hugging Face' : 'Gemini');
+      const detailParts = [`“${smartMatchQueryLabel}”`, `${filtered.length} ranked match${filtered.length === 1 ? '' : 'es'}`];
+      if (smartMatchMeta?.latencyMs) detailParts.push(`${smartMatchMeta.latencyMs}ms`);
+      if (smartMatchMeta?.cachedCount > 0) detailParts.push(`${smartMatchMeta.cachedCount} cached`);
       label.append(
         create('span', 'Smart Match', 'pill smart-match-badge'),
-        create('span', `“${smartMatchQueryLabel}” · ${filtered.length} ranked match${filtered.length === 1 ? '' : 'es'}`)
+        create('span', engineText, engineProvider === 'local' ? 'pill' : 'pill neutral'),
+        create('span', detailParts.join(' · '))
       );
+      if (smartMatchMeta?.fallbackUsed) {
+        label.append(create('span', 'Fallback used', 'pill warn'));
+      }
       const metaActs = create('div', '', 'actions');
       metaActs.append(
         btnWithIcon('sparkles', 'Refine Match', () => openSmartMatchModal(), 'btn-soft', 14),
@@ -9972,9 +9992,10 @@ function renderLeads() {
     // Column 2: Compact signal chips (Match %, Score, Status, Rank, Performance, Platform, Verification)
     const signalCol = create('div', '', 'lead-row-signals');
     if (matchInfo) {
-      const matchTone = matchInfo.scorePct >= 75 ? 'pill smart-match-badge strong' : 'pill smart-match-badge';
+      const confLabel = matchInfo.scorePct >= 70 ? 'Strong match' : (matchInfo.scorePct >= 45 ? 'Good match' : 'Related');
+      const matchTone = matchInfo.scorePct >= 70 ? 'pill smart-match-badge strong' : 'pill smart-match-badge';
       const matchPill = create('span', '', matchTone);
-      matchPill.append(iconEl('sparkles', 11), document.createTextNode(`${matchInfo.scorePct}% Match`));
+      matchPill.append(iconEl('sparkles', 11), document.createTextNode(`${matchInfo.scorePct}% · ${confLabel}`));
       signalCol.append(matchPill);
     }
 

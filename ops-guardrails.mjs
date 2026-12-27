@@ -52,7 +52,12 @@ export const DEFAULT_TELEGRAM_CONFIG = Object.freeze({
   chatId: '',
   extraChatIds: [],
   webhookSecret: '',
+  webhookUrlOverride: '',
   errorAlertsEnabled: true,
+  paymentAlertsEnabled: true,
+  signupAlertsEnabled: true,
+  outageAlertsEnabled: true,
+  anomalyAlertsEnabled: true,
   minErrorSeverity: 'error',
   errorCooldownSec: 60,
   summaryAlertsEnabled: true,
@@ -62,9 +67,25 @@ export const DEFAULT_TELEGRAM_CONFIG = Object.freeze({
   lastSummarySentAt: null,
   lastReportSentAt: null,
   lastErrorSentAt: null,
+  lastPaymentSentAt: null,
+  lastSignupSentAt: null,
+  lastOutageSentAt: null,
+  lastAnomalySentAt: null,
   lastDeliveryOk: null,
   lastDeliveryAt: null,
   lastDeliveryError: ''
+});
+
+export const ALLOWED_EMBEDDING_PROVIDERS = Object.freeze(['local', 'gemini', 'huggingface', 'auto']);
+export const ALLOWED_CHAT_PROVIDERS = Object.freeze(['gemini', 'huggingface', 'auto']);
+
+export const DEFAULT_AI_ROUTING = Object.freeze({
+  embeddingProvider: 'local',
+  chatProvider: 'gemini',
+  localEmbeddingModel: 'Xenova/all-MiniLM-L6-v2',
+  hfChatModel: '',
+  hfFastModel: '',
+  fallbackToGemini: true
 });
 
 export function createDefaultOpsState() {
@@ -74,6 +95,7 @@ export function createDefaultOpsState() {
       aiSpendingCap: { ...DEFAULT_AI_SPENDING_CAP },
       unusualUsage: { ...DEFAULT_UNUSUAL_USAGE, allowlist: [] },
       autoRestart: { ...DEFAULT_AUTO_RESTART },
+      aiRouting: { ...DEFAULT_AI_ROUTING },
       telegram: { ...DEFAULT_TELEGRAM_CONFIG, extraChatIds: [] }
     },
     weeklyRollups: {},
@@ -156,6 +178,23 @@ export function normalizeOpsState(adminState) {
     autoResetCircuitOnProbe: cfg.autoRestart?.autoResetCircuitOnProbe !== false
   };
 
+  const rt = cfg.aiRouting && typeof cfg.aiRouting === 'object' ? cfg.aiRouting : {};
+  const embProv = String(rt.embeddingProvider || '').trim().toLowerCase();
+  const chatProv = String(rt.chatProvider || '').trim().toLowerCase();
+  const cleanModelId = (val, fallback = '') => {
+    const raw = String(val ?? '').trim();
+    if (!raw) return fallback;
+    return raw.replace(/[\r\n\t<>`"]/g, '').slice(0, 120);
+  };
+  cfg.aiRouting = {
+    embeddingProvider: ALLOWED_EMBEDDING_PROVIDERS.includes(embProv) ? embProv : DEFAULT_AI_ROUTING.embeddingProvider,
+    chatProvider: ALLOWED_CHAT_PROVIDERS.includes(chatProv) ? chatProv : DEFAULT_AI_ROUTING.chatProvider,
+    localEmbeddingModel: cleanModelId(rt.localEmbeddingModel, DEFAULT_AI_ROUTING.localEmbeddingModel),
+    hfChatModel: cleanModelId(rt.hfChatModel, ''),
+    hfFastModel: cleanModelId(rt.hfFastModel, ''),
+    fallbackToGemini: rt.fallbackToGemini !== undefined ? Boolean(rt.fallbackToGemini) : DEFAULT_AI_ROUTING.fallbackToGemini
+  };
+
   const tg = cfg.telegram && typeof cfg.telegram === 'object' ? cfg.telegram : {};
   cfg.telegram = {
     enabled: tg.enabled !== undefined ? Boolean(tg.enabled) : Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim() && process.env.TELEGRAM_CHAT_ID?.trim()),
@@ -165,7 +204,12 @@ export function normalizeOpsState(adminState) {
       ? [...new Set(tg.extraChatIds.map(x => String(x || '').trim()).filter(Boolean))].slice(0, 10)
       : [],
     webhookSecret: String(tg.webhookSecret || '').trim().slice(0, 128),
+    webhookUrlOverride: String(tg.webhookUrlOverride || '').trim().slice(0, 300),
     errorAlertsEnabled: tg.errorAlertsEnabled !== false,
+    paymentAlertsEnabled: tg.paymentAlertsEnabled !== false,
+    signupAlertsEnabled: tg.signupAlertsEnabled !== false,
+    outageAlertsEnabled: tg.outageAlertsEnabled !== false,
+    anomalyAlertsEnabled: tg.anomalyAlertsEnabled !== false,
     minErrorSeverity: ['critical', 'error', 'warn'].includes(tg.minErrorSeverity) ? tg.minErrorSeverity : 'error',
     errorCooldownSec: clampNum(tg.errorCooldownSec, DEFAULT_TELEGRAM_CONFIG.errorCooldownSec, 10, 3600),
     summaryAlertsEnabled: tg.summaryAlertsEnabled !== false,
@@ -175,6 +219,10 @@ export function normalizeOpsState(adminState) {
     lastSummarySentAt: tg.lastSummarySentAt || null,
     lastReportSentAt: tg.lastReportSentAt || null,
     lastErrorSentAt: tg.lastErrorSentAt || null,
+    lastPaymentSentAt: tg.lastPaymentSentAt || null,
+    lastSignupSentAt: tg.lastSignupSentAt || null,
+    lastOutageSentAt: tg.lastOutageSentAt || null,
+    lastAnomalySentAt: tg.lastAnomalySentAt || null,
     lastDeliveryOk: tg.lastDeliveryOk ?? null,
     lastDeliveryAt: tg.lastDeliveryAt || null,
     lastDeliveryError: String(tg.lastDeliveryError || '').slice(0, 240)
@@ -749,6 +797,70 @@ export function formatTelegramErrorAlert(ev = {}) {
   ].join('\n');
 }
 
+export function formatTelegramPaymentAlert(tx = {}) {
+  const provider = String(tx.provider || 'Paystack').slice(0, 40);
+  const eventName = String(tx.event || tx.kind || 'charge.success').slice(0, 80);
+  const tier = String(tx.tier || 'paid').toUpperCase();
+  const cycle = String(tx.billingCycle || 'monthly');
+  const amtUsd = Number(tx.amountUsd || 0).toFixed(2);
+  const email = String(tx.email || 'Unknown customer').slice(0, 120);
+  const ref = String(tx.reference || 'n/a').slice(0, 120);
+  const isRefund = String(tx.kind || '').toLowerCase() === 'refund' || /refund/i.test(eventName);
+  const when = new Date(tx.time || Date.now()).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+  return [
+    `${isRefund ? '↩️' : '💰'} Job Hunta Payment Webhook [${provider}]`,
+    `Event: ${eventName}`,
+    `Amount: $${amtUsd} (${String(tx.currency || 'USD').toUpperCase()}) · Plan: ${tier} (${cycle})`,
+    `Customer: ${email}`,
+    `Reference: ${ref}`,
+    `Time: ${when}`
+  ].join('\n');
+}
+
+export function formatTelegramSignupAlert(user = {}) {
+  const name = String(user.name || 'New User').slice(0, 100);
+  const email = String(user.email || 'unknown').slice(0, 120);
+  const tier = String(user.tier || 'basic').toUpperCase();
+  const when = new Date(user.created_at || user.time || Date.now()).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+  return [
+    `👤 Job Hunta New User Registration`,
+    `Name: ${name}`,
+    `Email: ${email}`,
+    `Plan: ${tier}`,
+    `Time: ${when}`
+  ].join('\n');
+}
+
+export function formatTelegramOutageAlert(info = {}) {
+  const svc = String(info.service || 'AI Worker').slice(0, 60);
+  const st = String(info.status || 'outage').toUpperCase();
+  const detail = String(info.detail || 'Service health check failed').slice(0, 320);
+  const latency = info.latencyMs !== null && info.latencyMs !== undefined ? `${info.latencyMs}ms` : 'n/a';
+  const when = new Date(info.checkedAt || info.time || Date.now()).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+  return [
+    `🔴 Job Hunta Service Outage [${svc}]`,
+    `Status: ${st} (Latency: ${latency})`,
+    `Detail: ${detail}`,
+    `Time: ${when}`
+  ].join('\n');
+}
+
+export function formatTelegramAnomalyAlert(incident = {}) {
+  const cat = String(incident.category || 'usage_spike').toUpperCase();
+  const actor = String(incident.userEmail || incident.ip || incident.actorKey || 'unknown').slice(0, 120);
+  const reason = String(incident.reason || 'Unusual activity detected').slice(0, 280);
+  const route = String(incident.route || 'n/a').slice(0, 120);
+  const when = new Date(incident.time || Date.now()).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+  return [
+    `🛡️ Job Hunta Security Anomaly [${cat}]`,
+    `Actor: ${actor}`,
+    `Reason: ${reason}`,
+    `Route: ${route}`,
+    `Action: Auto-throttled`,
+    `Time: ${when}`
+  ].join('\n');
+}
+
 export function formatTelegramSummaryAlert(overview = {}, label = 'Scheduled Summary') {
   const k = overview.kpis || {};
   const ai = overview.aiSpending || {};
@@ -833,6 +945,139 @@ export function verifyTelegramWebhookSecret(headerSecret = '', expectedSecret = 
   const a = Buffer.from(cleanProvided);
   const b = Buffer.from(cleanExpected);
   return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export async function verifyTelegramBot({ botToken = '', fetchFn = fetch } = {}) {
+  const token = String(botToken || '').trim();
+  if (!token) return { ok: false, error: 'Telegram Bot Token is not configured.' };
+  try {
+    const res = await fetchFn(`https://api.telegram.org/bot${encodeURIComponent(token)}/getMe`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(8000)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      return { ok: false, error: String(data?.description || `Telegram API returned HTTP ${res.status}`) };
+    }
+    const r = data.result || {};
+    return {
+      ok: true,
+      botId: r.id || null,
+      username: r.username || '',
+      firstName: r.first_name || '',
+      canJoinGroups: Boolean(r.can_join_groups)
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || 'Unable to reach Telegram API.') };
+  }
+}
+
+export async function setTelegramWebhook({
+  botToken = '',
+  webhookUrl = '',
+  secretToken = '',
+  fetchFn = fetch
+} = {}) {
+  const token = String(botToken || '').trim();
+  const cleanUrl = String(webhookUrl || '').trim();
+  if (!token) return { ok: false, error: 'Telegram Bot Token is not configured.' };
+  let parsed;
+  try {
+    parsed = new URL(cleanUrl);
+  } catch {
+    return { ok: false, error: 'Enter a valid HTTPS webhook URL.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Telegram requires an HTTPS webhook URL (https://...).' };
+  }
+  const payload = {
+    url: parsed.href,
+    allowed_updates: ['message']
+  };
+  const cleanSecret = String(secretToken || '').trim();
+  if (cleanSecret) payload.secret_token = cleanSecret;
+  try {
+    const res = await fetchFn(`https://api.telegram.org/bot${encodeURIComponent(token)}/setWebhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10000)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      return { ok: false, error: String(data?.description || `Telegram API returned HTTP ${res.status}`) };
+    }
+    return { ok: true, url: parsed.href, description: String(data?.description || 'Webhook was set') };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || 'Failed to register Telegram webhook.') };
+  }
+}
+
+export async function getTelegramWebhookInfo({ botToken = '', fetchFn = fetch } = {}) {
+  const token = String(botToken || '').trim();
+  if (!token) return { ok: false, error: 'Telegram Bot Token is not configured.' };
+  try {
+    const res = await fetchFn(`https://api.telegram.org/bot${encodeURIComponent(token)}/getWebhookInfo`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(8000)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      return { ok: false, error: String(data?.description || `Telegram API returned HTTP ${res.status}`) };
+    }
+    const r = data.result || {};
+    return {
+      ok: true,
+      url: String(r.url || ''),
+      pendingUpdateCount: Number(r.pending_update_count) || 0,
+      lastErrorMessage: String(r.last_error_message || ''),
+      lastErrorDate: r.last_error_date ? new Date(Number(r.last_error_date) * 1000).toISOString() : null,
+      maxConnections: Number(r.max_connections) || 40
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || 'Unable to fetch Telegram webhook info.') };
+  }
+}
+
+export async function deleteTelegramWebhook({ botToken = '', fetchFn = fetch } = {}) {
+  const token = String(botToken || '').trim();
+  if (!token) return { ok: false, error: 'Telegram Bot Token is not configured.' };
+  try {
+    const res = await fetchFn(`https://api.telegram.org/bot${encodeURIComponent(token)}/deleteWebhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ drop_pending_updates: false }),
+      signal: AbortSignal.timeout(8000)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      return { ok: false, error: String(data?.description || `Telegram API returned HTTP ${res.status}`) };
+    }
+    return { ok: true, description: String(data?.description || 'Webhook was deleted') };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || 'Failed to delete Telegram webhook.') };
+  }
+}
+
+export function isTelegramDigestDue(tgConfig = {}, kind = 'summary', nowMs = Date.now()) {
+  if (!tgConfig?.enabled || !tgConfig?.ready) return false;
+  if (kind === 'summary') {
+    if (!tgConfig.summaryAlertsEnabled) return false;
+    const intervalMs = tgConfig.summaryInterval === 'hourly'
+      ? 3_600_000
+      : (tgConfig.summaryInterval === 'weekly' ? 7 * 86_400_000 : 86_400_000);
+    const lastMs = tgConfig.lastSummarySentAt ? Date.parse(tgConfig.lastSummarySentAt) : 0;
+    return !lastMs || (nowMs - lastMs) >= intervalMs;
+  }
+  if (kind === 'report') {
+    if (!tgConfig.reportsEnabled) return false;
+    const cadenceMs = tgConfig.reportCadence === 'monthly'
+      ? 30 * 86_400_000
+      : (tgConfig.reportCadence === 'yearly' ? 365 * 86_400_000 : 7 * 86_400_000);
+    const lastMs = tgConfig.lastReportSentAt ? Date.parse(tgConfig.lastReportSentAt) : 0;
+    return !lastMs || (nowMs - lastMs) >= cadenceMs;
+  }
+  return false;
 }
 
 export function buildTelegramCommandReply(commandText = '', overview = {}) {
