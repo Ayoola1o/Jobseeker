@@ -34,6 +34,12 @@ let eventQuery = '';
 let eventSeverityFilter = 'all';
 let eventSourceFilter = 'all';
 let eventStatusFilter = 'open';
+let statusWindow = '7d';
+let liveStatusData = null;
+let statusLoading = false;
+let statusError = '';
+let statusLogFilter = 'all';
+let statusSeverityFilters = { info: true, warning: true, error: true, critical: true };
 
 function el(tag, text = '', className = '') {
   const node = document.createElement(tag);
@@ -136,6 +142,30 @@ async function loadOverview(showSpinnerToast = false) {
       const dot = el('i', '', 'dot');
       dbPill.replaceChildren(dot, document.createTextNode(` ${label} · ${syncTime}`));
     }
+    const navStatusBadge = $('#nav-status-badge');
+    if (navStatusBadge) {
+      const pyH = overviewData.pythonWorkerHealth || {};
+      const gmH = overviewData.geminiApiHealth || {};
+      const hfH = overviewData.huggingfaceHealth || {};
+      const aiPaused = Boolean(overviewData.aiSpending?.paused);
+      const anyOutage = (pyH.configured && pyH.status === 'outage') || (hfH.configured && hfH.status === 'outage') || gmH.status === 'outage';
+      const anyWarn = aiPaused || gmH.status === 'degraded' || (pyH.configured && pyH.status !== 'operational') || (hfH.configured && hfH.status !== 'operational');
+      navStatusBadge.textContent = anyOutage ? 'Down' : (anyWarn ? 'Warn' : 'Live');
+      navStatusBadge.classList.remove('ok', 'warn', 'danger');
+      navStatusBadge.classList.add(anyOutage ? 'danger' : (anyWarn ? 'warn' : 'ok'));
+    }
+    const navAiBadge = $('#nav-ai-models-badge');
+    if (navAiBadge) {
+      const hfH = overviewData.huggingfaceHealth || {};
+      const pyH = overviewData.pythonWorkerHealth || {};
+      const hfBad = hfH.configured && hfH.status === 'outage';
+      const hfWarn = hfH.configured && hfH.status === 'degraded';
+      const pyBad = pyH.configured && (pyH.status === 'outage' || pyH.status === 'degraded');
+      const activeHfCount = Array.isArray(hfH.models) ? hfH.models.filter(m => m.configured).length : 0;
+      navAiBadge.textContent = hfBad ? 'Issue' : (hfWarn || pyBad ? 'Warn' : (activeHfCount > 0 ? `${activeHfCount} HF` : 'Gemini'));
+      navAiBadge.classList.remove('ok', 'warn', 'danger');
+      navAiBadge.classList.add(hfBad ? 'danger' : (hfWarn || pyBad ? 'warn' : 'ok'));
+    }
     renderCurrentPage();
     if (activeDrawerUserId) {
       const updatedUser = (overviewData.users || []).find(u => u.id === activeDrawerUserId);
@@ -205,7 +235,7 @@ $('#admin-logout-btn').onclick = async () => {
 };
 
 /* ---------------- NAVIGATION & TOPBAR ---------------- */
-const VALID_PAGES = ['overview', 'users', 'subscriptions', 'monetization', 'plans', 'telemetry', 'broadcast', 'events', 'system'];
+const VALID_PAGES = ['overview', 'users', 'subscriptions', 'monetization', 'plans', 'telemetry', 'broadcast', 'events', 'system', 'ai-models', 'status'];
 
 function syncRoute() {
   document.body.classList.remove('nav-open');
@@ -404,8 +434,8 @@ function exportErrorEventsCsv(events = []) {
 function exportApiLogsCsv(logs = []) {
   downloadCsv(
     `jobhunta-api-logs-${new Date().toISOString().slice(0, 10)}.csv`,
-    ['Time', 'Service', 'Endpoint', 'Method', 'Status', 'LatencyMs', 'Tokens', 'Source', 'Message'],
-    logs.map(l => [l.time, l.service, l.endpoint, l.method, l.status, l.latencyMs, l.tokens, l.source, l.message || ''])
+    ['Time', 'Severity', 'Service', 'Endpoint', 'Method', 'Status', 'LatencyMs', 'Tokens', 'Source', 'Message'],
+    logs.map(l => [l.time, l.severity || 'info', l.service, l.endpoint, l.method, l.status, l.latencyMs, l.tokens, l.source, l.message || ''])
   );
 }
 
@@ -3444,6 +3474,1075 @@ function renderCurrentPage() {
     if (quotaBanner) sysNodes.push(quotaBanner);
     sysNodes.push(kpis, envCard, quotaCard, apiLogsCard, g, logCard);
     main.replaceChildren(...sysNodes);
+    return;
+  }
+
+  if (activePage === 'status') {
+    const head = el('div', '', 'page-head');
+    const hLeft = el('div');
+    hLeft.append(
+      el('h1', 'System Status & Ops Guardrails'),
+      el('p', 'Python research worker diagnostics, Gemini API health, live logs, AI spending caps, auto-healing, and Telegram phone alerting.')
+    );
+    const hActs = el('div', '', 'actions');
+    const loadStatus = async (runProbes = false) => {
+      if (statusLoading) return;
+      statusLoading = true;
+      statusError = '';
+      try {
+        if (runProbes) toast('Running live health probes across Python worker, Gemini & database…');
+        const st = await api(`/api/admin/status?window=${encodeURIComponent(statusWindow)}&probes=${runProbes}`);
+        liveStatusData = st;
+        if (st?.overallStatus) {
+          const badge = $('#nav-status-badge');
+          if (badge) {
+            badge.textContent = st.overallStatus === 'disruption' ? 'Down' : st.overallStatus === 'degraded' ? 'Warn' : 'Live';
+            badge.classList.remove('ok', 'warn', 'danger');
+            badge.classList.add(st.overallStatus === 'disruption' ? 'danger' : st.overallStatus === 'degraded' ? 'warn' : 'ok');
+          }
+        }
+        if (runProbes) toast('Health probes completed.');
+      } catch (err) {
+        statusError = err.message || 'Unable to load live system status.';
+        toast(statusError, true);
+      } finally {
+        statusLoading = false;
+        renderCurrentPage();
+      }
+    };
+    if (!liveStatusData && !statusLoading && !statusError) {
+      loadStatus(false);
+    }
+    hActs.append(
+      btn(statusLoading ? 'Probing…' : 'Run Health Probes', () => loadStatus(true), 'btn-primary', 'zap'),
+      btn('Refresh Status', () => loadStatus(false), 'btn-secondary', 'refresh')
+    );
+    head.append(hLeft, hActs);
+
+    const st = liveStatusData || {
+      overallStatus: overviewData?.pythonWorkerHealth?.status === 'outage' ? 'disruption' : 'operational',
+      components: [],
+      pythonWorker: {
+        configured: Boolean(overviewData?.pythonWorkerHealth?.configured),
+        tokenConfigured: false,
+        urlOrigin: overviewData?.pythonWorkerHealth?.urlOrigin || '',
+        httpsOk: Boolean(overviewData?.pythonWorkerHealth?.httpsOk),
+        status: overviewData?.pythonWorkerHealth?.status || 'offline',
+        latencyMs: overviewData?.pythonWorkerHealth?.latencyMs ?? null,
+        detail: overviewData?.pythonWorkerHealth?.detail || 'Loading Python worker telemetry…',
+        checkedAt: overviewData?.pythonWorkerHealth?.checkedAt || null,
+        stats: { totalCalls: 0, researchCalls: 0, okCalls: 0, failedCalls: 0, calls24h: 0, avgLatencyMs: null, errorRatePct: 0 },
+        recentLogs: [],
+        recentErrors: []
+      },
+      geminiApiHealth: overviewData?.geminiApiHealth || {},
+      aiSpending: overviewData?.aiSpending || { state: 'healthy', maxPct: 0, daily: {}, weekly: {}, monthly: {} },
+      workers: { workerStatus: {}, activeRuns: [], stuckTasksCount: 0 },
+      rateLimits: { config: {}, blockedTotal: 0, blockedByBucket: {}, activeThrottlesCount: 0 },
+      autoRestart: { config: {}, meta: {}, memoryRssMb: 0, heapUsedMb: 0, uptimeSeconds: 0 },
+      telegram: overviewData?.opsConfig?.telegram || { enabled: false, ready: false },
+      timeframe: { series: [], totals: {}, apiLogs: [], errorLogs: [] },
+      incidents: []
+    };
+
+    const overallPill = el('div', '', `status-banner-card ${st.overallStatus === 'disruption' ? 'danger' : st.overallStatus === 'degraded' ? 'warn' : 'ok'}`);
+    const ovLeft = el('div');
+    ovLeft.append(
+      el('strong', st.overallStatus === 'disruption' ? '⚠️ System Disruption Detected' : st.overallStatus === 'degraded' ? '⚡ System Performance Degraded' : '🟢 All Systems Operational'),
+      el('small', `${statusLoading ? 'Refreshing live telemetry… · ' : ''}Last checked at ${new Date(st.checkedAt || Date.now()).toLocaleTimeString()} · Uptime ${Math.floor((st.autoRestart?.uptimeSeconds || 0) / 60)}m · RSS ${st.autoRestart?.memoryRssMb || 0} MB`)
+    );
+    const selfHealBtn = btn('Run Self-Healing Probe', async () => {
+      try {
+        const res = await api('/api/admin/self-heal', { reason: 'manual_status_probe', forceResetCircuit: true, window: statusWindow });
+        liveStatusData = res.status;
+        statusError = '';
+        renderCurrentPage();
+        toast(`Self-healing probe complete. Recovered ${res.heal?.recoveredTasks || 0} stuck task(s).`);
+      } catch (err) { toast(err.message, true); }
+    }, 'btn-soft btn-sm', 'refresh');
+    overallPill.append(ovLeft, selfHealBtn);
+
+    const statusNodes = [head, overallPill];
+    if (statusError) {
+      const errBanner = el('div', '', 'status-banner-card danger');
+      const errCopy = el('div');
+      errCopy.append(el('strong', 'Status endpoint error'), el('small', statusError));
+      errBanner.append(errCopy, btn('Retry', () => loadStatus(false), 'btn-secondary btn-sm', 'refresh'));
+      statusNodes.push(errBanner);
+    }
+
+    // Dedicated Python Research Service & Diagnostics Card (moved from sidebar footer)
+    const py = st.pythonWorker || {};
+    const pyStats = py.stats || {};
+    const gm = st.geminiApiHealth || overviewData?.geminiApiHealth || {};
+    const pyCard = el('section', '', 'card stack python-service-card');
+    const pyHead = el('div', '', 'card-head');
+    const pyTitleWrap = el('div');
+    pyTitleWrap.append(
+      el('h2', 'Python Research Service & Gemini Engine'),
+      el('p', 'Live status, latency, request totals, error rates, and configuration checks for the Python research worker (/healthz & /v1/research) and Gemini AI.', 'card-sub')
+    );
+    const pyActs = el('div', '', 'actions');
+    const probePyBtn = btn('Probe Python Worker', async () => {
+      probePyBtn.disabled = true;
+      try {
+        const res = await api('/api/admin/self-heal', { action: 'probe_python', window: statusWindow });
+        liveStatusData = res.status;
+        statusError = '';
+        toast(`Python probe: ${res.probe?.detail || res.probe?.status || 'done'}`);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        probePyBtn.disabled = false;
+        renderCurrentPage();
+      }
+    }, 'btn-primary btn-sm', 'zap');
+    const viewPyLogsBtn = btn('Filter Python Logs', () => {
+      statusLogFilter = 'python_worker';
+      renderCurrentPage();
+      document.getElementById('status-live-logs-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 'btn-secondary btn-sm', 'fileText');
+    pyActs.append(probePyBtn, viewPyLogsBtn);
+    pyHead.append(pyTitleWrap, pyActs);
+
+    const pyKpis = el('div', '', 'kpi-grid-4');
+    const pyStatusCls = py.status === 'operational' ? '' : (py.status === 'outage' ? 'red' : 'amber');
+    pyKpis.append(
+      makeKpiCard('Python Worker', String(py.status || 'offline').toUpperCase(), py.latencyMs !== null && py.latencyMs !== undefined ? `${py.latencyMs}ms probe` : (py.configured ? 'No latency sample' : 'Not configured'), 'zap', pyStatusCls),
+      makeKpiCard('Research Calls', String(pyStats.totalCalls || 0), `${pyStats.calls24h || 0} in last 24h · ${pyStats.researchCalls || 0} /v1/research`, 'search', 'blue'),
+      makeKpiCard('Worker Error Rate', `${pyStats.errorRatePct || 0}%`, `${pyStats.failedCalls || 0} failed · ${pyStats.avgLatencyMs !== null && pyStats.avgLatencyMs !== undefined ? `${pyStats.avgLatencyMs}ms avg` : 'no avg'}`, 'alertTriangle', (pyStats.errorRatePct || 0) > 10 ? 'amber' : ''),
+      makeKpiCard('Gemini API', String(gm.status || (st.aiSpending?.paused ? 'paused' : 'ready')).toUpperCase(), gm.latencyMs !== null && gm.latencyMs !== undefined ? `${gm.latencyMs}ms · ${gm.detail || ''}` : (gm.detail || 'Ready'), 'sparkles', 'purple')
+    );
+
+    const pyMeta = el('div', '', 'python-meta-strip');
+    const addMeta = (label, val) => {
+      const sp = el('span');
+      sp.append(document.createTextNode(`${label}: `), el('strong', val));
+      pyMeta.append(sp);
+    };
+    addMeta('Service Origin', py.urlOrigin || 'Not set (PYTHON_WORKER_URL)');
+    addMeta('Auth Token', py.tokenConfigured ? 'Configured' : 'Missing (PYTHON_WORKER_TOKEN)');
+    addMeta('Transport', py.configured ? (py.httpsOk ? 'HTTPS / Local Verified' : 'HTTPS Required') : 'N/A');
+    addMeta('Health Detail', py.detail || '—');
+    addMeta('Last Checked', py.checkedAt ? new Date(py.checkedAt).toLocaleTimeString() : 'Never');
+
+    pyCard.append(pyHead, pyKpis, pyMeta);
+    if (Array.isArray(py.recentErrors) && py.recentErrors.length) {
+      const pyErrBox = el('div', '', 'python-errors-box');
+      pyErrBox.append(el('h3', `Recent Python Worker Errors (${py.recentErrors.length})`));
+      for (const ev of py.recentErrors.slice(0, 5)) {
+        const er = el('div', '', 'feed-row is-error');
+        const mainCol = el('div', '', 'log-line-main');
+        const titleLine = el('span', '', 'log-line-title');
+        titleLine.append(el('span', String(ev.severity || 'error'), 'status-log-tag error'), document.createTextNode(ev.message || 'Worker error'));
+        mainCol.append(titleLine, el('span', `${ev.route || '/v1/research'}${ev.status ? ` · HTTP ${ev.status}` : ''} · ×${ev.count || 1}`, 'log-line-meta'));
+        er.append(mainCol, el('small', new Date(ev.lastSeenAt || ev.time || Date.now()).toLocaleTimeString()));
+        pyErrBox.append(er);
+      }
+      pyCard.append(pyErrBox);
+    }
+
+    // Dedicated Hugging Face AI (Embeddings & Multi-Model Router) Service & Usage Card
+    const hf = st.huggingface || {
+      configured: Boolean(overviewData?.huggingfaceHealth?.configured),
+      tokenConfigured: Boolean(overviewData?.huggingfaceHealth?.tokenConfigured),
+      model: overviewData?.huggingfaceHealth?.model || '',
+      embeddingModel: overviewData?.huggingfaceHealth?.embeddingModel || '',
+      chatModel: overviewData?.huggingfaceHealth?.chatModel || '',
+      fastModel: overviewData?.huggingfaceHealth?.fastModel || '',
+      fallbackToGemini: overviewData?.huggingfaceHealth?.fallbackToGemini !== false,
+      models: Array.isArray(overviewData?.huggingfaceHealth?.models) ? overviewData.huggingfaceHealth.models : [],
+      status: overviewData?.huggingfaceHealth?.status || 'offline',
+      latencyMs: overviewData?.huggingfaceHealth?.latencyMs ?? null,
+      detail: overviewData?.huggingfaceHealth?.detail || 'Loading Hugging Face telemetry…',
+      checkedAt: overviewData?.huggingfaceHealth?.checkedAt || null,
+      stats: { totalCalls: 0, embeddingCalls: 0, chatCalls: 0, okCalls: 0, failedCalls: 0, calls24h: 0, totalTokens: 0, avgLatencyMs: null, errorRatePct: 0 },
+      recentLogs: [],
+      recentErrors: []
+    };
+    const hfStats = hf.stats || {};
+    const hfCard = el('section', '', 'card stack hf-service-card');
+    const hfHead = el('div', '', 'card-head');
+    const hfTitleWrap = el('div');
+    hfTitleWrap.append(
+      el('h2', 'Hugging Face AI (Semantic Embeddings) & Multi-Model Router'),
+      el('p', 'Live usage, token totals, latency, error rate, and probe diagnostics across /v1/embeddings and /v1/chat/completions with automatic Gemini fallback.', 'card-sub')
+    );
+    const hfActs = el('div', '', 'actions');
+    const probeHfBtn = btn('Probe Hugging Face', async () => {
+      probeHfBtn.disabled = true;
+      try {
+        const res = await api('/api/admin/self-heal', { action: 'probe_huggingface', window: statusWindow });
+        liveStatusData = res.status;
+        statusError = '';
+        toast(`Hugging Face probe: ${res.probe?.detail || res.probe?.status || 'done'}`);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        probeHfBtn.disabled = false;
+        renderCurrentPage();
+      }
+    }, 'btn-primary btn-sm', 'zap');
+    const viewHfLogsBtn = btn('Filter HF Logs', () => {
+      statusLogFilter = 'huggingface';
+      renderCurrentPage();
+      document.getElementById('status-live-logs-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 'btn-secondary btn-sm', 'fileText');
+    hfActs.append(probeHfBtn, viewHfLogsBtn);
+    hfHead.append(hfTitleWrap, hfActs);
+
+    const hfKpis = el('div', '', 'kpi-grid-4');
+    const hfStatusCls = hf.status === 'operational' ? '' : (hf.status === 'outage' ? 'red' : 'amber');
+    hfKpis.append(
+      makeKpiCard('Hugging Face', String(hf.status || 'offline').toUpperCase(), hf.latencyMs !== null && hf.latencyMs !== undefined ? `${hf.latencyMs}ms avg probe` : (hf.configured ? 'Configured' : 'Not configured'), 'sparkles', hfStatusCls),
+      makeKpiCard('Total HF Calls', String(hfStats.totalCalls || 0), `${hfStats.embeddingCalls || 0} embed · ${hfStats.chatCalls || 0} chat · ${hfStats.calls24h || 0} (24h)`, 'search', 'blue'),
+      makeKpiCard('HF Tokens Used', (hfStats.totalTokens || 0).toLocaleString(), hfStats.avgLatencyMs !== null && hfStats.avgLatencyMs !== undefined ? `${hfStats.avgLatencyMs}ms avg latency` : 'No latency sample yet', 'database', 'purple'),
+      makeKpiCard('HF Error Rate', `${hfStats.errorRatePct || 0}%`, `${hfStats.failedCalls || 0} failed request(s)`, 'alertTriangle', (hfStats.errorRatePct || 0) > 10 ? 'amber' : '')
+    );
+
+    const hfMeta = el('div', '', 'python-meta-strip');
+    const addHfMeta = (label, val) => {
+      const sp = el('span');
+      sp.append(document.createTextNode(`${label}: `), el('strong', val));
+      hfMeta.append(sp);
+    };
+    addHfMeta('Token', hf.tokenConfigured ? 'Configured' : 'Missing (HF_TOKEN)');
+    addHfMeta('Fallback to Gemini', hf.fallbackToGemini === false ? 'Off' : 'On');
+    addHfMeta('Router Base', 'https://router.huggingface.co/v1');
+    addHfMeta('Health Detail', hf.detail || '—');
+    addHfMeta('Last Checked', hf.checkedAt ? new Date(hf.checkedAt).toLocaleTimeString() : 'Never');
+
+    const hfModelsWrap = el('div', '', 'hf-models-grid');
+    const hfModelsList = Array.isArray(hf.models) && hf.models.length
+      ? hf.models
+      : [
+          { role: 'embeddings', label: 'Smart Match Embeddings', envVar: 'HF_EMBEDDING_MODEL', endpoint: '/v1/embeddings', model: hf.embeddingModel || hf.model || '', status: (hf.tokenConfigured && (hf.embeddingModel || hf.model)) ? 'configured' : 'fallback' },
+          { role: 'chat', label: 'Agent Studio & Research Drafting', envVar: 'HF_CHAT_MODEL', endpoint: '/v1/chat/completions', model: hf.chatModel || '', status: (hf.tokenConfigured && hf.chatModel) ? 'configured' : 'fallback' },
+          { role: 'fast', label: 'Inbox Copilot & Intent Triage', envVar: 'HF_FAST_MODEL', endpoint: '/v1/chat/completions', model: hf.fastModel || '', status: (hf.tokenConfigured && hf.fastModel) ? 'configured' : 'fallback' }
+        ];
+    for (const m of hfModelsList) {
+      const item = el('div', '', 'readiness-item hf-model-item');
+      const info = el('div', '', 'hf-model-info');
+      info.append(
+        el('strong', m.label || m.role),
+        el('div', `${m.model || 'Fallback to Gemini'} · ${m.envVar || ''}`, 'sub-meta-line'),
+        el('div', m.detail || m.endpoint || '', 'sub-meta-line')
+      );
+      const right = el('div', '', 'actions');
+      if (m.latencyMs !== null && m.latencyMs !== undefined) {
+        right.append(el('small', `${m.latencyMs}ms`, 'tabular-num'));
+      }
+      const mStatus = String(m.status || (m.configured ? 'configured' : 'fallback')).toLowerCase();
+      const mCls = mStatus === 'operational'
+        ? 'status-label ok'
+        : (mStatus === 'outage' ? 'status-label err' : (mStatus === 'degraded' ? 'status-label warn' : 'status-label muted'));
+      right.append(el('span', mStatus.toUpperCase(), mCls));
+      item.append(info, right);
+      hfModelsWrap.append(item);
+    }
+
+    hfCard.append(hfHead, hfKpis, hfMeta, hfModelsWrap);
+    if (Array.isArray(hf.recentErrors) && hf.recentErrors.length) {
+      const hfErrBox = el('div', '', 'python-errors-box');
+      hfErrBox.append(el('h3', `Recent Hugging Face Errors (${hf.recentErrors.length})`));
+      for (const ev of hf.recentErrors.slice(0, 5)) {
+        const er = el('div', '', 'feed-row is-error');
+        const mainCol = el('div', '', 'log-line-main');
+        const titleLine = el('span', '', 'log-line-title');
+        const evSevNorm = ev.severity === 'warn' ? 'warning' : (ev.severity || 'error');
+        titleLine.append(el('span', evSevNorm, `status-log-tag ${evSevNorm}`), document.createTextNode(ev.message || 'Hugging Face error'));
+        mainCol.append(titleLine, el('span', `${ev.route || '/v1/embeddings'}${ev.status ? ` · HTTP ${ev.status}` : ''} · ×${ev.count || 1}`, 'log-line-meta'));
+        er.append(mainCol, el('small', new Date(ev.lastSeenAt || ev.time || Date.now()).toLocaleTimeString()));
+        hfErrBox.append(er);
+      }
+      hfCard.append(hfErrBox);
+    }
+
+    const compCard = el('section', '', 'card stack');
+    compCard.append(el('h2', 'Subsystem Health & Latency Probes'), el('p', 'Real-time monitoring across core APIs, database, Python worker, AI tokens, worker leases, and Telegram relay.', 'card-sub'));
+    const compGrid = el('div', '', 'readiness-grid');
+    for (const c of (st.components || [])) {
+      const item = el('div', '', 'readiness-item');
+      const info = el('div');
+      info.append(
+        el('strong', c.name),
+        el('div', c.detail || '', 'sub-meta-line')
+      );
+      const right = el('div', '', 'actions');
+      if (c.latencyMs !== null && c.latencyMs !== undefined) {
+        right.append(el('small', `${c.latencyMs}ms`, 'tabular-num'));
+      }
+      const stCls = c.status === 'operational' ? 'status-label ok' : c.status === 'paused' ? 'status-label warn' : c.status === 'degraded' ? 'status-label warn' : 'status-label err';
+      right.append(el('span', c.status.toUpperCase(), stCls));
+      item.append(info, right);
+      compGrid.append(item);
+    }
+    compCard.append(compGrid);
+
+    const tfCard = el('section', '', 'card stack');
+    const tfHead = el('div', '', 'card-head');
+    const tfTitle = el('div');
+    tfTitle.append(el('h2', 'Multi-Window Log Rollups & Performance Analytics'), el('p', 'Historical aggregation across 7 days, weekly, monthly, and yearly windows.', 'card-sub'));
+    const tfPills = el('div', '', 'actions');
+    for (const [wKey, wLbl] of [['7d', '7 Days'], ['weekly', 'Weekly'], ['monthly', 'Monthly'], ['yearly', 'Yearly']]) {
+      const b = btn(wLbl, () => {
+        statusWindow = wKey;
+        loadStatus(false);
+      }, statusWindow === wKey ? 'btn-primary btn-sm' : 'btn-secondary btn-sm');
+      tfPills.append(b);
+    }
+    tfHead.append(tfTitle, tfPills);
+
+    const tf = st.timeframe || {};
+    const tTot = tf.totals || {};
+    const tfKpis = el('div', '', 'kpi-grid-4');
+    tfKpis.append(
+      makeKpiCard('Searches', (tTot.searches || 0).toLocaleString(), `${tf.label || '7d'} total`, 'search'),
+      makeKpiCard('Leads Scraped', (tTot.results || 0).toLocaleString(), `${tTot.emails || 0} verified emails`, 'database', 'blue'),
+      makeKpiCard('AI Est. Spend', `$${(tTot.aiSpendUsd || 0).toFixed(4)}`, `${(tTot.aiTokens || 0).toLocaleString()} tokens`, 'sparkles', 'purple'),
+      makeKpiCard('API Error Rate', `${tTot.errorRatePct || 0}%`, `${tTot.apiErrors || 0} errors / ${tTot.apiCalls || 0} calls`, 'alertTriangle', tTot.errorRatePct > 5 ? 'amber' : '')
+    );
+    const trendSvg = buildTrendSvg(tf.series || [], 'searches');
+    tfCard.append(tfHead, tfKpis, trendSvg);
+
+    const formsGrid = el('div', '', 'grid-2');
+
+    const aiCapCard = el('section', '', 'card stack');
+    aiCapCard.append(el('h2', 'AI API Spending Caps & Rate Limiting'), el('p', 'Configure strict USD & token thresholds to auto-pause Gemini AI and protect your API budget.', 'card-sub'));
+    const aiForm = el('form', '', 'stack');
+    const capCfg = overviewData?.opsConfig?.aiSpendingCap || {};
+    const rLimits = overviewData?.opsConfig?.rateLimits || {};
+
+    const aiEnabledRow = el('label', '', 'broadcast-check-row');
+    const aiEnCheck = document.createElement('input'); aiEnCheck.type = 'checkbox'; aiEnCheck.checked = capCfg.enabled !== false;
+    aiEnabledRow.append(aiEnCheck, document.createTextNode('Enable AI Spending Cap & Budget Protection'));
+
+    const aiCapsGrid = el('div', '', 'grid-3');
+    const dailyCapF = field('Daily USD Cap ($)', 'dailyUsdCap', capCfg.dailyUsdCap || 10, { type: 'number', step: '0.1' });
+    const weeklyCapF = field('Weekly USD Cap ($)', 'weeklyUsdCap', capCfg.weeklyUsdCap || 50, { type: 'number', step: '1' });
+    const monthlyCapF = field('Monthly USD Cap ($)', 'monthlyUsdCap', capCfg.monthlyUsdCap || 150, { type: 'number', step: '1' });
+    aiCapsGrid.append(dailyCapF, weeklyCapF, monthlyCapF);
+
+    const tokenCapsGrid = el('div', '', 'grid-2');
+    const dailyTokF = field('Daily Token Cap', 'dailyTokenCap', capCfg.dailyTokenCap || 1000000, { type: 'number', step: '10000' });
+    const monthlyTokF = field('Monthly Token Cap', 'monthlyTokenCap', capCfg.monthlyTokenCap || 20000000, { type: 'number', step: '100000' });
+    tokenCapsGrid.append(dailyTokF, monthlyTokF);
+
+    const warnGrid = el('div', '', 'grid-2');
+    const warnPctF = field('Warning Threshold (%)', 'warnThresholdPct', capCfg.warnThresholdPct || 80, { type: 'number', min: 10, max: 99 });
+    const pauseOvRow = el('label', '', 'broadcast-check-row');
+    const pauseOvCheck = document.createElement('input'); pauseOvCheck.type = 'checkbox'; pauseOvCheck.checked = Boolean(capCfg.pausedOverride);
+    pauseOvRow.append(pauseOvCheck, document.createTextNode('Manual Emergency Pause AI'));
+    warnGrid.append(warnPctF, pauseOvRow);
+
+    const rlGrid = el('div', '', 'grid-3');
+    const authRlF = field('Auth /min', 'authPerMin', rLimits.authPerMin || 20, { type: 'number', min: 3 });
+    const searchRlF = field('Search /min', 'searchPerMin', rLimits.searchPerMin || 25, { type: 'number', min: 3 });
+    const aiRlF = field('AI /min', 'aiPerMin', rLimits.aiPerMin || 20, { type: 'number', min: 2 });
+    rlGrid.append(authRlF, searchRlF, aiRlF);
+
+    const saveAiBtn = btn('Save Spending Caps & Rate Limits', async () => {
+      saveAiBtn.disabled = true;
+      try {
+        await api('/api/admin/ops-config', {
+          aiSpendingCap: {
+            enabled: aiEnCheck.checked,
+            dailyUsdCap: Number(dailyCapF.lastChild.value) || 10,
+            weeklyUsdCap: Number(weeklyCapF.lastChild.value) || 50,
+            monthlyUsdCap: Number(monthlyCapF.lastChild.value) || 150,
+            dailyTokenCap: Number(dailyTokF.lastChild.value) || 1000000,
+            monthlyTokenCap: Number(monthlyTokF.lastChild.value) || 20000000,
+            warnThresholdPct: Number(warnPctF.lastChild.value) || 80,
+            pausedOverride: pauseOvCheck.checked
+          },
+          rateLimits: {
+            enabled: true,
+            authPerMin: Number(authRlF.lastChild.value) || 20,
+            searchPerMin: Number(searchRlF.lastChild.value) || 25,
+            aiPerMin: Number(aiRlF.lastChild.value) || 20
+          }
+        });
+        toast('Saved AI spending caps and rate limits.');
+        loadStatus(false);
+      } catch (err) { toast(err.message, true); }
+      finally { saveAiBtn.disabled = false; }
+    }, 'btn-primary', 'check');
+
+    aiForm.append(aiEnabledRow, aiCapsGrid, tokenCapsGrid, warnGrid, el('h3', 'Sliding Window Rate Limits (/min)'), rlGrid, saveAiBtn);
+    aiCapCard.append(aiForm);
+
+    const opsCard = el('section', '', 'card stack');
+    opsCard.append(el('h2', 'Unusual Usage Detection & Auto-Restart'), el('p', 'Auto-throttle traffic spikes, brute-force attempts, and self-heal stuck background processes.', 'card-sub'));
+    const opsForm = el('form', '', 'stack');
+    const uuCfg = overviewData?.opsConfig?.unusualUsage || {};
+    const arCfg = overviewData?.opsConfig?.autoRestart || {};
+
+    const uuGrid = el('div', '', 'grid-2');
+    const spikeMulF = field('Spike Multiplier', 'spikeMultiplier', uuCfg.spikeMultiplier || 3, { type: 'number', step: '0.5' });
+    const maxReqF = field('Max Requests / 5min', 'maxRequestsPer5Min', uuCfg.maxRequestsPer5Min || 150, { type: 'number', min: 20 });
+    uuGrid.append(spikeMulF, maxReqF);
+
+    const arGrid = el('div', '', 'grid-3');
+    const maxRssF = field('Max RSS Memory (MB)', 'maxMemoryRssMb', arCfg.maxMemoryRssMb || 1024, { type: 'number', min: 256 });
+    const stuckLeaseF = field('Stuck Lease (Min)', 'stuckLeaseMinutes', arCfg.stuckLeaseMinutes || 10, { type: 'number', min: 2 });
+    const maxErrF = field('Max 5xx Streak', 'maxConsecutiveServerErrors', arCfg.maxConsecutiveServerErrors || 15, { type: 'number', min: 3 });
+    arGrid.append(maxRssF, stuckLeaseF, maxErrF);
+
+    const allowlistF = field('Allowlisted IPs / Emails (comma-separated)', 'allowlist', (uuCfg.allowlist || []).join(', '), { placeholder: 'admin@jobhunta.com, 192.168.1.1' });
+
+    const opsActs = el('div', '', 'actions');
+    const saveOpsBtn = btn('Save Guardrails Config', async () => {
+      saveOpsBtn.disabled = true;
+      try {
+        await api('/api/admin/ops-config', {
+          unusualUsage: {
+            enabled: true,
+            spikeMultiplier: Number(spikeMulF.lastChild.value) || 3,
+            maxRequestsPer5Min: Number(maxReqF.lastChild.value) || 150,
+            allowlist: allowlistF.lastChild.value.split(',').map(s => s.trim()).filter(Boolean)
+          },
+          autoRestart: {
+            enabled: true,
+            maxMemoryRssMb: Number(maxRssF.lastChild.value) || 1024,
+            stuckLeaseMinutes: Number(stuckLeaseF.lastChild.value) || 10,
+            maxConsecutiveServerErrors: Number(maxErrF.lastChild.value) || 15
+          }
+        });
+        toast('Saved unusual usage and auto-restart guardrails.');
+        loadStatus(false);
+      } catch (err) { toast(err.message, true); }
+      finally { saveOpsBtn.disabled = false; }
+    }, 'btn-primary', 'check');
+
+    const restartBtn = btn('Trigger Graceful Server Restart', () => {
+      openConfirmDialog({
+        title: 'Graceful Server Restart',
+        message: 'Restart the backend worker and server gracefully now? Active requests complete first.',
+        confirmLabel: 'Restart Server',
+        danger: true,
+        onConfirm: async () => {
+          await api('/api/admin/self-heal', { action: 'restart', reason: 'manual_admin_console' });
+          toast('Triggered graceful server restart.');
+          setTimeout(() => location.reload(), 2500);
+        }
+      });
+    }, 'btn-danger', 'refresh');
+
+    opsActs.append(saveOpsBtn, restartBtn);
+    opsForm.append(uuGrid, arGrid, allowlistF, opsActs);
+    opsCard.append(opsForm);
+
+    formsGrid.append(aiCapCard, opsCard);
+
+    const tgCard = el('section', '', 'card stack');
+    tgCard.append(el('h2', 'Telegram Phone Alerts, Summaries & Bot Commands'), el('p', 'Configure Telegram bot token and chat ID to receive real-time error alerts, daily summaries, and interactive bot reports.', 'card-sub'));
+    const tgForm = el('form', '', 'stack');
+    const tgCfg = overviewData?.opsConfig?.telegram || st.telegram || {};
+
+    const tgEnRow = el('label', '', 'broadcast-check-row');
+    const tgEnCheck = document.createElement('input'); tgEnCheck.type = 'checkbox'; tgEnCheck.checked = Boolean(tgCfg.enabled);
+    tgEnRow.append(tgEnCheck, document.createTextNode('Enable Telegram Phone Alert Relay'));
+
+    const tgGrid = el('div', '', 'grid-2');
+    const botTokPlaceholder = tgCfg.tokenConfigured
+      ? `Configured (${tgCfg.tokenSource || 'saved'} · ${tgCfg.tokenMasked || 'hidden'}) — leave blank to keep`
+      : '123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ';
+    const botTokF = field('Telegram Bot Token', 'botToken', '', { type: 'password', placeholder: botTokPlaceholder, autocomplete: 'new-password' });
+    const chatIdF = field('Admin Chat ID', 'chatId', tgCfg.chatId || '', { placeholder: '-100123456789 or 987654321' });
+    tgGrid.append(botTokF, chatIdF);
+
+    const tgSubRow = el('div', '', 'grid-3');
+    const errAlertCheck = el('label', '', 'broadcast-check-row');
+    const errCheckIn = document.createElement('input'); errCheckIn.type = 'checkbox'; errCheckIn.checked = tgCfg.errorAlertsEnabled !== false;
+    errAlertCheck.append(errCheckIn, document.createTextNode('Error Alerts'));
+
+    const sumAlertCheck = el('label', '', 'broadcast-check-row');
+    const sumCheckIn = document.createElement('input'); sumCheckIn.type = 'checkbox'; sumCheckIn.checked = tgCfg.summaryAlertsEnabled !== false;
+    sumAlertCheck.append(sumCheckIn, document.createTextNode('Summary Digests'));
+
+    const repAlertCheck = el('label', '', 'broadcast-check-row');
+    const repCheckIn = document.createElement('input'); repCheckIn.type = 'checkbox'; repCheckIn.checked = tgCfg.reportsEnabled !== false;
+    repAlertCheck.append(repCheckIn, document.createTextNode('Reports'));
+    tgSubRow.append(errAlertCheck, sumAlertCheck, repAlertCheck);
+
+    const webhookPlaceholder = tgCfg.webhookSecretConfigured
+      ? 'Configured — leave blank to keep existing secret'
+      : 'secret_token_verify';
+    const webhookSecF = field('Webhook Secret Token (Optional)', 'webhookSecret', '', { type: 'password', placeholder: webhookPlaceholder, autocomplete: 'new-password' });
+
+    const tgActs = el('div', '', 'actions');
+    const saveTgBtn = btn('Save Telegram Config', async () => {
+      saveTgBtn.disabled = true;
+      try {
+        const tgPatch = {
+          enabled: tgEnCheck.checked,
+          chatId: chatIdF.lastChild.value.trim(),
+          errorAlertsEnabled: errCheckIn.checked,
+          summaryAlertsEnabled: sumCheckIn.checked,
+          reportsEnabled: repCheckIn.checked
+        };
+        const newBotToken = botTokF.lastChild.value.trim();
+        if (newBotToken) tgPatch.botToken = newBotToken;
+        const newWebhookSecret = webhookSecF.lastChild.value.trim();
+        if (newWebhookSecret) tgPatch.webhookSecret = newWebhookSecret;
+        await api('/api/admin/ops-config', { telegram: tgPatch });
+        toast('Saved Telegram bot configuration.');
+        loadStatus(false);
+      } catch (err) { toast(err.message, true); }
+      finally { saveTgBtn.disabled = false; }
+    }, 'btn-primary', 'check');
+
+    const testErrBtn = btn('Send Test Error Alert', async () => {
+      try {
+        await api('/api/admin/telegram/test', { kind: 'error' });
+        toast('Dispatched test error alert to Telegram!');
+      } catch (err) { toast(err.message, true); }
+    }, 'btn-secondary', 'mail');
+
+    const testSumBtn = btn('Send Test Summary', async () => {
+      try {
+        await api('/api/admin/telegram/test', { kind: 'summary' });
+        toast('Dispatched test summary digest to Telegram!');
+      } catch (err) { toast(err.message, true); }
+    }, 'btn-secondary', 'zap');
+
+    tgActs.append(saveTgBtn, testErrBtn, testSumBtn);
+    tgForm.append(tgEnRow, tgGrid, tgSubRow, webhookSecF, tgActs);
+    tgCard.append(tgForm);
+
+    const statusLogsCard = el('section', '', 'card stack');
+    statusLogsCard.id = 'status-live-logs-card';
+    const pyLogsSource = Array.isArray(py.recentLogs) ? py.recentLogs : [];
+    const hfLogsSource = Array.isArray(hf.recentLogs) ? hf.recentLogs : [];
+    const apiLogsAll = Array.isArray(tf.apiLogs) && tf.apiLogs.length ? tf.apiLogs : [];
+    const mergedApiMap = new Map();
+    for (const l of [...pyLogsSource, ...hfLogsSource, ...apiLogsAll]) {
+      if (l?.id && !mergedApiMap.has(l.id)) mergedApiMap.set(l.id, l);
+      else if (!l?.id) mergedApiMap.set(`${l.service}:${l.time}:${l.endpoint}`, l);
+    }
+    const mergedApiLogs = [...mergedApiMap.values()];
+    const errorLogsAll = Array.isArray(tf.errorLogs) ? tf.errorLogs : [];
+
+    const resolveApiSeverity = l => {
+      const explicit = String(l?.severity || '').toLowerCase();
+      if (explicit === 'warn') return 'warning';
+      if (['info', 'warning', 'error', 'critical'].includes(explicit)) return explicit;
+      const stCode = Number(l?.status);
+      if (stCode === 0 || stCode >= 500) return 'critical';
+      if (stCode === 429 || (stCode < 400 && Number(l?.latencyMs) >= 5000)) return 'warning';
+      if (stCode >= 400) return 'error';
+      return 'info';
+    };
+
+    const resolveErrSeverity = e => {
+      const raw = String(e?.severity || 'error').toLowerCase();
+      if (raw === 'warn') return 'warning';
+      if (['info', 'warning', 'error', 'critical'].includes(raw)) return raw;
+      return 'error';
+    };
+
+    const matchesServiceFilter = item => {
+      if (statusLogFilter === 'all') return true;
+      if (statusLogFilter === 'python_worker') return item.isError ? (item.source === 'worker' || /python/i.test(`${item.title} ${item.meta}`)) : item.service === 'python_worker';
+      if (statusLogFilter === 'huggingface') return item.isError ? (item.source === 'huggingface' || /hugging\s*face|\bhf:/i.test(`${item.title} ${item.meta}`)) : item.service === 'huggingface';
+      if (statusLogFilter === 'gemini') return item.isError ? false : (item.service === 'gemini' || item.service === 'ai');
+      if (statusLogFilter === 'errors') return item.isError || Number(item.httpStatus) >= 400 || Number(item.httpStatus) === 0;
+      return true;
+    };
+
+    const allNormalizedApiEntries = mergedApiLogs.map(l => {
+      const sev = resolveApiSeverity(l);
+      const stCode = Number(l.status);
+      const isErr = stCode >= 400 || stCode === 0;
+      const isPy = l.service === 'python_worker';
+      const isHf = l.service === 'huggingface';
+      const isGm = l.service === 'gemini' || l.service === 'ai';
+      return {
+        rawApi: l,
+        isError: false,
+        service: String(l.service || 'system').toLowerCase(),
+        source: String(l.source || 'internal'),
+        httpStatus: stCode,
+        severity: sev,
+        time: l.time,
+        rowClass: sev === 'critical' ? 'is-critical' : isErr ? 'is-error' : sev === 'warning' ? 'is-warning' : isPy ? 'is-python' : isHf ? 'is-huggingface' : isGm ? 'is-gemini' : '',
+        tagClass: isErr ? (sev === 'critical' ? 'critical' : 'error') : isPy ? 'python' : isHf ? 'huggingface' : isGm ? 'gemini' : 'ok',
+        tag: String(l.service || 'api').replace(/_/g, ' '),
+        title: `${l.method || 'GET'} ${l.endpoint || '/'} — ${stCode === 0 ? 'Unreachable/Timeout' : `HTTP ${stCode}`}`,
+        meta: `${l.latencyMs || 0}ms${l.tokens ? ` · ${l.tokens} tokens` : ''}${l.source ? ` · ${l.source}` : ''}${l.message ? ` · ${l.message}` : ''}`
+      };
+    });
+
+    const allNormalizedErrEntries = errorLogsAll.map(e => {
+      const sev = resolveErrSeverity(e);
+      return {
+        rawApi: null,
+        isError: true,
+        service: String(e.source || 'error').toLowerCase(),
+        source: String(e.source || 'error').toLowerCase(),
+        httpStatus: Number(e.status) || 0,
+        severity: sev,
+        time: e.lastSeenAt || e.time,
+        rowClass: sev === 'critical' ? 'is-critical' : sev === 'warning' ? 'is-warning' : 'is-error',
+        tagClass: e.source === 'huggingface' ? 'huggingface' : e.source === 'worker' ? 'python' : 'error',
+        tag: String(e.source || 'error').replace(/_/g, ' '),
+        title: e.message || 'Application error',
+        meta: `${e.method ? `${e.method} ` : ''}${e.route || 'n/a'}${e.status ? ` · HTTP ${e.status}` : ''} · ×${e.count || 1}`
+      };
+    });
+
+    const serviceFilteredEntries = [...allNormalizedApiEntries, ...allNormalizedErrEntries]
+      .filter(matchesServiceFilter);
+
+    const sevCounts = { info: 0, warning: 0, error: 0, critical: 0 };
+    for (const item of serviceFilteredEntries) {
+      if (sevCounts[item.severity] !== undefined) sevCounts[item.severity] += 1;
+    }
+
+    const filteredEntries = serviceFilteredEntries
+      .filter(item => Boolean(statusSeverityFilters[item.severity]))
+      .sort((a, b) => Date.parse(b.time || 0) - Date.parse(a.time || 0));
+
+    const filteredApiForExport = filteredEntries
+      .filter(item => Boolean(item.rawApi))
+      .map(item => ({ ...item.rawApi, severity: item.severity }));
+
+    const slHead = el('div', '', 'card-head');
+    slHead.append(
+      el('h2', 'Live System Logs & Telemetry Feed'),
+      btn('Export Filtered Logs CSV', () => exportApiLogsCsv(filteredApiForExport), 'btn-secondary', 'fileText')
+    );
+
+    const filterBar = el('div', '', 'log-filter-bar');
+    const filterPills = el('div', '', 'actions');
+    const pyLogCount = allNormalizedApiEntries.filter(l => l.service === 'python_worker').length;
+    const hfLogCount = allNormalizedApiEntries.filter(l => l.service === 'huggingface').length;
+    const gmLogCount = allNormalizedApiEntries.filter(l => l.service === 'gemini' || l.service === 'ai').length;
+    const errLogCount = allNormalizedErrEntries.length + allNormalizedApiEntries.filter(l => Number(l.httpStatus) >= 400 || Number(l.httpStatus) === 0).length;
+    for (const [fKey, fLabel] of [
+      ['all', `All Logs (${allNormalizedApiEntries.length + allNormalizedErrEntries.length})`],
+      ['python_worker', `Python Worker (${pyLogCount})`],
+      ['huggingface', `Hugging Face AI (${hfLogCount})`],
+      ['gemini', `Gemini AI (${gmLogCount})`],
+      ['errors', `Errors (${errLogCount})`]
+    ]) {
+      filterPills.append(btn(fLabel, () => {
+        statusLogFilter = fKey;
+        renderCurrentPage();
+      }, statusLogFilter === fKey ? 'btn-primary btn-sm' : 'btn-secondary btn-sm'));
+    }
+    filterBar.append(filterPills);
+
+    const sevRow = el('div', '', 'severity-filter-row');
+    sevRow.append(el('span', 'Severity:', 'severity-filter-label'));
+    for (const [sKey, sLabel] of [
+      ['info', 'INFO'],
+      ['warning', 'WARNING'],
+      ['error', 'ERROR'],
+      ['critical', 'CRITICAL']
+    ]) {
+      const active = Boolean(statusSeverityFilters[sKey]);
+      const tBtn = el('button', `${sLabel} (${sevCounts[sKey]})`, `sev-toggle sev-${sKey}${active ? ' active' : ''}`);
+      tBtn.type = 'button';
+      tBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      tBtn.dataset.severity = sKey;
+      tBtn.onclick = () => {
+        statusSeverityFilters = { ...statusSeverityFilters, [sKey]: !statusSeverityFilters[sKey] };
+        renderCurrentPage();
+      };
+      sevRow.append(tBtn);
+    }
+    const anySevOff = Object.values(statusSeverityFilters).some(v => !v);
+    if (anySevOff) {
+      sevRow.append(btn('Reset Severity', () => {
+        statusSeverityFilters = { info: true, warning: true, error: true, critical: true };
+        renderCurrentPage();
+      }, 'btn-secondary btn-sm'));
+    }
+
+    statusLogsCard.append(
+      slHead,
+      el('p', 'Filter real-time Python worker calls, Hugging Face AI embeddings, Gemini AI requests, API telemetry, and errors by service and severity level.', 'card-sub'),
+      filterBar,
+      sevRow
+    );
+
+    const slFeed = el('div', '', 'feed-list');
+    const combinedLogs = filteredEntries.slice(0, 60);
+
+    if (combinedLogs.length) {
+      for (const logItem of combinedLogs) {
+        const r = el('div', '', `feed-row ${logItem.rowClass}`.trim());
+        const mainCol = el('div', '', 'log-line-main');
+        const titleLine = el('span', '', 'log-line-title tabular-num');
+        titleLine.append(
+          el('span', logItem.severity.toUpperCase(), `status-log-tag ${logItem.severity}`),
+          el('span', logItem.tag, `status-log-tag ${logItem.tagClass}`),
+          document.createTextNode(logItem.title)
+        );
+        mainCol.append(titleLine, el('span', logItem.meta, 'log-line-meta'));
+        r.append(mainCol, el('small', new Date(logItem.time || Date.now()).toLocaleString()));
+        slFeed.append(r);
+      }
+    } else {
+      const allSevOff = Object.values(statusSeverityFilters).every(v => !v);
+      const emptyMsg = allSevOff
+        ? 'All severity filters are turned off. Toggle INFO, WARNING, ERROR, or CRITICAL above to show logs.'
+        : statusLogFilter === 'python_worker'
+          ? 'No Python worker logs match the active severity toggles yet. Click "Probe Python Worker" above or run a research task.'
+          : statusLogFilter === 'huggingface'
+            ? 'No Hugging Face AI logs match the active severity toggles yet. Click "Probe Hugging Face" above or run Smart Search & Match.'
+            : 'No matching system or API logs for the active service and severity filters.';
+      slFeed.append(el('p', emptyMsg, 'card-sub'));
+    }
+    statusLogsCard.append(slFeed);
+
+    statusNodes.push(pyCard, hfCard, statusLogsCard, compCard, tfCard, formsGrid, tgCard);
+    main.replaceChildren(...statusNodes);
+    return;
+  }
+
+  if (activePage === 'ai-models') {
+    const head = el('div', '', 'page-head');
+    const hLeft = el('div');
+    hLeft.append(
+      el('h1', 'AI Worker Model Service'),
+      el('p', 'Connected Hugging Face models (embedding, chat, fast), live health check latency, fallback routing status, and Python research worker checks.')
+    );
+
+    const loadAiModelsStatus = async (runProbes = false) => {
+      if (statusLoading) return;
+      statusLoading = true;
+      statusError = '';
+      renderCurrentPage();
+      try {
+        if (runProbes) toast('Probing Hugging Face models, Python worker & Gemini engine…');
+        const st = await api(`/api/admin/status?window=${encodeURIComponent(statusWindow)}&probes=${runProbes}`);
+        liveStatusData = st;
+        const navAiBadge = $('#nav-ai-models-badge');
+        if (navAiBadge) {
+          const hfH = st?.huggingface || {};
+          const pyH = st?.pythonWorker || {};
+          const hfBad = hfH.configured && hfH.status === 'outage';
+          const hfWarn = hfH.configured && hfH.status === 'degraded';
+          const pyBad = pyH.configured && (pyH.status === 'outage' || pyH.status === 'degraded');
+          const activeHfCount = Array.isArray(hfH.models) ? hfH.models.filter(m => m.configured).length : 0;
+          navAiBadge.textContent = hfBad ? 'Issue' : (hfWarn || pyBad ? 'Warn' : (activeHfCount > 0 ? `${activeHfCount} HF` : 'Gemini'));
+          navAiBadge.classList.remove('ok', 'warn', 'danger');
+          navAiBadge.classList.add(hfBad ? 'danger' : (hfWarn || pyBad ? 'warn' : 'ok'));
+        }
+        if (runProbes) toast('Model & worker health checks completed.');
+      } catch (err) {
+        statusError = err.message || 'Unable to load AI Worker Model Service status.';
+        toast(statusError, true);
+      } finally {
+        statusLoading = false;
+        renderCurrentPage();
+      }
+    };
+
+    if (!liveStatusData && !statusLoading && !statusError) {
+      loadAiModelsStatus(false);
+    }
+
+    const hActs = el('div', '', 'actions');
+    hActs.append(
+      btn(statusLoading ? 'Probing…' : 'Probe All Models', () => loadAiModelsStatus(true), 'btn-primary', 'zap'),
+      btn('Refresh', () => loadAiModelsStatus(false), 'btn-secondary', 'refresh'),
+      btn('Open Status & Logs', () => {
+        statusLogFilter = 'huggingface';
+        location.hash = '#status';
+      }, 'btn-soft', 'fileText')
+    );
+    head.append(hLeft, hActs);
+
+    const st = liveStatusData || {};
+    const hf = st.huggingface || {
+      configured: Boolean(overviewData?.huggingfaceHealth?.configured),
+      tokenConfigured: Boolean(overviewData?.huggingfaceHealth?.tokenConfigured),
+      fallbackToGemini: overviewData?.huggingfaceHealth?.fallbackToGemini !== false,
+      status: overviewData?.huggingfaceHealth?.status || 'offline',
+      latencyMs: overviewData?.huggingfaceHealth?.latencyMs ?? null,
+      detail: overviewData?.huggingfaceHealth?.detail || 'Click Probe All Models for live latency checks.',
+      checkedAt: overviewData?.huggingfaceHealth?.checkedAt || null,
+      models: Array.isArray(overviewData?.huggingfaceHealth?.models) ? overviewData.huggingfaceHealth.models : [],
+      stats: { totalCalls: 0, embeddingCalls: 0, chatCalls: 0, failedCalls: 0, totalTokens: 0, avgLatencyMs: null, errorRatePct: 0 },
+      recentLogs: [],
+      recentErrors: []
+    };
+    const py = st.pythonWorker || {
+      configured: Boolean(overviewData?.pythonWorkerHealth?.configured),
+      tokenConfigured: false,
+      urlOrigin: overviewData?.pythonWorkerHealth?.urlOrigin || '',
+      httpsOk: Boolean(overviewData?.pythonWorkerHealth?.httpsOk),
+      status: overviewData?.pythonWorkerHealth?.status || 'offline',
+      latencyMs: overviewData?.pythonWorkerHealth?.latencyMs ?? null,
+      detail: overviewData?.pythonWorkerHealth?.detail || 'Not probed yet.',
+      checkedAt: overviewData?.pythonWorkerHealth?.checkedAt || null,
+      stats: { totalCalls: 0, failedCalls: 0, errorRatePct: 0, avgLatencyMs: null },
+      recentLogs: [],
+      recentErrors: []
+    };
+    const gm = st.geminiApiHealth || overviewData?.geminiApiHealth || {};
+    const fallbackEnabled = hf.fallbackToGemini !== false;
+    const hfStats = hf.stats || {};
+
+    const defaultModels = [
+      { role: 'embeddings', label: 'Smart Match Embeddings', envVar: 'HF_EMBEDDING_MODEL', endpoint: '/v1/embeddings', model: hf.embeddingModel || hf.model || '', configured: Boolean(hf.tokenConfigured && (hf.embeddingModel || hf.model)) },
+      { role: 'chat', label: 'Agent Studio & Research Drafting', envVar: 'HF_CHAT_MODEL', endpoint: '/v1/chat/completions', model: hf.chatModel || '', configured: Boolean(hf.tokenConfigured && hf.chatModel) },
+      { role: 'fast', label: 'Inbox Copilot & Intent Triage', envVar: 'HF_FAST_MODEL', endpoint: '/v1/chat/completions', model: hf.fastModel || '', configured: Boolean(hf.tokenConfigured && hf.fastModel) }
+    ];
+    const hfModels = Array.isArray(hf.models) && hf.models.length ? hf.models : defaultModels;
+    const opCount = hfModels.filter(m => m.status === 'operational').length;
+    const cfgCount = hfModels.filter(m => m.configured).length;
+    const outageCount = hfModels.filter(m => m.status === 'outage').length;
+    const geminiReady = gm.status === 'operational' || gm.status === 'ready' || Boolean(overviewData?.systemHealth?.geminiConfigured);
+
+    const kpis = el('div', '', 'kpi-grid-4');
+    kpis.append(
+      makeKpiCard('Connected HF Models', `${opCount} / ${cfgCount || 3} live`, outageCount > 0 ? `${outageCount} role(s) failing probe` : `${cfgCount} role(s) configured`, 'sparkles', outageCount > 0 ? 'red' : (opCount > 0 ? '' : 'amber')),
+      makeKpiCard('HF Avg Probe Latency', hf.latencyMs !== null && hf.latencyMs !== undefined ? `${hf.latencyMs}ms` : '—', `${hfStats.totalCalls || 0} logged call(s) · ${hfStats.errorRatePct || 0}% error rate`, 'activity', 'blue'),
+      makeKpiCard('Gemini Fallback', fallbackEnabled ? (geminiReady ? 'ACTIVE' : 'NO KEY') : 'DISABLED', fallbackEnabled ? 'Handles HF failures & Search grounding' : 'HF_FALLBACK_TO_GEMINI=false', 'shieldCheck', fallbackEnabled && geminiReady ? 'purple' : 'amber'),
+      makeKpiCard('Python Worker', String(py.status || 'offline').toUpperCase(), py.latencyMs !== null && py.latencyMs !== undefined ? `${py.latencyMs}ms /healthz` : (py.configured ? 'No latency sample' : 'Not configured'), 'zap', py.status === 'operational' ? '' : (py.status === 'outage' ? 'red' : 'amber'))
+    );
+
+    const pageNodes = [head, kpis];
+    if (statusError) {
+      const errBanner = el('div', '', 'status-banner-card danger');
+      const errCopy = el('div');
+      errCopy.append(el('strong', 'Status endpoint error'), el('small', statusError));
+      errBanner.append(errCopy, btn('Retry', () => loadAiModelsStatus(false), 'btn-secondary btn-sm', 'refresh'));
+      pageNodes.push(errBanner);
+    }
+
+    // Local Transformers.js Zero-Credit Embeddings Card
+    const loc = st.localEmbeddings || overviewData?.localEmbeddingsHealth || {
+      configured: true,
+      enabled: true,
+      status: 'configured',
+      model: 'Xenova/all-MiniLM-L6-v2',
+      runtime: '@huggingface/transformers (ONNX q8 CPU)',
+      costLabel: '$0.00 / 0 credits',
+      latencyMs: null,
+      detail: 'Lazy-loads on first Smart Match text search (0 API credits).',
+      stats: { totalCalls: 0, failedCalls: 0 }
+    };
+    const locCard = el('section', '', 'card stack');
+    locCard.style.borderTop = '3px solid #059669';
+    const locHead = el('div', '', 'card-head');
+    const locTitle = el('div');
+    locTitle.append(
+      el('h2', 'Local Transformers Embeddings (Zero Credits)'),
+      el('p', 'Primary text-only Smart Search & Match engine running locally on CPU via @huggingface/transformers — no API key or HF billing credits needed.', 'card-sub')
+    );
+    const probeLocalBtn = btn('Probe Local Model', async () => {
+      probeLocalBtn.disabled = true;
+      try {
+        toast('Loading / probing local Transformers embedding model…');
+        const res = await api('/api/admin/self-heal', { action: 'probe_local_embeddings', window: statusWindow });
+        liveStatusData = res.status;
+        statusError = '';
+        toast(`Local model probe: ${res.probe?.detail || res.probe?.status || 'done'}`);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        probeLocalBtn.disabled = false;
+        renderCurrentPage();
+      }
+    }, 'btn-primary btn-sm', 'zap');
+    locHead.append(locTitle, probeLocalBtn);
+
+    const locKv = el('div', '', 'ai-model-kv');
+    const addLocKv = (l, v) => { const d = el('div'); d.append(el('small', l), el('strong', v)); locKv.append(d); };
+    addLocKv('Model', loc.model || 'Xenova/all-MiniLM-L6-v2');
+    addLocKv('Status / Latency', `${String(loc.status || 'configured').toUpperCase()}${loc.latencyMs !== null && loc.latencyMs !== undefined ? ` · ${loc.latencyMs}ms` : ''}`);
+    addLocKv('Runtime', loc.runtime || '@huggingface/transformers (ONNX q8 CPU)');
+    addLocKv('Cost & Fallback', `${loc.costLabel || '$0.00 / 0 credits'} · Gemini fallback on error`);
+    locCard.append(locHead, locKv, el('div', loc.detail || 'Ready to embed locally on first search (0 API credits).', `ai-remediation-note${loc.status === 'operational' ? ' is-ok' : ''}`));
+    pageNodes.push(locCard);
+
+    // Connected Hugging Face Models Section
+    const modelsSection = el('section', '', 'card stack');
+    const msHead = el('div', '', 'card-head');
+    const msTitle = el('div');
+    msTitle.append(
+      el('h2', 'Connected Hugging Face Models (Embedding, Chat, Fast)'),
+      el('p', `HF_TOKEN: ${hf.tokenConfigured ? 'Configured' : 'Missing'} · Router: https://router.huggingface.co/v1 · Fallback to Gemini: ${fallbackEnabled ? 'Enabled' : 'Disabled'}`, 'card-sub')
+    );
+    const probeHfOnlyBtn = btn('Probe Hugging Face', async () => {
+      probeHfOnlyBtn.disabled = true;
+      try {
+        const res = await api('/api/admin/self-heal', { action: 'probe_huggingface', window: statusWindow });
+        liveStatusData = res.status;
+        statusError = '';
+        toast(`Hugging Face probe: ${res.probe?.detail || res.probe?.status || 'done'}`);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        probeHfOnlyBtn.disabled = false;
+        renderCurrentPage();
+      }
+    }, 'btn-primary btn-sm', 'zap');
+    msHead.append(msTitle, probeHfOnlyBtn);
+
+    const cardsGrid = el('div', '', 'ai-model-cards-grid');
+    for (const m of hfModels) {
+      const mStatus = String(m.status || (m.configured ? 'configured' : 'fallback')).toLowerCase();
+      const card = el('article', '', `ai-model-card is-${mStatus}`);
+      const cHead = el('div', '', 'ai-model-card-head');
+      const cLeft = el('div');
+      cLeft.append(
+        el('strong', m.label || m.role),
+        el('span', m.envVar || '', 'ai-model-env')
+      );
+      const badgeCls = mStatus === 'operational'
+        ? 'status-label ok'
+        : (mStatus === 'outage' ? 'status-label err' : (mStatus === 'degraded' ? 'status-label warn' : 'status-label muted'));
+      cHead.append(cLeft, el('span', mStatus.toUpperCase(), badgeCls));
+
+      const fallbackText = m.role === 'embeddings'
+        ? (m.configured ? 'Local lexical match on failure' : 'Local lexical match (active)')
+        : (fallbackEnabled ? (geminiReady ? 'Gemini fallback (active)' : 'Gemini fallback (key missing)') : 'Disabled (no fallback)');
+
+      const kv = el('div', '', 'ai-model-kv');
+      const addKv = (label, value) => {
+        const box = el('div');
+        box.append(el('small', label), el('strong', value));
+        kv.append(box);
+      };
+      addKv('Model ID', m.model || (m.role === 'embeddings' ? 'None (lexical)' : 'Uses Gemini'));
+      addKv('Router Endpoint', m.endpoint || '/v1/chat/completions');
+      addKv('Health Check Latency', m.latencyMs !== null && m.latencyMs !== undefined ? `${m.latencyMs}ms${m.httpStatus ? ` (HTTP ${m.httpStatus})` : ''}` : (m.httpStatus ? `HTTP ${m.httpStatus}` : 'Not probed'));
+      addKv('Fallback Status', fallbackText);
+
+      card.append(cHead, kv);
+
+      // Remediation banner based on status / HTTP code / invalid model ID
+      const detailStr = String(m.detail || '');
+      const modelStr = String(m.model || '');
+      const isNonHfModel = Boolean(modelStr && (/^gemini-/i.test(modelStr) || !modelStr.includes('/')));
+      let noteText = '';
+      let noteCls = 'ai-remediation-note';
+      if (m.hint) {
+        noteText = m.hint;
+        noteCls += mStatus === 'outage' ? ' is-danger' : '';
+      } else if (m.httpStatus === 402 || /HTTP 402|credits/i.test(detailStr)) {
+        noteText = 'HTTP 402 — Add billing/credits on huggingface.co/settings/billing to unlock Inference Providers credits. Gemini fallback keeps this role running.';
+        noteCls += ' is-danger';
+      } else if (isNonHfModel) {
+        const rec = m.role === 'embeddings' ? 'BAAI/bge-m3' : (m.role === 'fast' ? 'Qwen/Qwen2.5-7B-Instruct' : 'Qwen/Qwen2.5-72B-Instruct');
+        noteText = `"${modelStr}" is not a Hugging Face router model ID. Replace with e.g. ${rec}.`;
+        noteCls += ' is-danger';
+      } else if (mStatus === 'operational') {
+        noteText = detailStr || `Connected and responding (${m.latencyMs || 0}ms).`;
+        noteCls += ' is-ok';
+      } else if (detailStr) {
+        noteText = detailStr;
+        if (mStatus === 'outage') noteCls += ' is-danger';
+      }
+      if (noteText) card.append(el('div', noteText, noteCls));
+
+      cardsGrid.append(card);
+    }
+    modelsSection.append(msHead, cardsGrid);
+    pageNodes.push(modelsSection);
+
+    // Worker & Fallback Engines Split
+    const engGrid = el('div', '', 'grid-2');
+
+    const pyCardModel = el('section', '', 'card stack python-service-card');
+    const pyHeadM = el('div', '', 'card-head');
+    const pyTitleM = el('div');
+    pyTitleM.append(
+      el('h2', 'Python Research Worker'),
+      el('p', 'FastAPI site crawler & email enrichment service (/healthz & /v1/research).', 'card-sub')
+    );
+    const probePyOnlyBtn = btn('Probe Python Worker', async () => {
+      probePyOnlyBtn.disabled = true;
+      try {
+        const res = await api('/api/admin/self-heal', { action: 'probe_python', window: statusWindow });
+        liveStatusData = res.status;
+        statusError = '';
+        toast(`Python probe: ${res.probe?.detail || res.probe?.status || 'done'}`);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        probePyOnlyBtn.disabled = false;
+        renderCurrentPage();
+      }
+    }, 'btn-secondary btn-sm', 'zap');
+    pyHeadM.append(pyTitleM, probePyOnlyBtn);
+
+    const pyKv = el('div', '', 'ai-model-kv');
+    const addPyKv = (l, v) => { const d = el('div'); d.append(el('small', l), el('strong', v)); pyKv.append(d); };
+    addPyKv('Status', String(py.status || 'offline').toUpperCase());
+    addPyKv('/healthz Latency', py.latencyMs !== null && py.latencyMs !== undefined ? `${py.latencyMs}ms` : 'Not probed');
+    addPyKv('Service Origin', py.urlOrigin || 'Not set (PYTHON_WORKER_URL)');
+    addPyKv('Auth Token', py.tokenConfigured ? 'Configured' : 'Missing (PYTHON_WORKER_TOKEN)');
+    pyCardModel.append(pyHeadM, pyKv);
+    if (py.detail) {
+      const isPy404 = /404/.test(py.detail);
+      const isPyBad = py.status === 'outage' || isPy404;
+      const pyHint = isPy404
+        ? `${py.detail} — Verify PYTHON_WORKER_URL points directly to your FastAPI worker service root (which exposes GET /healthz).`
+        : py.detail;
+      pyCardModel.append(el('div', pyHint, `ai-remediation-note${py.status === 'operational' ? ' is-ok' : (isPyBad ? ' is-danger' : '')}`));
+    }
+
+    const gmCard = el('section', '', 'card stack');
+    gmCard.append(
+      el('h2', 'Gemini Fallback Engine'),
+      el('p', 'Primary fallback & Google Search grounding engine when Hugging Face roles fail or are unset.', 'card-sub')
+    );
+    const gmKv = el('div', '', 'ai-model-kv');
+    const addGmKv = (l, v) => { const d = el('div'); d.append(el('small', l), el('strong', v)); gmKv.append(d); };
+    addGmKv('Status', String(gm.status || (geminiReady ? 'ready' : 'offline')).toUpperCase());
+    addGmKv('Probe Latency', gm.latencyMs !== null && gm.latencyMs !== undefined ? `${gm.latencyMs}ms` : 'Not probed');
+    addGmKv('Fallback Switch', fallbackEnabled ? 'HF_FALLBACK_TO_GEMINI=true' : 'HF_FALLBACK_TO_GEMINI=false');
+    addGmKv('AI Budget State', String(st.aiSpending?.state || overviewData?.aiSpending?.state || 'healthy').toUpperCase());
+    gmCard.append(gmKv);
+    if (gm.detail) {
+      gmCard.append(el('div', gm.detail, `ai-remediation-note${gm.status === 'operational' || gm.status === 'ready' ? ' is-ok' : ''}`));
+    }
+    engGrid.append(pyCardModel, gmCard);
+    pageNodes.push(engGrid);
+
+    // Recent Probe & Model Logs
+    const logsCard = el('section', '', 'card stack');
+    const lHead = el('div', '', 'card-head');
+    lHead.append(
+      el('h2', 'Recent AI Model & Worker Probe Events'),
+      btn('Filter All Logs in Status →', () => { statusLogFilter = 'huggingface'; location.hash = '#status'; }, 'btn-soft btn-sm')
+    );
+    const combined = [...(Array.isArray(hf.recentLogs) ? hf.recentLogs : []), ...(Array.isArray(py.recentLogs) ? py.recentLogs : [])]
+      .sort((a, b) => Date.parse(b.time || 0) - Date.parse(a.time || 0))
+      .slice(0, 20);
+    const lFeed = el('div', '', 'feed-list');
+    if (combined.length) {
+      for (const l of combined) {
+        const stCode = Number(l.status);
+        const sev = (stCode === 0 || stCode >= 500) ? 'critical' : (stCode === 429 ? 'warning' : (stCode >= 400 ? 'error' : 'info'));
+        const isErr = stCode === 0 || stCode >= 400;
+        const r = el('div', '', `feed-row ${sev === 'critical' ? 'is-critical' : isErr ? 'is-error' : l.service === 'huggingface' ? 'is-huggingface' : 'is-python'}`);
+        const mainCol = el('div', '', 'log-line-main');
+        const titleLine = el('span', '', 'log-line-title tabular-num');
+        titleLine.append(
+          el('span', sev.toUpperCase(), `status-log-tag ${sev}`),
+          el('span', String(l.service || 'api').replace(/_/g, ' '), `status-log-tag ${l.service === 'huggingface' ? 'huggingface' : 'python'}`),
+          document.createTextNode(`${l.method || 'POST'} ${l.endpoint || '/'} — ${stCode === 0 ? 'Unreachable' : `HTTP ${stCode}`}`)
+        );
+        mainCol.append(titleLine, el('span', `${l.latencyMs || 0}ms${l.tokens ? ` · ${l.tokens} tokens` : ''} · ${l.source || 'internal'}${l.message ? ` · ${l.message}` : ''}`, 'log-line-meta'));
+        r.append(mainCol, el('small', new Date(l.time || Date.now()).toLocaleString()));
+        lFeed.append(r);
+      }
+    } else {
+      lFeed.append(el('p', 'No Hugging Face or Python worker probe events recorded yet. Click "Probe All Models" above.', 'card-sub'));
+    }
+    logsCard.append(lHead, lFeed);
+    pageNodes.push(logsCard);
+
+    main.replaceChildren(...pageNodes);
+    return;
   }
 }
 

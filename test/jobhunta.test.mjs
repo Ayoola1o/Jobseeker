@@ -2956,4 +2956,525 @@ test('Deep root website inspection combs footer/contact emails and handles e-com
   assert.ok(serverMjs.includes('sourceHierarchy.isDeepPage'));
 });
 
+test('Python research service diagnostics and logs live inside #status page (not sidebar footer) with ops guardrails routes restored', async () => {
+  const { readFile: rf } = await import('node:fs/promises');
+  const [adminHtml, adminJs, adminCss, serverMjs] = await Promise.all([
+    rf(new URL('../public/admin.html', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.js', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.css', import.meta.url), 'utf8'),
+    rf(new URL('../server.mjs', import.meta.url), 'utf8')
+  ]);
+
+  // Sidebar footer status widget removed
+  assert.ok(!adminHtml.includes('admin-sidebar-status-widget'));
+  assert.ok(!adminHtml.includes('sidebar-status-dot'));
+  assert.ok(!adminJs.includes('sidebar-status-dot'));
+  assert.ok(!adminJs.includes('sidebar-status-sub'));
+
+  // Dedicated Python service & filterable logs inside #status page
+  assert.ok(adminHtml.includes('id="nav-status-badge"'));
+  assert.ok(adminJs.includes('Python Research Service & Gemini Engine'));
+  assert.ok(adminJs.includes('Probe Python Worker'));
+  assert.ok(adminJs.includes('Filter Python Logs'));
+  assert.ok(adminJs.includes("action: 'probe_python'"));
+  assert.ok(adminJs.includes('status-live-logs-card'));
+  assert.ok(adminJs.includes('statusLogFilter'));
+  assert.ok(adminJs.includes('statusLoading'));
+  assert.ok(adminJs.includes('statusError'));
+  assert.ok(adminCss.includes('.python-service-card'));
+  assert.ok(adminCss.includes('.status-banner-card'));
+
+  // Telegram secret fields stay masked/password-typed in UI
+  assert.ok(adminJs.includes("type: 'password', placeholder: botTokPlaceholder"));
+  assert.ok(adminJs.includes("type: 'password', placeholder: webhookPlaceholder"));
+
+  // Server wires ops-guardrails, Python worker logging, sanitized origin, and protected routes
+  assert.ok(serverMjs.includes("from './ops-guardrails.mjs'"));
+  assert.ok(serverMjs.includes("service: 'python_worker'"));
+  assert.ok(serverMjs.includes('buildPythonWorkerDiagnostics'));
+  assert.ok(serverMjs.includes('sanitizeWorkerUrlConfig'));
+  assert.ok(serverMjs.includes("path === '/api/admin/status'"));
+  assert.ok(serverMjs.includes("path === '/api/admin/ops-config'"));
+  assert.ok(serverMjs.includes("path === '/api/admin/self-heal'"));
+  assert.ok(serverMjs.includes("path === '/api/admin/telegram/test'"));
+  assert.ok(serverMjs.includes("path === '/api/telegram/webhook'"));
+  assert.ok(serverMjs.includes('verifyTelegramWebhookSecret'));
+});
+
+test('Hugging Face AI telemetry, diagnostics card, and INFO/WARNING/ERROR/CRITICAL severity toggles are wired cleanly', async () => {
+  const { readFile: rf } = await import('node:fs/promises');
+  const { rankLeadsBySemanticMatch } = await import('../agents/semantic-match.mjs');
+
+  // Test Hugging Face telemetry callback on success and HTTP 429 failure
+  const prevToken = process.env.HF_TOKEN;
+  const prevModel = process.env.HF_EMBEDDING_MODEL;
+  const prevFetch = globalThis.fetch;
+  const telemetryEvents = [];
+  try {
+    process.env.HF_TOKEN = 'hf_test_token_123';
+    process.env.HF_EMBEDDING_MODEL = 'sentence-transformers/all-MiniLM-L6-v2';
+
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        data: [
+          { index: 0, embedding: [1, 0, 0] },
+          { index: 1, embedding: [0.9, 0.1, 0] }
+        ],
+        usage: { total_tokens: 42 }
+      })
+    });
+    const okRes = await rankLeadsBySemanticMatch({
+      query: 'plumbing services',
+      leads: [{ id: 'hf-lead-1', name: 'Acme Plumbing', industry: 'Plumbing' }],
+      onTelemetry: ev => telemetryEvents.push(ev)
+    });
+    assert.equal(okRes.provider, 'huggingface');
+    assert.equal(telemetryEvents.length, 1);
+    assert.equal(telemetryEvents[0].ok, true);
+    assert.equal(telemetryEvents[0].status, 200);
+    assert.equal(telemetryEvents[0].tokens, 42);
+
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 429,
+      json: async () => ({ error: 'Rate limit exceeded' })
+    });
+    await assert.rejects(
+      () => rankLeadsBySemanticMatch({
+        query: 'roofing contractors',
+        leads: [{ id: 'hf-lead-2', name: 'Peak Roofing', industry: 'Roofing' }],
+        onTelemetry: ev => telemetryEvents.push(ev)
+      }),
+      err => err?.provider === 'huggingface' && err?.httpStatus === 429
+    );
+    assert.equal(telemetryEvents.length, 2);
+    assert.equal(telemetryEvents[1].ok, false);
+    assert.equal(telemetryEvents[1].status, 429);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevToken === undefined) delete process.env.HF_TOKEN;
+    else process.env.HF_TOKEN = prevToken;
+    if (prevModel === undefined) delete process.env.HF_EMBEDDING_MODEL;
+    else process.env.HF_EMBEDDING_MODEL = prevModel;
+  }
+
+  const [adminJs, adminCss, serverMjs] = await Promise.all([
+    rf(new URL('../public/admin.js', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.css', import.meta.url), 'utf8'),
+    rf(new URL('../server.mjs', import.meta.url), 'utf8')
+  ]);
+
+  assert.ok(serverMjs.includes('checkHuggingFaceHealth'));
+  assert.ok(serverMjs.includes('buildHuggingFaceDiagnostics'));
+  assert.ok(serverMjs.includes("action === 'probe_huggingface'"));
+  assert.ok(serverMjs.includes("'huggingface'"));
+  assert.ok(serverMjs.includes('Number.isFinite(parsedStatus)'));
+
+  assert.ok(adminJs.includes('Hugging Face AI (Semantic Embeddings)'));
+  assert.ok(adminJs.includes('Probe Hugging Face'));
+  assert.ok(adminJs.includes('Filter HF Logs'));
+  assert.ok(adminJs.includes('statusSeverityFilters'));
+  assert.ok(adminJs.includes("['info', 'INFO']"));
+  assert.ok(adminJs.includes("['warning', 'WARNING']"));
+  assert.ok(adminJs.includes("['error', 'ERROR']"));
+  assert.ok(adminJs.includes("['critical', 'CRITICAL']"));
+  assert.ok(adminCss.includes('.hf-service-card'));
+  assert.ok(adminCss.includes('.sev-toggle.sev-critical.active'));
+});
+
+test('Multi-model Hugging Face Router adapter supports chat/fast/embeddings roles, Gemini fallback, deduplicated probing, and single telemetry emit', async () => {
+  const { readFile: rf } = await import('node:fs/promises');
+  const {
+    resolveHuggingFaceConfig,
+    createHuggingFaceAdapter,
+    probeHuggingFaceModels
+  } = await import('../agents/huggingface-adapter.mjs');
+  const { createModelAdapter } = await import('../agents/model-adapter.mjs');
+
+  // Config resolution: fast inherits chat when unset; fallback flag parses false
+  const cfgInherited = resolveHuggingFaceConfig({
+    HF_TOKEN: 'hf_tok',
+    HF_CHAT_MODEL: 'meta-llama/Llama-3.3-70B-Instruct'
+  });
+  assert.equal(cfgInherited.anyConfigured, true);
+  assert.equal(cfgInherited.fastModel, 'meta-llama/Llama-3.3-70B-Instruct');
+  assert.equal(cfgInherited.fallbackToGemini, true);
+  assert.equal(cfgInherited.models.find(m => m.role === 'fast')?.inheritedFromChat, true);
+
+  const cfgExplicit = resolveHuggingFaceConfig({
+    HF_TOKEN: 'hf_tok',
+    HF_EMBEDDING_MODEL: 'BAAI/bge-m3',
+    HF_CHAT_MODEL: 'meta-llama/Llama-3.3-70B-Instruct',
+    HF_FAST_MODEL: 'Qwen/Qwen2.5-7B-Instruct',
+    HF_FALLBACK_TO_GEMINI: 'false'
+  });
+  assert.equal(cfgExplicit.fastModel, 'Qwen/Qwen2.5-7B-Instruct');
+  assert.equal(cfgExplicit.fallbackToGemini, false);
+
+  // Adapter success + telemetry
+  const telemetry = [];
+  let fallbackCalls = 0;
+  const okAdapter = createHuggingFaceAdapter({
+    model: 'meta-llama/Llama-3.3-70B-Instruct',
+    role: 'chat',
+    token: 'hf_tok',
+    fallbackAdapter: { generateJson: async () => { fallbackCalls += 1; return { source: 'gemini' }; } },
+    fallbackToGemini: true,
+    onTelemetry: ev => telemetry.push(ev),
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: '{"summary":"Great fit"}' } }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }
+      })
+    })
+  });
+  const okOut = await okAdapter.generateJson({ system: 'sys', prompt: 'hi' });
+  assert.equal(okOut.summary, 'Great fit');
+  assert.equal(fallbackCalls, 0);
+  assert.equal(telemetry.length, 1);
+  assert.equal(telemetry[0].tokens, 15);
+  assert.equal(telemetry[0].ok, true);
+
+  // useSearch delegates straight to Gemini fallback without hitting HF fetch
+  let hfCalledOnSearch = false;
+  const searchAdapter = createHuggingFaceAdapter({
+    model: 'meta-llama/Llama-3.3-70B-Instruct',
+    role: 'chat',
+    token: 'hf_tok',
+    fallbackAdapter: { generateJson: async () => { fallbackCalls += 1; return { source: 'gemini-search' }; } },
+    fallbackToGemini: true,
+    onTelemetry: ev => telemetry.push(ev),
+    fetchFn: async () => { hfCalledOnSearch = true; throw new Error('Should not call HF'); }
+  });
+  const searchOut = await searchAdapter.generateJson({ system: 'sys', prompt: 'q', useSearch: true });
+  assert.equal(searchOut.source, 'gemini-search');
+  assert.equal(hfCalledOnSearch, false);
+  assert.equal(fallbackCalls, 1);
+
+  // Invalid JSON emits telemetry ONCE and falls back to Gemini
+  const badJsonTel = [];
+  const badJsonAdapter = createHuggingFaceAdapter({
+    model: 'Qwen/Qwen2.5-7B-Instruct',
+    role: 'fast',
+    token: 'hf_tok',
+    fallbackAdapter: { generateJson: async () => ({ recovered: true }) },
+    fallbackToGemini: true,
+    onTelemetry: ev => badJsonTel.push(ev),
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: 'not valid json at all' } }],
+        usage: { total_tokens: 9 }
+      })
+    })
+  });
+  const recovered = await badJsonAdapter.generateJson({ system: 'sys', prompt: 'hi' });
+  assert.equal(recovered.recovered, true);
+  assert.equal(badJsonTel.length, 1);
+  assert.equal(badJsonTel[0].ok, false);
+  assert.equal(badJsonTel[0].status, 502);
+
+  // Deduplicated probing: identical chat & fast models only probed once alongside embeddings
+  const probedUrls = [];
+  const probeSame = await probeHuggingFaceModels({
+    token: 'hf_tok',
+    embeddingModel: 'BAAI/bge-m3',
+    chatModel: 'meta-llama/Llama-3.3-70B-Instruct',
+    fastModel: 'meta-llama/Llama-3.3-70B-Instruct',
+    fetchFn: async url => {
+      probedUrls.push(String(url));
+      if (String(url).includes('/embeddings')) {
+        return { ok: true, status: 200, json: async () => ({ data: [{ embedding: [0.1, 0.2] }], usage: { total_tokens: 3 } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '{"ok":true}' } }], usage: { total_tokens: 4 } }) };
+    }
+  });
+  assert.equal(probeSame.status, 'operational');
+  assert.equal(probedUrls.length, 2);
+  assert.equal(probeSame.results.length, 2);
+
+  // Distinct fast model triggers 3 probes
+  const probedUrls3 = [];
+  const probeDistinct = await probeHuggingFaceModels({
+    token: 'hf_tok',
+    embeddingModel: 'BAAI/bge-m3',
+    chatModel: 'meta-llama/Llama-3.3-70B-Instruct',
+    fastModel: 'Qwen/Qwen2.5-7B-Instruct',
+    fetchFn: async url => {
+      probedUrls3.push(String(url));
+      if (String(url).includes('/embeddings')) {
+        return { ok: true, status: 200, json: async () => ({ data: [{ embedding: [0.1, 0.2] }] }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '{"ok":true}' } }] }) };
+    }
+  });
+  assert.equal(probedUrls3.length, 3);
+  assert.equal(probeDistinct.results.length, 3);
+
+  // createModelAdapter honors explicit gemini and auto HF routing
+  const prevTok = process.env.HF_TOKEN;
+  const prevChat = process.env.HF_CHAT_MODEL;
+  const prevFast = process.env.HF_FAST_MODEL;
+  try {
+    process.env.HF_TOKEN = 'hf_tok';
+    process.env.HF_CHAT_MODEL = 'meta-llama/Llama-3.3-70B-Instruct';
+    process.env.HF_FAST_MODEL = 'Qwen/Qwen2.5-7B-Instruct';
+    assert.equal(createModelAdapter({ provider: 'gemini' }).provider, 'gemini');
+    const autoChat = createModelAdapter({ role: 'chat' });
+    assert.equal(autoChat.provider, 'huggingface');
+    assert.equal(autoChat.model, 'meta-llama/Llama-3.3-70B-Instruct');
+    const autoFast = createModelAdapter({ role: 'fast' });
+    assert.equal(autoFast.provider, 'huggingface');
+    assert.equal(autoFast.model, 'Qwen/Qwen2.5-7B-Instruct');
+  } finally {
+    if (prevTok === undefined) delete process.env.HF_TOKEN; else process.env.HF_TOKEN = prevTok;
+    if (prevChat === undefined) delete process.env.HF_CHAT_MODEL; else process.env.HF_CHAT_MODEL = prevChat;
+    if (prevFast === undefined) delete process.env.HF_FAST_MODEL; else process.env.HF_FAST_MODEL = prevFast;
+  }
+
+  // Wiring assertions across server.mjs, admin.js, admin.css, and .env.example
+  const [serverMjs, adminJs, adminCss, envEx] = await Promise.all([
+    rf(new URL('../server.mjs', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.js', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.css', import.meta.url), 'utf8'),
+    rf(new URL('../.env.example', import.meta.url), 'utf8')
+  ]);
+  assert.ok(serverMjs.includes('createTrackedModelAdapter'));
+  assert.ok(serverMjs.includes('probeHuggingFaceModels'));
+  assert.ok(serverMjs.includes('useHfFast'));
+  assert.ok(serverMjs.includes(", 'inbox_copilot'"));
+  assert.ok(adminJs.includes('hf-models-grid'));
+  assert.ok(adminJs.includes('Fallback to Gemini'));
+  assert.ok(adminCss.includes('.hf-models-grid'));
+  assert.ok(envEx.includes('HF_CHAT_MODEL='));
+  assert.ok(envEx.includes('HF_FAST_MODEL='));
+  assert.ok(envEx.includes('HF_FALLBACK_TO_GEMINI=true'));
+});
+
+test('AI Worker Model Service page displays HF roles/latency/fallback, remediation hints (402/400/404), and downgrades unreachable /api/enrich noise to warn', async () => {
+  const { readFile: rf } = await import('node:fs/promises');
+  const { probeHuggingFaceModels } = await import('../agents/huggingface-adapter.mjs');
+
+  // Verify HTTP 402 billing hint and HTTP 400 non-HF model ID hint
+  const probeErr = await probeHuggingFaceModels({
+    token: 'hf_tok',
+    embeddingModel: 'gemini-embedding-2',
+    chatModel: 'Qwen/Qwen2.5-72B-Instruct',
+    fetchFn: async url => {
+      if (String(url).includes('/embeddings')) {
+        return {
+          ok: false,
+          status: 400,
+          json: async () => ({ error: { message: "The requested model 'gemini-embedding-2' does not exist." } })
+        };
+      }
+      return {
+        ok: false,
+        status: 402,
+        json: async () => ({ error: { message: 'Add a card and verify it with 3D Secure to get credits' } })
+      };
+    }
+  });
+  const embResult = probeErr.results.find(r => r.role === 'embeddings');
+  const chatResult = probeErr.results.find(r => r.role === 'chat');
+  assert.equal(embResult?.httpStatus, 400);
+  assert.match(embResult?.hint || '', /BAAI\/bge-m3/);
+  assert.equal(chatResult?.httpStatus, 402);
+  assert.match(chatResult?.hint || '', /billing\/credits/i);
+
+  const [adminHtml, adminJs, adminCss, serverMjs] = await Promise.all([
+    rf(new URL('../public/admin.html', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.js', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.css', import.meta.url), 'utf8'),
+    rf(new URL('../server.mjs', import.meta.url), 'utf8')
+  ]);
+
+  assert.ok(adminHtml.includes('href="#ai-models"'));
+  assert.ok(adminHtml.includes('AI Worker Model Service'));
+  assert.ok(adminHtml.includes('id="nav-ai-models-badge"'));
+  assert.ok(adminJs.includes("'ai-models'"));
+  assert.ok(adminJs.includes("activePage === 'ai-models'"));
+  assert.ok(adminJs.includes('Connected Hugging Face Models (Embedding, Chat, Fast)'));
+  assert.ok(adminJs.includes('Health Check Latency'));
+  assert.ok(adminJs.includes('Fallback Status'));
+  assert.ok(adminJs.includes('Probe All Models'));
+  assert.ok(adminCss.includes('.ai-model-cards-grid'));
+  assert.ok(adminCss.includes('.ai-remediation-note'));
+  assert.ok(serverMjs.includes('Python Worker HTTP 404'));
+  assert.ok(serverMjs.includes('EXTERNAL_SITE_UNREACHABLE'));
+});
+
+test('Hugging Face HTTP 402 falls back gracefully to Gemini chat/embeddings without failing health probes, and non-HF model IDs skip HF /v1/embeddings', async () => {
+  const { probeHuggingFaceModels, createHuggingFaceAdapter } = await import('../agents/huggingface-adapter.mjs');
+  const { rankLeadsBySemanticMatch } = await import('../agents/semantic-match.mjs');
+
+  // 1. Health probe with HTTP 402 + Gemini fallback enabled reports degraded (not outage) and ok: true
+  const probe402 = await probeHuggingFaceModels({
+    token: 'hf_tok',
+    embeddingModel: 'BAAI/bge-m3',
+    chatModel: 'Qwen/Qwen2.5-72B-Instruct',
+    fallbackToGemini: true,
+    geminiConfigured: true,
+    fetchFn: async () => ({
+      ok: false,
+      status: 402,
+      json: async () => ({ error: { message: 'Add a card for Inference Providers credits' } })
+    })
+  });
+  assert.equal(probe402.ok, true);
+  assert.equal(probe402.status, 'degraded');
+  assert.equal(probe402.fallbackActive, true);
+  assert.ok(probe402.results.every(r => r.status === 'degraded' && r.fallbackActive === true));
+
+  // 2. Chat adapter catches HTTP 402 and falls back to Gemini with fallbackUsed telemetry
+  const chatTel = [];
+  const chatAdapter = createHuggingFaceAdapter({
+    model: 'Qwen/Qwen2.5-72B-Instruct',
+    role: 'chat',
+    token: 'hf_tok',
+    fallbackToGemini: true,
+    fallbackAdapter: { generateJson: async () => ({ ok: true, from: 'gemini' }) },
+    onTelemetry: ev => chatTel.push(ev),
+    fetchFn: async () => ({
+      ok: false,
+      status: 402,
+      json: async () => ({ error: { message: 'credits exhausted' } })
+    })
+  });
+  const chatOut = await chatAdapter.generateJson({ system: 'sys', prompt: 'hello' });
+  assert.equal(chatOut.from, 'gemini');
+  assert.equal(chatTel.length, 1);
+  assert.equal(chatTel[0].status, 402);
+  assert.equal(chatTel[0].fallbackUsed, true);
+
+  // 3. Semantic match skips non-HF model ID ('gemini-embedding-2') and falls back on HF HTTP 402
+  const prevTok = process.env.HF_TOKEN;
+  const prevModel = process.env.HF_EMBEDDING_MODEL;
+  const prevFb = process.env.HF_FALLBACK_TO_GEMINI;
+  const prevFetch = globalThis.fetch;
+  try {
+    process.env.HF_TOKEN = 'hf_tok';
+    process.env.HF_FALLBACK_TO_GEMINI = 'true';
+    const mockEmbedClient = {
+      models: {
+        embedContent: async () => ({ embeddings: [{ values: [0.8, 0.2, 0.1] }] })
+      }
+    };
+
+    // Case A: non-HF model ID never calls fetch
+    let fetchCalls = 0;
+    process.env.HF_EMBEDDING_MODEL = 'gemini-embedding-2';
+    globalThis.fetch = async () => { fetchCalls += 1; throw new Error('Should not hit HF'); };
+    const skipTel = [];
+    const skipRes = await rankLeadsBySemanticMatch({
+      query: 'dentists',
+      leads: [{ id: 'l1', name: 'Bright Dental' }],
+      embedClient: mockEmbedClient,
+      onTelemetry: ev => skipTel.push(ev)
+    });
+    assert.equal(fetchCalls, 0);
+    assert.equal(skipRes.provider, 'gemini');
+    assert.equal(skipRes.fallbackUsed, true);
+    assert.equal(skipTel[0].fallbackUsed, true);
+
+    // Case B: valid HF model ID hits HTTP 402 and falls back to Gemini embeddings
+    process.env.HF_EMBEDDING_MODEL = 'BAAI/bge-m3';
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 402,
+      json: async () => ({ error: 'Add a card to unlock credits' })
+    });
+    const fb402Tel = [];
+    const fb402Res = await rankLeadsBySemanticMatch({
+      query: 'roofers',
+      leads: [{ id: 'l2', name: 'Summit Roofing' }],
+      embedClient: mockEmbedClient,
+      onTelemetry: ev => fb402Tel.push(ev)
+    });
+    assert.equal(fb402Res.provider, 'gemini');
+    assert.equal(fb402Res.fallbackUsed, true);
+    assert.equal(fb402Tel[0].status, 402);
+    assert.equal(fb402Tel[0].fallbackUsed, true);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevTok === undefined) delete process.env.HF_TOKEN; else process.env.HF_TOKEN = prevTok;
+    if (prevModel === undefined) delete process.env.HF_EMBEDDING_MODEL; else process.env.HF_EMBEDDING_MODEL = prevModel;
+    if (prevFb === undefined) delete process.env.HF_FALLBACK_TO_GEMINI; else process.env.HF_FALLBACK_TO_GEMINI = prevFb;
+  }
+});
+
+test('Local Transformers.js embeddings run zero-credit semantic matching with caching, probe check, and Gemini fallback', async () => {
+  const { readFile: rf } = await import('node:fs/promises');
+  const { embedLocalTexts, probeLocalEmbeddings, DEFAULT_LOCAL_EMBEDDING_MODEL } = await import('../agents/local-embeddings.mjs');
+  const { rankLeadsBySemanticMatch } = await import('../agents/semantic-match.mjs');
+
+  const fakePipelineFactory = async () => async texts => ({
+    tolist: () => texts.map(t => (/plumb|pipe/i.test(t) ? [0.95, 0.1, 0.05] : [0.05, 0.1, 0.95]))
+  });
+
+  const emb = await embedLocalTexts(['plumbing repair', 'dental clinic'], {
+    model: DEFAULT_LOCAL_EMBEDDING_MODEL,
+    pipelineFactory: fakePipelineFactory
+  });
+  assert.equal(emb.vectors.length, 2);
+  assert.equal(emb.vectors[0].length, 3);
+
+  const probe = await probeLocalEmbeddings({ pipelineFactory: fakePipelineFactory });
+  assert.equal(probe.ok, true);
+  assert.equal(probe.status, 'operational');
+  assert.equal(probe.dimensions, 3);
+  assert.match(probe.detail, /0 API credits/);
+
+  const tel = [];
+  const res = await rankLeadsBySemanticMatch({
+    query: 'emergency plumber',
+    leads: [
+      { id: 'loc-1', name: 'Apex Plumbing', industry: 'Plumbing' },
+      { id: 'loc-2', name: 'Smile Dental', industry: 'Dentistry' }
+    ],
+    localPipelineFactory: fakePipelineFactory,
+    onTelemetry: ev => tel.push(ev)
+  });
+  assert.equal(res.provider, 'local');
+  assert.equal(res.creditsUsed, 0);
+  assert.equal(res.matches[0].id, 'loc-1');
+  assert.equal(tel[0].provider, 'local');
+  assert.equal(tel[0].tokens, 0);
+
+  // If local model fails to load, falls back cleanly to Gemini embeddings
+  const failingFactory = async () => { throw new Error('Model download blocked'); };
+  const fbTel = [];
+  const fbRes = await rankLeadsBySemanticMatch({
+    query: 'roofing contractor',
+    leads: [{ id: 'loc-3', name: 'Peak Roofing', industry: 'Roofing' }],
+    localPipelineFactory: failingFactory,
+    embedClient: { models: { embedContent: async () => ({ embeddings: [{ values: [0.5, 0.5, 0.1] }] }) } },
+    onTelemetry: ev => fbTel.push(ev)
+  });
+  assert.equal(fbRes.provider, 'gemini');
+  assert.equal(fbRes.fallbackUsed, true);
+  assert.equal(fbTel[0].provider, 'local');
+  assert.equal(fbTel[0].fallbackUsed, true);
+
+  const [serverMjs, adminJs, envEx] = await Promise.all([
+    rf(new URL('../server.mjs', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.js', import.meta.url), 'utf8'),
+    rf(new URL('../.env.example', import.meta.url), 'utf8')
+  ]);
+  assert.ok(serverMjs.includes('probe_local_embeddings'));
+  assert.ok(serverMjs.includes('local_transformers'));
+  assert.ok(adminJs.includes('Local Transformers Embeddings (Zero Credits)'));
+  assert.ok(adminJs.includes('Probe Local Model'));
+  assert.ok(envEx.includes('EMBEDDING_PROVIDER=local'));
+  assert.ok(envEx.includes('LOCAL_EMBEDDING_MODEL=Xenova/all-MiniLM-L6-v2'));
+});
+
+
+
+
 

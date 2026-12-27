@@ -16,6 +16,7 @@
   "private": true,
   "dependencies": {
     "@google/genai": "^2.32.0",
+    "@huggingface/transformers": "^4.3.2",
     "crawlee": "^4.0.1"
   }
 }

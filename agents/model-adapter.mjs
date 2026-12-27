@@ -1,4 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
+import { resolveHuggingFaceConfig, createHuggingFaceAdapter } from './huggingface-adapter.mjs';
 
 function parseJsonResponse(value) {
   const text = String(value || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
@@ -412,7 +413,49 @@ export async function validateGeminiConnection({
   };
 }
 
-export function createModelAdapter({ provider = 'gemini', ...options } = {}) {
-  if (provider === 'gemini') return createGeminiAdapter(options);
+export function createModelAdapter({
+  provider = 'auto',
+  role = 'chat',
+  onTelemetry = null,
+  fallbackToGemini,
+  ...options
+} = {}) {
+  const mode = String(provider || 'auto').trim().toLowerCase();
+  if (mode === 'gemini') return createGeminiAdapter(options);
+
+  const hfCfg = resolveHuggingFaceConfig();
+  const targetModel = options.model || (role === 'fast' ? hfCfg.fastModel : hfCfg.chatModel);
+  const geminiFallback = options.fallbackAdapter !== undefined
+    ? options.fallbackAdapter
+    : (resolveGeminiApiKey().configured ? createGeminiAdapter({ apiKey: options.apiKey, fetchFn: options.fetchFn }) : null);
+  const shouldFallback = fallbackToGemini !== undefined ? Boolean(fallbackToGemini) : hfCfg.fallbackToGemini;
+
+  if (mode === 'huggingface') {
+    return createHuggingFaceAdapter({
+      model: targetModel,
+      role,
+      token: options.token || hfCfg.token,
+      fallbackAdapter: geminiFallback,
+      fallbackToGemini: shouldFallback,
+      onTelemetry,
+      fetchFn: options.fetchFn
+    });
+  }
+
+  if (mode === 'auto') {
+    if (hfCfg.tokenConfigured && targetModel) {
+      return createHuggingFaceAdapter({
+        model: targetModel,
+        role,
+        token: options.token || hfCfg.token,
+        fallbackAdapter: geminiFallback,
+        fallbackToGemini: shouldFallback,
+        onTelemetry,
+        fetchFn: options.fetchFn
+      });
+    }
+    return createGeminiAdapter(options);
+  }
+
   throw new Error(`Unsupported AI provider "${provider}".`);
 }
