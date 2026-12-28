@@ -2173,7 +2173,7 @@ async function saveAdminState(immediate = true) {
   const persistNow = async () => {
     if (supabaseConfigured) {
       try {
-        await fetch(supabaseUrl + '/rest/v1/rpc/jobhunta_save_workspace', {
+        const response = await fetch(supabaseUrl + '/rest/v1/rpc/jobhunta_save_workspace', {
           method: 'POST',
           headers: supabaseHeaders(),
           body: JSON.stringify({
@@ -2183,7 +2183,14 @@ async function saveAdminState(immediate = true) {
           }),
           signal: AbortSignal.timeout(8000)
         });
-      } catch {}
+        if (!response.ok) {
+          throw new Error(`Supabase rejected the Admin State save (HTTP ${response.status}). Check the jobhunta_save_workspace RPC and server credentials.`);
+        }
+      } catch (error) {
+        if (isServerless) throw error;
+        console.error('Supabase Admin State save failed:', error?.name === 'AbortError' ? 'request timed out' : String(error?.message || 'database request failed').slice(0, 180));
+        throw new Error('Supabase could not save Admin Settings. Check the database connection and retry.');
+      }
     }
     if (!isServerless) {
       try {
