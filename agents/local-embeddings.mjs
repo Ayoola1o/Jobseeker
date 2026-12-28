@@ -1,3 +1,6 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 export const DEFAULT_LOCAL_EMBEDDING_MODEL = 'Xenova/all-MiniLM-L6-v2';
 
 const VALID_PROVIDERS = new Set(['local', 'auto', 'huggingface', 'gemini']);
@@ -65,6 +68,11 @@ async function getExtractor(modelId, pipelineFactory = null) {
       }
       if (mod.env && typeof mod.env === 'object') {
         mod.env.allowLocalModels = true;
+        const configuredCacheDir = cleanStr(process.env.TRANSFORMERS_CACHE_DIR);
+        const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+        if (configuredCacheDir || isServerless) {
+          mod.env.cacheDir = configuredCacheDir || join(tmpdir(), 'jobhunta-transformers-cache');
+        }
       }
       const extractor = await pipelineFn('feature-extraction', cleanModel, { dtype: 'q8' });
       lastReadyAt = new Date().toISOString();

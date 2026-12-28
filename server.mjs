@@ -7,6 +7,7 @@ import {
   REDDIT_SUBREDDIT_PACKS,
   classifyRentedOrIntermediaryUrl,
   isLandingPageBuilderHost,
+  isHostedFunnelOrNewsletterUrl,
   rankMainWebsiteCandidates,
   searchList,
   googleQueries,
@@ -68,6 +69,12 @@ import { crawlBusinessWebsite, detectEcommerceStorefront } from './agents/crawle
 import { rankLeadsBySemanticMatch } from './agents/semantic-match.mjs';
 import { resolveHuggingFaceConfig, callHuggingFaceChat, probeHuggingFaceModels } from './agents/huggingface-adapter.mjs';
 import { getLocalEmbeddingSnapshot, probeLocalEmbeddings, runLocalEmbeddingsDiagnostics } from './agents/local-embeddings.mjs';
+import {
+  resolveHostedParentWebsite,
+  scoreSemanticIndustryFit,
+  classifyBusinessModelsBatch,
+  findSemanticDuplicatePairs
+} from './agents/discovery-semantics.mjs';
 import { resolveSenderIdentity, applySenderIdentityToText, applySenderIdentityToDraft } from './public/sender-identity.mjs';
 import { normalizeCustomTags, DEFAULT_STARTER_TAGS } from './public/tags.mjs';
 import { readFile, writeFile } from 'node:fs/promises';
@@ -6379,10 +6386,13 @@ async function inspectBatchWithConcurrency(candidates = [], { industry, location
         const canPromoteRoot = Boolean(
           effMode !== 'include'
           && !hierarchy?.isSharedPlatform
+          && !insp.mainWebsiteResolved
           && insp.mainWebpage
           && (hierarchy?.isDeepPage || hierarchy?.isSubdomain || hierarchy?.isLandingPage || isEcom)
         );
-        const displayWebsite = canPromoteRoot ? insp.mainWebpage : (insp.website || item.website);
+        const displayWebsite = insp.mainWebsiteResolved
+          ? (insp.website || item.website)
+          : (canPromoteRoot ? insp.mainWebpage : (insp.website || item.website));
         return {
           ...item,
           name: insp.name || item.name,
@@ -6396,8 +6406,19 @@ async function inspectBatchWithConcurrency(candidates = [], { industry, location
           rootWebsiteCombed: Boolean(insp.rootWebsiteCombed),
           rootFooterCombed: Boolean(insp.rootFooterCombed),
           rootContactCombed: Boolean(insp.rootContactCombed),
+          hostedLandingPageUrl: insp.hostedLandingPageUrl || item.hostedLandingPageUrl || '',
+          mainWebsiteResolved: Boolean(insp.mainWebsiteResolved || item.mainWebsiteResolved),
+          mainWebsiteResolution: insp.mainWebsiteResolution || item.mainWebsiteResolution || null,
+          suggestedMainWebsite: insp.suggestedMainWebsite || item.suggestedMainWebsite || '',
+          platformLinkEvidence: insp.platformLinkEvidence || item.platformLinkEvidence || null,
+          businessModel: insp.businessModel || item.businessModel || null,
+          suggestedFolder: insp.suggestedFolder || item.suggestedFolder || '',
+          discoveredPages: [...new Map([
+            ...(Array.isArray(item.discoveredPages) ? item.discoveredPages : []),
+            ...(Array.isArray(insp.discoveredPages) ? insp.discoveredPages : [])
+          ].filter(p => p?.url).map(p => [p.url, p])).values()].slice(0, 15),
           isEcommerceSite: isEcom,
-          ecommerceRootAction: isEcom && canPromoteRoot ? 'root_shown' : (canPromoteRoot ? 'root_resolved' : ''),
+          ecommerceRootAction: isEcom && canPromoteRoot ? 'root_shown' : (insp.mainWebsiteResolved ? 'parent_resolved' : (canPromoteRoot ? 'root_resolved' : '')),
           canonicalUrl: insp.canonicalUrl || displayWebsite,
           email: item.email || insp.email || '',
           emails: insp.emails || (item.email ? [item.email] : []),
@@ -6445,6 +6466,61 @@ async function inspectBatchWithConcurrency(candidates = [], { industry, location
     for (const r of settled) {
       if (r.status === 'fulfilled' && r.value && !r.value._skipEcommerce) enriched.push(r.value);
     }
+  }
+  // Batched semantic enrichment via local `@huggingface/transformers` (gracefully falls back to deterministic logic)
+  if (enriched.length && !isStopped?.()) {
+    try {
+      const enableSemantics = !process.env.DISABLE_DISCOVERY_SEMANTICS;
+      const [fitScores, models, dupPairs] = await Promise.all([
+        industry ? scoreSemanticIndustryFit(industry, enriched, { enabled: enableSemantics, timeoutMs: 3500 }) : null,
+        classifyBusinessModelsBatch(enriched, { enabled: enableSemantics, timeoutMs: 3500 }),
+        enriched.length >= 2 ? findSemanticDuplicatePairs(enriched, { enabled: enableSemantics, timeoutMs: 3500 }) : []
+      ]);
+      for (let idx = 0; idx < enriched.length; idx++) {
+        const rec = enriched[idx];
+        const model = models?.[idx] || null;
+        if (model) {
+          rec.businessModel = model;
+          rec.suggestedFolder = model.suggestedFolder || '';
+          rec.suggestedTagHint = model.tagHint || '';
+        }
+        const fit = fitScores?.[idx] || null;
+        if (fit && Number.isFinite(fit.semanticFitScore)) {
+          rec.semanticFitScore = fit.semanticFitScore;
+          rec.semanticSimilarity = fit.similarity;
+          if (rec.relevance && typeof rec.relevance.score === 'number') {
+            const baseScore = rec.relevance.score;
+            const noisePenalty = model?.isNoise ? 18 : 0;
+            const blend = Math.round(baseScore * 0.78 + fit.semanticFitScore * 0.22) - noisePenalty;
+            const finalScore = Math.max(0, Math.min(100, blend));
+            rec.relevance = {
+              ...rec.relevance,
+              score: finalScore,
+              grade: finalScore >= 80 ? 'A' : finalScore >= 65 ? 'B' : finalScore >= 50 ? 'C' : 'D',
+              semanticFitScore: fit.semanticFitScore,
+              reasons: [
+                ...(rec.relevance.reasons || []),
+                `Semantic niche fit: ${fit.semanticFitScore}% (local transformer)`,
+                ...(model?.isNoise ? ['Flagged as directory/blog/listicle noise'] : [])
+              ]
+            };
+          }
+        }
+      }
+      if (Array.isArray(dupPairs) && dupPairs.length) {
+        for (const pair of dupPairs) {
+          const target = enriched[pair.indexB];
+          const primary = enriched[pair.indexA];
+          if (target && primary && !target.semanticDuplicateOf) {
+            target.semanticDuplicateOf = {
+              website: primary.website || '',
+              name: primary.name || '',
+              similarity: pair.similarity
+            };
+          }
+        }
+      }
+    } catch {}
   }
   return enriched;
 }
@@ -6646,7 +6722,20 @@ export function buildScrapeStagePlan({
             globalQueryYieldLearner.recordOutcome({ platformId: pid, discoveredCount: counts.discovered, verifiedCount: counts.verified });
           }
 
-          const finalWave = [...verifiedBatch, ...rest].map(({ _sourcePlatformId, ...clean }) => clean);
+          // Post-inspection deduplication merges hosted funnel pages promoted to their real parent domain
+          // with any independent discovery of that same parent domain in this wave.
+          const mergedFinal = new Map();
+          for (const rawItem of [...verifiedBatch, ...rest]) {
+            const { _sourcePlatformId, ...clean } = rawItem;
+            const key = normalizeBusinessDedupeKey(clean);
+            if (!key) continue;
+            if (mergedFinal.has(key)) {
+              mergedFinal.set(key, mergeBusinessRecords(mergedFinal.get(key), clean));
+            } else {
+              mergedFinal.set(key, clean);
+            }
+          }
+          const finalWave = [...mergedFinal.values()];
           emitTelemetry?.();
           if (finalWave.length && !isStopped()) await emitBusinesses(finalWave);
         }
@@ -10557,9 +10646,140 @@ export async function inspectBusinessWebsite(rawUrl, opts = {}) {
     } catch {}
   }
 
-  const rootPlatResult = rootHtmlForEcom
-    ? inspectHtmlForPlatforms(rootHtmlForEcom, initialHierarchy?.mainWebpage || page.url, {})
-    : null;
+  let effectiveWebsite = page.url;
+  let effectiveHierarchy = initialHierarchy;
+  let hostedLandingPageUrl = '';
+  let mainWebsiteResolved = false;
+  let mainWebsiteResolution = null;
+  let suggestedMainWebsite = '';
+  let platformLinkEvidence = null;
+  let extraLandingPages = [];
+  let extraDiscoveredPages = [];
+  let extraDetectedPlatforms = [];
+  let extraRootPlatResult = null;
+  let resolvedParentHtml = '';
+  let resolvedParentHeaders = {};
+
+  // Phase 1: Resolve hosted funnel/landing/newsletter subdomains (e.g. brand.lpages.co -> brand.com)
+  // back to their verified real standalone website while keeping the hosted page as platform evidence.
+  const hostedInfo = isHostedFunnelOrNewsletterUrl(page.url);
+  const intermediaryInfo = classifyRentedOrIntermediaryUrl(page.url);
+  if (
+    opts.resolveHostedParent !== false
+    && (hostedInfo.isHostedFunnel || intermediaryInfo.kind === 'link_in_bio')
+    && initialHierarchy?.isSharedPlatform
+  ) {
+    try {
+      const parentRes = await resolveHostedParentWebsite(page.url, page.html, {
+        businessName: brandName,
+        emails,
+        socials,
+        phone,
+        fetchPageFn,
+        timeoutMs: Math.min(4200, opts.timeoutMs || 3500),
+        maxBytes: opts.maxBytes || 350 * 1024,
+        checkRobots: opts.checkRobots !== false,
+        fetchFn: opts.fetchFn,
+        lookupFn: opts.lookupFn,
+        pipelineFactory: opts.pipelineFactory,
+        maxProbes: opts.maxParentProbes ?? 3,
+        enableSemantics: opts.enableSemantics !== false
+      });
+      if (parentRes?.bestMatch) {
+        if (parentRes.status === 'verified' && parentRes.mainUrl) {
+          mainWebsiteResolved = true;
+          hostedLandingPageUrl = page.url;
+          effectiveWebsite = parentRes.mainUrl;
+          effectiveHierarchy = resolveMainWebpage(parentRes.mainUrl) || initialHierarchy;
+          resolvedParentHtml = parentRes.mainHtml || '';
+          resolvedParentHeaders = parentRes.mainHeaders || {};
+          platformLinkEvidence = parentRes.bestMatch.evidence || null;
+          mainWebsiteResolution = {
+            status: 'verified',
+            fromUrl: page.url,
+            toUrl: parentRes.mainUrl,
+            hostedPlatform: hostedInfo.platformName || intermediaryInfo.host || '',
+            tenantSlug: parentRes.tenantSlug || '',
+            score: parentRes.bestMatch.score,
+            hardSignals: parentRes.bestMatch.hardSignals,
+            reasons: parentRes.bestMatch.reasons,
+            semanticSimilarity: parentRes.bestMatch.semanticSimilarity
+          };
+          extraLandingPages = [page.url];
+          extraDiscoveredPages = [{
+            url: page.url,
+            role: hostedInfo.kind || 'hosted_landing_page',
+            platform: hostedInfo.platformName || intermediaryInfo.host || '',
+            verifiedLinkScore: parentRes.bestMatch.score,
+            discoverySource: hostedInfo.platformName || 'Hosted Page'
+          }];
+          if (hostedInfo.platformName && !platformResult.detectedPlatforms.some(p => p.name === hostedInfo.platformName)) {
+            extraDetectedPlatforms.push({
+              id: hostedInfo.host.replace(/[^a-z0-9]+/g, '_'),
+              name: hostedInfo.platformName,
+              category: hostedInfo.kind === 'hosted_newsletter' ? 'newsletter' : 'landing_funnel',
+              confidence: 95,
+              confidenceTier: 'Confirmed',
+              evidence: [`Hosted page resolved to ${parentRes.mainUrl} (${page.url})`],
+              linkedUrl: page.url
+            });
+          }
+          // Merge contacts, socials, location, and platforms from the verified real parent website
+          if (resolvedParentHtml) {
+            const parentHostname = new URL(parentRes.mainUrl).hostname;
+            const parentFooter = extractFooterAndContactCandidates(resolvedParentHtml, parentRes.mainUrl);
+            for (const fe of parentFooter.footerEmails) {
+              if (!emails.includes(fe)) emails.push(fe);
+              emailSources[fe] ||= `${parentRes.mainUrl} (Footer)`;
+            }
+            for (const he of extractEmailsFromHtml(resolvedParentHtml, parentHostname)) {
+              if (!emails.includes(he)) emails.push(he);
+              emailSources[he] ||= parentRes.mainUrl;
+            }
+            const parentStructured = extractStructuredBusinessData(resolvedParentHtml, parentRes.mainUrl, opts.searchLocation || {});
+            const parentInsights = extractWebsiteInsights(resolvedParentHtml, parentRes.mainUrl);
+            const parentSocials = extractSocialsFromHtml(resolvedParentHtml);
+            for (const key of ['facebook', 'instagram', 'linkedin', 'twitter']) {
+              if (!socials[key] && parentSocials[key]) socials[key] = parentSocials[key];
+            }
+            if (!phone && parentStructured.jsonLdPhone) phone = parentStructured.jsonLdPhone;
+            if (!contactPage && parentStructured.contactPage) contactPage = parentStructured.contactPage;
+            if (!aboutPage && parentStructured.aboutPage) aboutPage = parentStructured.aboutPage;
+            if (parentInsights.aboutSummary && parentInsights.aboutSummary.length > aboutSummary.length) {
+              aboutSummary = parentInsights.aboutSummary;
+            }
+            if (parentStructured.jsonLdName || parentInsights.brandName) {
+              brandName = parentStructured.jsonLdName || parentInsights.brandName;
+            }
+            if (parentStructured.canonicalUrl) canonicalUrl = parentStructured.canonicalUrl;
+            extraRootPlatResult = inspectHtmlForPlatforms(resolvedParentHtml, parentRes.mainUrl, {
+              responseHeaders: resolvedParentHeaders
+            });
+            rootHtmlForEcom = resolvedParentHtml;
+            parentHomepageInspected = true;
+            rootWebsiteCombed = true;
+          }
+        } else if (parentRes.status === 'suggested' && parentRes.mainUrl) {
+          suggestedMainWebsite = parentRes.mainUrl;
+          mainWebsiteResolution = {
+            status: 'suggested',
+            fromUrl: page.url,
+            toUrl: parentRes.mainUrl,
+            hostedPlatform: hostedInfo.platformName || intermediaryInfo.host || '',
+            tenantSlug: parentRes.tenantSlug || '',
+            score: parentRes.bestMatch.score,
+            hardSignals: parentRes.bestMatch.hardSignals,
+            reasons: parentRes.bestMatch.reasons,
+            semanticSimilarity: parentRes.bestMatch.semanticSimilarity
+          };
+        }
+      }
+    } catch {}
+  }
+
+  const rootPlatResult = extraRootPlatResult || (rootHtmlForEcom
+    ? inspectHtmlForPlatforms(rootHtmlForEcom, effectiveHierarchy?.mainWebpage || effectiveWebsite, {})
+    : null);
   const ecomFromPage = detectEcommerceWebsite({
     url: page.url,
     html: page.html,
@@ -10570,7 +10790,7 @@ export async function inspectBusinessWebsite(rawUrl, opts = {}) {
   });
   const ecomFromRoot = rootHtmlForEcom
     ? detectEcommerceWebsite({
-        url: initialHierarchy?.mainWebpage || page.url,
+        url: effectiveHierarchy?.mainWebpage || effectiveWebsite,
         html: rootHtmlForEcom,
         platformResult: rootPlatResult,
         detectedPlatforms: rootPlatResult?.detectedPlatforms || [],
@@ -10585,27 +10805,44 @@ export async function inspectBusinessWebsite(rawUrl, opts = {}) {
     || ecomFromPage.platform
     || null;
 
-  const primaryPlatform = platformResult.detectedPlatforms[0]?.name
-    || rootPlatResult?.detectedPlatforms?.[0]?.name
+  const mergedDetectedPlatformsMap = new Map();
+  for (const p of [
+    ...(platformResult.detectedPlatforms || []),
+    ...(rootPlatResult?.detectedPlatforms || []),
+    ...extraDetectedPlatforms
+  ]) {
+    if (!p?.id && !p?.name) continue;
+    const key = p.id || p.name.toLowerCase();
+    const prev = mergedDetectedPlatformsMap.get(key);
+    if (!prev || (Number(p.confidence) || 0) > (Number(prev.confidence) || 0)) {
+      mergedDetectedPlatformsMap.set(key, p);
+    }
+  }
+  const mergedDetectedPlatforms = [...mergedDetectedPlatformsMap.values()]
+    .sort((a, b) => (Number(b.confidence) || 0) - (Number(a.confidence) || 0));
+
+  const primaryPlatform = mergedDetectedPlatforms[0]?.name
     || insights.platform
     || resolvedEcommercePlatform
     || 'Custom / Website';
-  const topConfidence = Math.max(
-    platformResult.detectedPlatforms[0]?.confidence || 0,
-    rootPlatResult?.detectedPlatforms?.[0]?.confidence || 0
-  );
+  const topConfidence = mergedDetectedPlatforms[0]?.confidence || 0;
   const businessSnapshot = {
     name: brandName,
-    website: page.url,
+    website: effectiveWebsite,
     discoveredUrl: initialHierarchy?.discoveredUrl || parsed.href,
-    mainWebpage: initialHierarchy?.mainWebpage || '',
-    rootDomain: initialHierarchy?.rootDomain || '',
-    pageRelation: initialHierarchy?.relation || '',
-    websiteHierarchy: initialHierarchy,
+    mainWebpage: effectiveHierarchy?.mainWebpage || '',
+    rootDomain: effectiveHierarchy?.rootDomain || '',
+    pageRelation: mainWebsiteResolved ? 'hosted_parent_resolved' : (effectiveHierarchy?.relation || ''),
+    websiteHierarchy: effectiveHierarchy,
     parentHomepageInspected,
     rootWebsiteCombed,
     rootFooterCombed,
     rootContactCombed,
+    hostedLandingPageUrl,
+    mainWebsiteResolved,
+    mainWebsiteResolution,
+    suggestedMainWebsite,
+    platformLinkEvidence,
     isEcommerceSite,
     ecommerceReason: ecomFromRoot.reason || ecomFromPage.reason || '',
     canonicalUrl,
@@ -10630,19 +10867,20 @@ export async function inspectBusinessWebsite(rawUrl, opts = {}) {
     platform: primaryPlatform,
     platformConfidence: topConfidence >= 90 ? 'Confirmed' : topConfidence >= 75 ? 'High' : topConfidence >= 50 ? 'Likely' : 'Unknown',
     platformConfidenceScore: topConfidence,
-    detectedPlatforms: platformResult.detectedPlatforms,
+    detectedPlatforms: mergedDetectedPlatforms,
     platformsByCategory: platformResult.byCategory,
     ecommercePlatform: resolvedEcommercePlatform,
-    emailMarketingCrm: platformResult.byCategory.email_crm[0]?.name || null,
-    newsletterPlatform: platformResult.byCategory.newsletter[0]?.name || null,
-    landingPagePlatform: platformResult.byCategory.landing_funnel[0]?.name || null,
-    detectedLandingPages: structured.detectedLandingPages,
+    emailMarketingCrm: platformResult.byCategory.email_crm[0]?.name || rootPlatResult?.byCategory?.email_crm?.[0]?.name || null,
+    newsletterPlatform: platformResult.byCategory.newsletter[0]?.name || rootPlatResult?.byCategory?.newsletter?.[0]?.name || null,
+    landingPagePlatform: platformResult.byCategory.landing_funnel[0]?.name || extraDetectedPlatforms.find(p => p.category === 'landing_funnel')?.name || null,
+    detectedLandingPages: [...new Set([...(structured.detectedLandingPages || []), ...extraLandingPages])],
     detectedNewsletterPages: structured.detectedNewsletterPages,
+    discoveredPages: extraDiscoveredPages,
     pageTypes,
     forms: platformResult.forms,
-    techStack: [...new Set([...(insights.techStack || []), ...platformResult.detectedPlatforms.map(p => p.name)])],
+    techStack: [...new Set([...(insights.techStack || []), ...mergedDetectedPlatforms.map(p => p.name)])],
     about: aboutSummary,
-    verificationStatus: platformResult.verificationStatus,
+    verificationStatus: mainWebsiteResolved ? 'verified' : platformResult.verificationStatus,
     inspected: true,
     inspectedAt: new Date().toISOString()
   };

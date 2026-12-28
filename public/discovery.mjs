@@ -521,6 +521,106 @@ export function isLandingPageBuilderHost(urlStr = '') {
   return { isLandingBuilder: false, host: '' };
 }
 
+export const HOSTED_FUNNEL_NEWSLETTER_DOMAINS = Object.freeze([
+  ...new Set([
+    ...LANDING_PAGE_BUILDER_HOSTS,
+    'ck.page', 'kit.com', 'beehiiv.com', 'substack.com', 'ghost.io',
+    'buttondown.com', 'carrd.co'
+  ])
+]);
+
+const GENERIC_TENANT_SLUGS = new Set([
+  'www', 'app', 'api', 'blog', 'mail', 'email', 'pages', 'page', 'info',
+  'login', 'signin', 'signup', 'go', 'get', 'try', 'lp', 'promo', 'offer',
+  'offers', 'support', 'help', 'docs', 'status', 'admin', 'cdn', 'static',
+  'newsletter', 'news', 'shop', 'store', 'my', 'account', 'join', 'start',
+  'home', 'main', 'web', 'site', 'sites', 'link', 'links'
+]);
+
+const PLATFORM_SLUG_LABELS = {
+  'lpages.co': 'Leadpages',
+  'leadpages.co': 'Leadpages',
+  'leadpages.net': 'Leadpages',
+  'unbouncepages.com': 'Unbounce',
+  'pagedemo.co': 'Unbounce',
+  'clickfunnels.com': 'ClickFunnels',
+  'myclickfunnels.com': 'ClickFunnels',
+  'systeme.io': 'Systeme.io',
+  'mailchi.mp': 'Mailchimp',
+  'eepurl.com': 'Mailchimp',
+  'mailerlite.io': 'MailerLite',
+  'subscribepage.io': 'MailerLite',
+  'subscribepage.com': 'MailerLite',
+  'ck.page': 'Kit',
+  'kit.com': 'Kit',
+  'beehiiv.com': 'Beehiiv',
+  'substack.com': 'Substack',
+  'ghost.io': 'Ghost',
+  'buttondown.com': 'Buttondown',
+  'sibforms.com': 'Brevo',
+  'aweber.page': 'AWeber',
+  'gr8.com': 'GetResponse',
+  'grwebsite.com': 'GetResponse',
+  'activehosted.com': 'ActiveCampaign',
+  'constantcontactpages.com': 'Constant Contact',
+  'hubspotpagebuilder.com': 'HubSpot',
+  'hs-sites.com': 'HubSpot',
+  'webflow.io': 'Webflow',
+  'framer.website': 'Framer',
+  'framer.ai': 'Framer',
+  'carrd.co': 'Carrd',
+  'notion.site': 'Notion'
+};
+
+export function extractHostedTenantSlug(urlStr = '', matchedHost = '') {
+  try {
+    const u = new URL(urlStr);
+    const bareHost = u.hostname.toLowerCase().replace(/^www\./, '');
+    const platformHost = matchedHost || HOSTED_FUNNEL_NEWSLETTER_DOMAINS.find(h => bareHost === h || bareHost.endsWith('.' + h)) || '';
+    if (!platformHost) return '';
+    if (bareHost !== platformHost && bareHost.endsWith('.' + platformHost)) {
+      const subPrefix = bareHost.slice(0, -(platformHost.length + 1));
+      const parts = subPrefix.split('.').filter(Boolean);
+      for (let i = parts.length - 1; i >= 0; i--) {
+        const candidate = parts[i].toLowerCase().replace(/[^a-z0-9-]/g, '');
+        if (candidate.length >= 4 && !GENERIC_TENANT_SLUGS.has(candidate)) {
+          return candidate;
+        }
+      }
+      return '';
+    }
+    const segs = u.pathname.split('/').filter(Boolean);
+    for (const rawSeg of segs.slice(0, 2)) {
+      const clean = rawSeg.replace(/^@/, '').toLowerCase().replace(/[^a-z0-9-]/g, '');
+      if (clean.length >= 4 && !GENERIC_TENANT_SLUGS.has(clean)) {
+        return clean;
+      }
+    }
+  } catch {}
+  return '';
+}
+
+export function isHostedFunnelOrNewsletterUrl(urlStr = '') {
+  try {
+    const u = new URL(urlStr);
+    const bareHost = u.hostname.toLowerCase().replace(/^www\./, '');
+    for (const h of HOSTED_FUNNEL_NEWSLETTER_DOMAINS) {
+      if (bareHost === h || bareHost.endsWith('.' + h)) {
+        const isNewsletter = /^(?:beehiiv\.com|substack\.com|ghost\.io|buttondown\.com|kit\.com|ck\.page|mailchi\.mp|eepurl\.com|mailerlite\.io|subscribepage\.(?:io|com)|sibforms\.com|aweber\.page|gr8\.com|grwebsite\.com|activehosted\.com|constantcontactpages\.com)$/i.test(h);
+        const tenantSlug = extractHostedTenantSlug(urlStr, h);
+        return {
+          isHostedFunnel: true,
+          host: h,
+          platformName: PLATFORM_SLUG_LABELS[h] || h,
+          kind: isNewsletter ? 'hosted_newsletter' : 'hosted_landing_page',
+          tenantSlug
+        };
+      }
+    }
+  } catch {}
+  return { isHostedFunnel: false, host: '', platformName: '', kind: '', tenantSlug: '' };
+}
+
 function decodeBasicEntities(value = '') {
   return String(value || '')
     .replace(/&amp;/gi, '&')

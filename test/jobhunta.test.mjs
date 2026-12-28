@@ -11,6 +11,8 @@ import {
   REDDIT_SUBREDDIT_PACKS,
   classifyRentedOrIntermediaryUrl,
   isLandingPageBuilderHost,
+  isHostedFunnelOrNewsletterUrl,
+  extractHostedTenantSlug,
   rankMainWebsiteCandidates,
   getRootDomain,
   resolveMainWebpage,
@@ -3950,6 +3952,274 @@ test('Telegram threat categorization, error digest batching, interval scheduling
   assert.ok(adminJs.includes('Non-Threat Error Update Interval'));
   assert.ok(adminJs.includes('Test Threat Alert (Immediate)'));
   assert.ok(adminJs.includes('immediateThreatsEnabled'));
+});
+
+test('Phase 1: hosted funnel/newsletter detection and tenant slug extraction', () => {
+  const lp = isHostedFunnelOrNewsletterUrl('https://katewalkertraining.lpages.co/free-workshop');
+  assert.equal(lp.isHostedFunnel, true);
+  assert.equal(lp.platformName, 'Leadpages');
+  assert.equal(lp.kind, 'hosted_landing_page');
+  assert.equal(lp.tenantSlug, 'katewalkertraining');
+
+  const bh = isHostedFunnelOrNewsletterUrl('https://growthnotes.beehiiv.com/p/issue-1');
+  assert.equal(bh.isHostedFunnel, true);
+  assert.equal(bh.platformName, 'Beehiiv');
+  assert.equal(bh.kind, 'hosted_newsletter');
+  assert.equal(bh.tenantSlug, 'growthnotes');
+
+  const ml = isHostedFunnelOrNewsletterUrl('https://mailchi.mp/northgatedental/spring-offer');
+  assert.equal(ml.isHostedFunnel, true);
+  assert.equal(ml.platformName, 'Mailchimp');
+  assert.equal(ml.tenantSlug, 'northgatedental');
+
+  assert.equal(extractHostedTenantSlug('https://go.lpages.co/offer'), '');
+  assert.equal(isHostedFunnelOrNewsletterUrl('https://katewalkertraining.com').isHostedFunnel, false);
+});
+
+test('Phase 1: resolveHostedParentWebsite links Leadpages subdomain to verified main domain and guards short slug collisions', async () => {
+  const {
+    discoverParentSiteCandidates,
+    resolveHostedParentWebsite,
+    scoreParentSiteLink,
+    extractBrandPageSignature
+  } = await import('../agents/discovery-semantics.mjs');
+
+  const mockPipelineFactory = async () => async (texts) => {
+    // Deterministic normalized unit vectors based on domain/topic keywords
+    const vecs = texts.map(t => {
+      const s = String(t || '').toLowerCase();
+      const v = [
+        /kate\s*walker|counsel|supervis|therap|lpcs/.test(s) ? 1 : 0.05,
+        /bakery|bread|pastry|cafe/.test(s) ? 1 : 0.05,
+        /ecommerce|shopify|cart/.test(s) ? 1 : 0.05,
+        0.1
+      ];
+      const norm = Math.sqrt(v.reduce((a, b) => a + b * b, 0)) || 1;
+      return v.map(x => x / norm);
+    });
+    return { tolist: () => vecs };
+  };
+
+  // Case A: katewalkertraining.lpages.co with outbound link, shared email domain, and matching pixel
+  const lpHtml = `
+    <html>
+      <head>
+        <title>Free LPC Supervisor Guide | Kate Walker Training</title>
+        <script>fbq('init', '123456789012345');</script>
+      </head>
+      <body>
+        <h1>Kate Walker Training</h1>
+        <p>Continuing education and counseling supervision training for therapists.</p>
+        <a href="https://katewalkertraining.com">Visit Official Site</a>
+        <a href="mailto:hello@katewalkertraining.com">Email us</a>
+      </body>
+    </html>
+  `;
+  const mainHtml = `
+    <html>
+      <head>
+        <title>Kate Walker Training — Counseling Supervision</title>
+        <script>fbq('init', '123456789012345');</script>
+      </head>
+      <body>
+        <h1>Kate Walker Training</h1>
+        <p>Training academy and workshops for counseling supervisors.</p>
+        <a href="https://katewalkertraining.lpages.co/free-guide">Download Free Guide</a>
+        <a href="mailto:support@katewalkertraining.com">support@katewalkertraining.com</a>
+      </body>
+    </html>
+  `;
+
+  const candidates = discoverParentSiteCandidates(lpHtml, 'https://katewalkertraining.lpages.co/free-guide');
+  assert.ok(candidates.some(c => c.rootDomain === 'katewalkertraining.com'));
+
+  const res = await resolveHostedParentWebsite('https://katewalkertraining.lpages.co/free-guide', lpHtml, {
+    pipelineFactory: mockPipelineFactory,
+    fetchPageFn: async (url) => {
+      if (url.includes('katewalkertraining.com')) {
+        return { url: 'https://katewalkertraining.com/', html: mainHtml, status: 200, headers: {} };
+      }
+      return { url, html: '', status: 404, headers: {} };
+    }
+  });
+  assert.equal(res.resolved, true);
+  assert.equal(res.status, 'verified');
+  assert.equal(res.mainUrl, 'https://katewalkertraining.com/');
+  assert.ok(res.bestMatch.score >= 70);
+  assert.ok(res.bestMatch.hardSignals.includes('outbound_link'));
+  assert.ok(res.bestMatch.hardSignals.includes('reverse_backlink'));
+  assert.ok(res.bestMatch.hardSignals.includes('shared_email_domain'));
+  assert.ok(res.bestMatch.hardSignals.includes('shared_tracking_id'));
+  assert.equal(res.bestMatch.semanticUsed, true);
+
+  // Case B: Unrelated short-slug probe collision must be rejected (<45)
+  const leadSig = extractBrandPageSignature(
+    '<html><title>Apex Plumbing Offer</title><body>Emergency pipe repair.</body></html>',
+    'https://apex.lpages.co/deal'
+  );
+  const unrelatedMainSig = extractBrandPageSignature(
+    '<html><title>Apex Bakery</title><body>Artisan sourdough bread and pastries.</body></html>',
+    'https://apex.com'
+  );
+  const collisionScore = await scoreParentSiteLink(
+    leadSig,
+    unrelatedMainSig,
+    { origin: 'https://apex.com', rootDomain: 'apex.com', reasons: ['slug_probe'], fromSlugProbe: true },
+    { tenantSlug: 'apex', pipelineFactory: mockPipelineFactory }
+  );
+  assert.equal(collisionScore.status, 'rejected');
+  assert.ok(collisionScore.score < 45);
+});
+
+test('Phase 2: semantic niche fit, business-model classification, page-role ranking, deduplication, and fallback', async () => {
+  const {
+    scoreSemanticIndustryFit,
+    scoreSemanticEntitySimilarity,
+    classifyBusinessModel,
+    classifyBusinessModelsBatch,
+    rankPagesBySemanticRole,
+    findSemanticDuplicatePairs
+  } = await import('../agents/discovery-semantics.mjs');
+
+  const basisFor = text => {
+    const s = String(text || '').toLowerCase();
+    const v = [
+      /dental|dentist|clinic|medspa|plumber|roof/.test(s) ? 1 : 0.02,
+      /shopify|add to cart|ecommerce|retail|physical products|shipping|skincare|candles/.test(s) ? 1 : 0.02,
+      /coach|course|training|webinar|academy|counsel/.test(s) ? 1 : 0.02,
+      /top 10|listicle|directory|wikipedia|yelp|forum/.test(s) ? 1 : 0.02,
+      /contact|email address|phone number|inquiry form/.test(s) ? 1 : 0.02,
+      /about us|founder|leadership|company story/.test(s) ? 1 : 0.02,
+      /blog|archive|privacy|terms/.test(s) ? 1 : 0.02
+    ];
+    const norm = Math.sqrt(v.reduce((a, b) => a + b * b, 0)) || 1;
+    return v.map(x => x / norm);
+  };
+  const mockPipelineFactory = async () => async (texts) => ({ tolist: () => texts.map(basisFor) });
+
+  // 1. Semantic niche fit
+  const fit = await scoreSemanticIndustryFit('cosmetic dental clinic', [
+    { name: 'Bright Smile Dental', about: 'Cosmetic dentist clinic and Invisalign studio' },
+    { name: 'Top 10 List', about: 'Top 10 directory blog roundup on Wikipedia' }
+  ], { pipelineFactory: mockPipelineFactory });
+  assert.equal(fit.length, 2);
+  assert.ok(fit[0].semanticFitScore > fit[1].semanticFitScore, 'Clinic should outrank directory listicle');
+
+  // 2. Semantic entity similarity
+  const sim = await scoreSemanticEntitySimilarity(
+    { name: 'Glow Skincare', about: 'Shopify skincare ecommerce store' },
+    { name: 'Glow Skincare Official', about: 'Add to cart skincare retail physical products' },
+    { pipelineFactory: mockPipelineFactory }
+  );
+  assert.equal(sim.usedTransformer, true);
+  assert.ok(sim.similarity > 0.85);
+
+  // 3. Business model classification
+  const models = await classifyBusinessModelsBatch([
+    { name: 'Glow Skincare', about: 'Shopify online retail store with add to cart and free shipping' },
+    { name: 'Kate Walker Training', about: 'Online coach academy and webinar course training' },
+    { name: 'Top 10 Directory', about: 'Top 10 listicle directory blog roundup on Yelp' }
+  ], { pipelineFactory: mockPipelineFactory });
+  assert.equal(models[0].id, 'dtc_ecommerce');
+  assert.equal(models[0].source, 'transformer');
+  assert.equal(models[1].id, 'coach_creator');
+  assert.equal(models[2].isNoise, true);
+
+  // 4. Page-role ranking
+  const rankedPages = await rankPagesBySemanticRole([
+    { url: 'https://example.com/blog/news', title: 'Blog Archive', text: 'General blog article and privacy policy' },
+    { url: 'https://example.com/about', title: 'About Us', text: 'Founder story and leadership team' },
+    { url: 'https://example.com/contact', title: 'Contact Us', text: 'Email address, phone number, inquiry form' }
+  ], { pipelineFactory: mockPipelineFactory });
+  assert.equal(rankedPages[0].pageRole, 'contact');
+  assert.equal(rankedPages[1].pageRole, 'about');
+  assert.equal(rankedPages[2].pageRole, 'blog_noise');
+
+  // 5. Semantic duplicate detection across different domains
+  const dups = await findSemanticDuplicatePairs([
+    { website: 'https://glowskin.lpages.co', rootDomain: 'lpages.co', name: 'Glow Skincare', about: 'Shopify skincare ecommerce store with shipping' },
+    { website: 'https://glowskincare.com', rootDomain: 'glowskincare.com', name: 'Glow Skincare', about: 'Shopify skincare ecommerce store with shipping' },
+    { website: 'https://dentalstudio.com', rootDomain: 'dentalstudio.com', name: 'Dental Studio', about: 'Local dental clinic and cosmetic dentist' }
+  ], { pipelineFactory: mockPipelineFactory, threshold: 0.9 });
+  assert.equal(dups.length, 1);
+  assert.equal(dups[0].indexA, 0);
+  assert.equal(dups[0].indexB, 1);
+
+  // 6. Graceful fallback when transformer throws
+  const brokenFactory = async () => { throw new Error('ONNX runtime unavailable'); };
+  const fallbackFit = await scoreSemanticIndustryFit('dental clinic', [{ name: 'Smile' }], { pipelineFactory: brokenFactory });
+  assert.equal(fallbackFit, null);
+
+  const fallbackModel = await classifyBusinessModel(
+    { name: 'Shop Co', isEcommerceSite: true, about: 'Online shop' },
+    { pipelineFactory: brokenFactory }
+  );
+  assert.equal(fallbackModel.source, 'heuristic');
+  assert.equal(fallbackModel.id, 'dtc_ecommerce');
+
+  const fallbackPages = await rankPagesBySemanticRole([
+    { url: 'https://example.com/blog/post', title: 'Post' },
+    { url: 'https://example.com/contact', title: 'Contact' }
+  ], { pipelineFactory: brokenFactory });
+  assert.equal(fallbackPages[0].pageRole, 'contact');
+  assert.equal(fallbackPages[0].roleSource, 'heuristic');
+});
+
+test('Phase 1: inspectBusinessWebsite promotes verified Leadpages parent and mergeBusinessRecords preserves evidence', async () => {
+  const { inspectBusinessWebsite } = await import('../server.mjs');
+  const { mergeBusinessRecords } = await import('../public/platform-engine.mjs');
+
+  const lpHtml = `
+    <html>
+      <head><title>Kate Walker Training Free Guide</title></head>
+      <body>
+        <h1>Kate Walker Training</h1>
+        <p>Training and coaching for counseling supervisors.</p>
+        <a href="https://katewalkertraining.com">Official Website</a>
+        <a href="mailto:hello@katewalkertraining.com">hello@katewalkertraining.com</a>
+      </body>
+    </html>
+  `;
+  const mainHtml = `
+    <html>
+      <head><title>Kate Walker Training</title></head>
+      <body>
+        <h1>Kate Walker Training</h1>
+        <p>Accredited counseling supervision courses and workshops.</p>
+        <a href="https://katewalkertraining.lpages.co/free-guide">Free Guide</a>
+        <a href="mailto:info@katewalkertraining.com">info@katewalkertraining.com</a>
+      </body>
+    </html>
+  `;
+
+  const insp = await inspectBusinessWebsite('https://katewalkertraining.lpages.co/free-guide', {
+    forceRefresh: true,
+    checkCname: false,
+    combContactPages: false,
+    enableSemantics: false,
+    fetchPageFn: async (url) => {
+      if (url.includes('lpages.co')) return { url: 'https://katewalkertraining.lpages.co/free-guide', html: lpHtml, status: 200, headers: {} };
+      if (url.includes('katewalkertraining.com')) return { url: 'https://katewalkertraining.com/', html: mainHtml, status: 200, headers: {} };
+      return { url, html: '', status: 404, headers: {} };
+    }
+  });
+
+  assert.equal(insp.mainWebsiteResolved, true);
+  assert.equal(insp.website, 'https://katewalkertraining.com/');
+  assert.equal(insp.rootDomain, 'katewalkertraining.com');
+  assert.equal(insp.hostedLandingPageUrl, 'https://katewalkertraining.lpages.co/free-guide');
+  assert.ok(insp.detectedLandingPages.includes('https://katewalkertraining.lpages.co/free-guide'));
+  assert.ok(insp.detectedPlatforms.some(p => p.name === 'Leadpages'));
+  assert.ok(insp.platformLinkEvidence?.score >= 70);
+
+  // Reverse dedupe: later discovery of the standalone .com merges cleanly without dropping Leadpages evidence
+  const merged = mergeBusinessRecords(
+    { website: 'https://katewalkertraining.com', name: 'Kate Walker Training', detectedPlatforms: [] },
+    insp
+  );
+  assert.equal(merged.mainWebsiteResolved, true);
+  assert.equal(merged.hostedLandingPageUrl, 'https://katewalkertraining.lpages.co/free-guide');
+  assert.ok(merged.detectedPlatforms.some(p => p.name === 'Leadpages'));
 });
 
 

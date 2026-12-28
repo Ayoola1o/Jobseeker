@@ -1409,9 +1409,15 @@ export function mergeBusinessRecords(existing = {}, incoming = {}) {
   const detectedPlatforms = [...platMap.values()].sort((a, b) => (b.confidence || 0) - (a.confidence || 0));
 
   const mergeList = (a = [], b = [], max = 12) => [...new Set([...(a || []), ...(b || [])].filter(Boolean))].slice(0, max);
+  const preferredWebsite = (existing.mainWebsiteResolved && existing.website)
+    ? existing.website
+    : (incoming.mainWebsiteResolved && incoming.website)
+      ? incoming.website
+      : (existing.website || incoming.website || '');
 
   return {
     ...existing,
+    website: preferredWebsite,
     name: existing.name && existing.name.length >= 3 ? existing.name : (incoming.name || existing.name),
     email: existing.email || incoming.email || '',
     phone: existing.phone || incoming.phone || '',
@@ -1421,6 +1427,14 @@ export function mergeBusinessRecords(existing = {}, incoming = {}) {
     instagram: existing.instagram || incoming.instagram || '',
     linkedin: existing.linkedin || incoming.linkedin || '',
     twitter: existing.twitter || incoming.twitter || '',
+    hostedLandingPageUrl: existing.hostedLandingPageUrl || incoming.hostedLandingPageUrl || '',
+    mainWebsiteResolved: Boolean(existing.mainWebsiteResolved || incoming.mainWebsiteResolved),
+    mainWebsiteResolution: existing.mainWebsiteResolution || incoming.mainWebsiteResolution || null,
+    suggestedMainWebsite: existing.suggestedMainWebsite || incoming.suggestedMainWebsite || '',
+    platformLinkEvidence: existing.platformLinkEvidence || incoming.platformLinkEvidence || null,
+    businessModel: existing.businessModel || incoming.businessModel || null,
+    suggestedFolder: existing.suggestedFolder || incoming.suggestedFolder || '',
+    semanticFitScore: Number.isFinite(existing.semanticFitScore) ? existing.semanticFitScore : (Number.isFinite(incoming.semanticFitScore) ? incoming.semanticFitScore : undefined),
     detectedPlatforms,
     pageTypes: mergeList(existing.pageTypes, incoming.pageTypes, 12),
     detectedLandingPages: mergeList(existing.detectedLandingPages, incoming.detectedLandingPages, 12),

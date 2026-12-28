@@ -1,5 +1,6 @@
 import { CheerioCrawler, Configuration, LogLevel, MemoryStorageBackend, log } from 'crawlee';
 import { resolveCanonicalDomain } from '../public/discovery.mjs';
+import { rankPagesBySemanticRole } from './discovery-semantics.mjs';
 
 log.setLevel(LogLevel.ERROR);
 
@@ -84,6 +85,8 @@ export async function crawlBusinessWebsite({
   maxDurationMs = 10000,
   checkpoint = null,
   skipEcommerceCatalog = true,
+  prioritizePagesByRole = false,
+  pipelineFactory = null,
   signal,
   onProgress
 } = {}) {
@@ -341,12 +344,24 @@ export async function crawlBusinessWebsite({
 
   const visitedUrls = [...new Set([...priorVisited, ...newPages.map(page => page.url), ...failedSet])].slice(0, pageLimit);
   const allPageUrls = new Set(visitedUrls);
-  const pages = [...priorPages, ...newPages.map(({ html: _html, ...page }) => page)]
+  const rawPages = [...priorPages, ...newPages.map(({ html: _html, ...page }) => page)]
     .filter(page => {
       if (!page?.url || !allPageUrls.has(page.url)) return false;
       return true;
     })
     .slice(0, pageLimit);
+  let pages = rawPages;
+  if (prioritizePagesByRole && rawPages.length) {
+    try {
+      pages = await rankPagesBySemanticRole(rawPages, {
+        enabled: !process.env.DISABLE_DISCOVERY_SEMANTICS,
+        pipelineFactory,
+        timeoutMs: 3000
+      });
+    } catch {
+      pages = rawPages;
+    }
+  }
   const known = new Set([...visitedUrls, ...failedSet]);
   const pendingUrls = [...new Set([...seedUrls, ...discoveredUrls])]
     .filter(url => !known.has(url))
