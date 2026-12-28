@@ -71,9 +71,7 @@ import { resolveHuggingFaceConfig, callHuggingFaceChat, probeHuggingFaceModels }
 import { getLocalEmbeddingSnapshot, probeLocalEmbeddings, runLocalEmbeddingsDiagnostics } from './agents/local-embeddings.mjs';
 import {
   resolveHostedParentWebsite,
-  scoreSemanticIndustryFit,
-  classifyBusinessModelsBatch,
-  findSemanticDuplicatePairs
+  enrichBusinessesSemanticallyBatch
 } from './agents/discovery-semantics.mjs';
 import { resolveSenderIdentity, applySenderIdentityToText, applySenderIdentityToDraft } from './public/sender-identity.mjs';
 import { normalizeCustomTags, DEFAULT_STARTER_TAGS } from './public/tags.mjs';
@@ -3507,6 +3505,30 @@ async function notifyTelegramOnOutage(info = {}) {
   return dispatchTelegramToAdmins(formatTelegramOutageAlert(info), { kind: 'outage' });
 }
 
+function removeFlushedPendingTelegramErrors(adminState, flushedSnapshot = []) {
+  if (!Array.isArray(adminState?.opsMeta?.pendingTelegramErrors) || !Array.isArray(flushedSnapshot) || !flushedSnapshot.length) {
+    return;
+  }
+  const flushedCounts = new Map();
+  for (const item of flushedSnapshot) {
+    if (!item?.fp) continue;
+    flushedCounts.set(item.fp, (flushedCounts.get(item.fp) || 0) + (Number(item.count) || 1));
+  }
+  const remaining = [];
+  for (const cur of adminState.opsMeta.pendingTelegramErrors) {
+    const sentCount = flushedCounts.get(cur.fp) || 0;
+    if (!sentCount) {
+      remaining.push(cur);
+      continue;
+    }
+    const curCount = Number(cur.count) || 1;
+    if (curCount > sentCount) {
+      remaining.push({ ...cur, count: curCount - sentCount });
+    }
+  }
+  adminState.opsMeta.pendingTelegramErrors = remaining;
+}
+
 let telegramDigestTickRunning = false;
 async function checkScheduledTelegramDigests(nowMs = Date.now()) {
   if (telegramDigestTickRunning) return { skipped: true };
@@ -3521,13 +3543,13 @@ async function checkScheduledTelegramDigests(nowMs = Date.now()) {
   try {
     const sent = [];
     if (errorDigestDue) {
-      const snapshot = pendingErrors.slice();
+      const snapshot = pendingErrors.map(item => ({ ...item }));
       const res = await dispatchTelegramToAdmins(
         formatTelegramErrorDigest(snapshot, rt.errorDigestInterval || '30m'),
         { kind: 'error_digest' }
       );
       if (res.ok) {
-        s.opsMeta.pendingTelegramErrors = [];
+        removeFlushedPendingTelegramErrors(s, snapshot);
         saveAdminState(false).catch(() => {});
       }
       sent.push({ kind: 'error_digest', ok: res.ok, count: snapshot.length });
@@ -6467,15 +6489,15 @@ async function inspectBatchWithConcurrency(candidates = [], { industry, location
       if (r.status === 'fulfilled' && r.value && !r.value._skipEcommerce) enriched.push(r.value);
     }
   }
-  // Batched semantic enrichment via local `@huggingface/transformers` (gracefully falls back to deterministic logic)
+  // Single-pass batched semantic enrichment via local `@huggingface/transformers` (gracefully falls back to deterministic logic)
   if (enriched.length && !isStopped?.()) {
     try {
       const enableSemantics = !process.env.DISABLE_DISCOVERY_SEMANTICS;
-      const [fitScores, models, dupPairs] = await Promise.all([
-        industry ? scoreSemanticIndustryFit(industry, enriched, { enabled: enableSemantics, timeoutMs: 3500 }) : null,
-        classifyBusinessModelsBatch(enriched, { enabled: enableSemantics, timeoutMs: 3500 }),
-        enriched.length >= 2 ? findSemanticDuplicatePairs(enriched, { enabled: enableSemantics, timeoutMs: 3500 }) : []
-      ]);
+      const { fitScores, models, dupPairs } = await enrichBusinessesSemanticallyBatch(enriched, {
+        industry,
+        enabled: enableSemantics,
+        timeoutMs: 3500
+      });
       for (let idx = 0; idx < enriched.length; idx++) {
         const rec = enriched[idx];
         const model = models?.[idx] || null;
@@ -16529,6 +16551,7 @@ export async function handleRequest(req, res) {
       const kind = String(body?.kind || 'summary').trim().toLowerCase();
       const overview = await computeAdminOverview();
       let text = '';
+      let flushedErrorSnapshot = null;
       if (kind === 'threat') {
         text = formatTelegramErrorAlert({
           severity: 'critical',
@@ -16544,15 +16567,12 @@ export async function handleRequest(req, res) {
         const s = getAdminState();
         const rt = resolveTelegramRuntimeConfig(s);
         const queued = Array.isArray(s.opsMeta?.pendingTelegramErrors) ? s.opsMeta.pendingTelegramErrors : [];
-        const itemsToSend = queued.length ? queued.slice() : [
+        flushedErrorSnapshot = queued.length ? queued.map(item => ({ ...item })) : null;
+        const itemsToSend = flushedErrorSnapshot || [
           { category: 'external_scrape', label: 'External Website Scrape Error', route: '/api/enrich', message: 'Remote site timed out after 7s (simulated)', count: 4 },
           { category: 'provider_transient', label: 'Search/External Provider Transient Error', route: '/api/search', message: 'Tavily returned HTTP 429; fell back to Bing (simulated)', count: 2 }
         ];
-        text = formatTelegramErrorDigest(itemsToSend, queued.length ? (rt.errorDigestInterval || '30m') : 'test sample');
-        if (queued.length) {
-          s.opsMeta.pendingTelegramErrors = [];
-          await saveAdminState(false).catch(() => {});
-        }
+        text = formatTelegramErrorDigest(itemsToSend, flushedErrorSnapshot ? (rt.errorDigestInterval || '30m') : 'test sample');
       } else if (kind === 'error') {
         text = formatTelegramErrorAlert({
           severity: 'error',
@@ -16612,6 +16632,10 @@ export async function handleRequest(req, res) {
           telegram: sanitizeTelegramPublicConfig(getAdminState()),
           results: delivery.results || []
         }, 502);
+      }
+      if (flushedErrorSnapshot?.length) {
+        removeFlushedPendingTelegramErrors(getAdminState(), flushedErrorSnapshot);
+        await saveAdminState(false).catch(() => {});
       }
       logAdminAudit(adminRecord.email, 'telegram_test', '', `Sent test Telegram ${kind} alert`);
       return json({

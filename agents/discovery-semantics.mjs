@@ -408,22 +408,34 @@ export async function scoreParentSiteLink(leadSig, mainSig, candidateMeta = {}, 
   const tenantSlug = String(options.tenantSlug || extractHostedTenantSlug(leadSig?.url || '') || '').toLowerCase();
 
   // Hard signal 1: Outbound / canonical / og:url / JSON-LD link from lead page -> main site
-  const hasExplicitLink = candReasons.some(r =>
-    ['outbound_link', 'canonical_link', 'og_url', 'jsonld_same_as'].includes(r)
+  const isLegalPenalized = candReasons.includes('legal_or_utility_penalty');
+  const hasStrongLinkSignal = candReasons.some(r =>
+    ['canonical_link', 'og_url', 'jsonld_same_as', 'website_cta_label', 'header_nav_footer_or_logo'].includes(r)
   );
-  if (hasExplicitLink) {
+  const hasPlainOutbound = candReasons.includes('outbound_link');
+  if (!isLegalPenalized && hasStrongLinkSignal) {
     score += 40;
     hardSignals.push('outbound_link');
     reasons.push('Hosted page links directly to main domain');
+  } else if (!isLegalPenalized && hasPlainOutbound) {
+    score += 25;
+    hardSignals.push('outbound_link');
+    reasons.push('Hosted page links to candidate domain');
   }
 
-  // Hard signal 2: Reverse backlink from main site -> hosted lead page
+  // Hard signal 2: Reverse backlink from main site -> hosted lead page (URL boundary safe)
   const mainHtmlLower = String(mainSig?.rawHtmlLower || '');
+  const escapeRegex = str => String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const hasHostBoundaryMatch = target => {
+    if (!target || !mainHtmlLower) return false;
+    const re = new RegExp(`(?:^|["'/\\s=:(@])${escapeRegex(target)}(?:["'/?#&\\s)]|$)`, 'i');
+    return re.test(mainHtmlLower);
+  };
   const hasReverseBacklink = Boolean(
     mainHtmlLower
     && (
-      (leadHost && !HOSTED_FUNNEL_NEWSLETTER_DOMAINS.includes(leadHost) && mainHtmlLower.includes(leadHost))
-      || (leadUrlNorm && leadUrlNorm.length > 14 && mainHtmlLower.includes(leadUrlNorm.replace(/^https?:\/\//, '')))
+      (leadHost && !HOSTED_FUNNEL_NEWSLETTER_DOMAINS.includes(leadHost) && hasHostBoundaryMatch(leadHost))
+      || (leadUrlNorm && leadUrlNorm.length > 14 && hasHostBoundaryMatch(leadUrlNorm.replace(/^https?:\/\//, '')))
     )
   );
   if (hasReverseBacklink) {
@@ -759,6 +771,34 @@ function businessToSemanticText(biz = {}) {
   return parts.join('. ').replace(/\s+/g, ' ').trim().slice(0, 1200);
 }
 
+function computeNameTokens(name = '') {
+  const stop = new Set(['the', 'and', 'for', 'with', 'inc', 'llc', 'ltd', 'co', 'com', 'official', 'site', 'home', 'services', 'service', 'company', 'group', 'studio', 'shop', 'store']);
+  return new Set(
+    String(name || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .split(/\s+/)
+      .filter(tok => tok.length >= 3 && !stop.has(tok))
+  );
+}
+
+function shareBrandOrContactSignal(a = {}, b = {}) {
+  const norm = v => String(v || '').trim().toLowerCase();
+  if (norm(a.email) && norm(a.email) === norm(b.email)) return true;
+  const phoneA = String(a.phone || '').replace(/\D/g, '').slice(-10);
+  const phoneB = String(b.phone || '').replace(/\D/g, '').slice(-10);
+  if (phoneA.length >= 7 && phoneA === phoneB) return true;
+  for (const key of ['instagram', 'facebook', 'linkedin', 'twitter']) {
+    if (norm(a[key]) && norm(a[key]) === norm(b[key])) return true;
+  }
+  const tokA = computeNameTokens(a.name || '');
+  const tokB = computeNameTokens(b.name || '');
+  for (const t of tokA) {
+    if (tokB.has(t)) return true;
+  }
+  return false;
+}
+
 /**
  * Scores how well a batch of businesses matches the user's discovery intent
  * using local transformer embeddings. Returns `null` when unavailable.
@@ -766,16 +806,21 @@ function businessToSemanticText(biz = {}) {
 export async function scoreSemanticIndustryFit(searchIntent = '', businesses = [], options = {}) {
   const intent = String(searchIntent || '').trim();
   if (!intent || !Array.isArray(businesses) || !businesses.length) return null;
-  const bizTexts = businesses.map(businessToSemanticText);
-  const vectors = await embedTextsWithCache([intent, ...bizTexts], {
-    enabled: options.enabled !== false,
-    pipelineFactory: options.pipelineFactory,
-    timeoutMs: options.timeoutMs || DEFAULT_EMBED_TIMEOUT_MS
-  });
-  if (!vectors || !vectors[0]) return null;
-  const qVec = vectors[0];
+  let qVec = options.precomputedIntentVector || null;
+  let bizVecs = options.precomputedBusinessVectors || null;
+  if (!qVec || !bizVecs) {
+    const bizTexts = businesses.map(businessToSemanticText);
+    const vectors = await embedTextsWithCache([intent, ...bizTexts], {
+      enabled: options.enabled !== false,
+      pipelineFactory: options.pipelineFactory,
+      timeoutMs: options.timeoutMs || DEFAULT_EMBED_TIMEOUT_MS
+    });
+    if (!vectors || !vectors[0]) return null;
+    qVec = vectors[0];
+    bizVecs = vectors.slice(1);
+  }
   return businesses.map((_, idx) => {
-    const bVec = vectors[idx + 1];
+    const bVec = bizVecs[idx];
     if (!bVec) return null;
     const sim = cosineSimilarity(qVec, bVec);
     const fitScore = Math.round(clamp(((sim - 0.15) / 0.65) * 100, 0, 100));
@@ -846,23 +891,30 @@ function classifyBusinessModelHeuristic(bizOrText = {}) {
  */
 export async function classifyBusinessModelsBatch(businesses = [], options = {}) {
   if (!Array.isArray(businesses) || !businesses.length) return [];
-  const bizTexts = businesses.map(businessToSemanticText);
   const protoTexts = BUSINESS_MODEL_PROTOTYPES.map(p => p.description);
-  const vectors = options.enabled === false
-    ? null
-    : await embedTextsWithCache([...protoTexts, ...bizTexts], {
-        enabled: true,
-        pipelineFactory: options.pipelineFactory,
-        timeoutMs: options.timeoutMs || DEFAULT_EMBED_TIMEOUT_MS
-      });
-
-  if (!vectors || protoTexts.some((_, i) => !vectors[i])) {
+  let protoVecs = options.precomputedProtoVectors || null;
+  let bizVecs = options.precomputedBusinessVectors || null;
+  if (!protoVecs || !bizVecs) {
+    const bizTexts = businesses.map(businessToSemanticText);
+    const vectors = options.enabled === false
+      ? null
+      : await embedTextsWithCache([...protoTexts, ...bizTexts], {
+          enabled: true,
+          pipelineFactory: options.pipelineFactory,
+          timeoutMs: options.timeoutMs || DEFAULT_EMBED_TIMEOUT_MS
+        });
+    if (!vectors || protoTexts.some((_, i) => !vectors[i])) {
+      return businesses.map(b => classifyBusinessModelHeuristic(b));
+    }
+    protoVecs = vectors.slice(0, protoTexts.length);
+    bizVecs = vectors.slice(protoTexts.length);
+  }
+  if (protoVecs.length !== protoTexts.length || protoVecs.some(v => !Array.isArray(v))) {
     return businesses.map(b => classifyBusinessModelHeuristic(b));
   }
 
-  const protoVecs = vectors.slice(0, protoTexts.length);
   return businesses.map((biz, idx) => {
-    const bVec = vectors[protoTexts.length + idx];
+    const bVec = bizVecs[idx];
     if (!bVec) return classifyBusinessModelHeuristic(biz);
     let bestProto = BUSINESS_MODEL_PROTOTYPES[0];
     let bestSim = -1;
@@ -961,28 +1013,32 @@ export async function rankPagesBySemanticRole(pages = [], options = {}) {
 
 /**
  * Identifies likely cross-URL duplicate businesses via semantic embedding similarity.
+ * Guards against short boilerplate false positives by requiring sufficient text length
+ * and at least one shared brand-name token or contact/social identifier.
  */
 export async function findSemanticDuplicatePairs(businesses = [], options = {}) {
   if (!Array.isArray(businesses) || businesses.length < 2) return [];
   const threshold = Number.isFinite(options.threshold) ? options.threshold : 0.86;
+  const minTextLength = Number.isFinite(options.minTextLength) ? options.minTextLength : 40;
   const texts = businesses.map(businessToSemanticText);
-  const vectors = options.enabled === false
+  const vectors = options.precomputedBusinessVectors || (options.enabled === false
     ? null
     : await embedTextsWithCache(texts, {
         enabled: true,
         pipelineFactory: options.pipelineFactory,
         timeoutMs: options.timeoutMs || DEFAULT_EMBED_TIMEOUT_MS
-      });
+      }));
   if (!vectors) return [];
 
   const pairs = [];
   for (let i = 0; i < businesses.length; i++) {
-    if (!vectors[i]) continue;
+    if (!vectors[i] || texts[i].length < minTextLength) continue;
     for (let j = i + 1; j < businesses.length; j++) {
-      if (!vectors[j]) continue;
+      if (!vectors[j] || texts[j].length < minTextLength) continue;
       const a = businesses[i];
       const b = businesses[j];
       if (a.rootDomain && b.rootDomain && a.rootDomain === b.rootDomain) continue;
+      if (!shareBrandOrContactSignal(a, b)) continue;
       const sim = cosineSimilarity(vectors[i], vectors[j]);
       if (sim >= threshold) {
         pairs.push({
@@ -996,4 +1052,45 @@ export async function findSemanticDuplicatePairs(businesses = [], options = {}) 
     }
   }
   return pairs.sort((a, b) => b.similarity - a.similarity);
+}
+
+/**
+ * Single-pass semantic enrichment for a discovery wave: embeds query intent,
+ * business model prototypes, and business texts in ONE batched transformer call.
+ */
+export async function enrichBusinessesSemanticallyBatch(businesses = [], { industry = '', enabled = true, pipelineFactory = null, timeoutMs = DEFAULT_EMBED_TIMEOUT_MS } = {}) {
+  if (!Array.isArray(businesses) || !businesses.length) {
+    return { fitScores: null, models: [], dupPairs: [] };
+  }
+  const intent = String(industry || '').trim();
+  const protoTexts = BUSINESS_MODEL_PROTOTYPES.map(p => p.description);
+  const bizTexts = businesses.map(businessToSemanticText);
+  const inputs = [...(intent ? [intent] : []), ...protoTexts, ...bizTexts];
+  const vectors = enabled === false
+    ? null
+    : await embedTextsWithCache(inputs, { enabled: true, pipelineFactory, timeoutMs });
+
+  const intentOffset = intent ? 1 : 0;
+  const intentVec = intent && vectors ? vectors[0] : null;
+  const protoVecs = vectors ? vectors.slice(intentOffset, intentOffset + protoTexts.length) : null;
+  const bizVecs = vectors ? vectors.slice(intentOffset + protoTexts.length) : null;
+
+  const fitScores = intentVec && bizVecs
+    ? await scoreSemanticIndustryFit(intent, businesses, {
+        precomputedIntentVector: intentVec,
+        precomputedBusinessVectors: bizVecs
+      })
+    : null;
+  const models = await classifyBusinessModelsBatch(businesses, {
+    enabled: false,
+    precomputedProtoVectors: protoVecs,
+    precomputedBusinessVectors: bizVecs
+  });
+  const dupPairs = bizVecs && businesses.length >= 2
+    ? await findSemanticDuplicatePairs(businesses, {
+        precomputedBusinessVectors: bizVecs
+      })
+    : [];
+
+  return { fitScores, models, dupPairs };
 }

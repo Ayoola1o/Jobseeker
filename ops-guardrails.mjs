@@ -867,7 +867,7 @@ export function classifyTelegramErrorThreat(ev = {}) {
       actionHint: 'Check server logs, memory RSS, and recent deployment; trigger restart if degraded.'
     };
   }
-  if (/\b(cap reached|cap breach|spending cap|quota exhausted|100%)\b/i.test(hay)) {
+  if (/\b(cap reached|cap breach|spending cap|quota exhausted)\b|(?<!\d)100%/i.test(hay)) {
     return {
       tier: 'threat',
       category: 'ai_cap_breach',

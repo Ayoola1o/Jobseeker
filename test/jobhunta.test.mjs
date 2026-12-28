@@ -3008,11 +3008,13 @@ test('Hugging Face AI telemetry, diagnostics card, and INFO/WARNING/ERROR/CRITIC
   const { rankLeadsBySemanticMatch } = await import('../agents/semantic-match.mjs');
 
   // Test Hugging Face telemetry callback on success and HTTP 429 failure
+  const prevEmbedProvider = process.env.EMBEDDING_PROVIDER;
   const prevToken = process.env.HF_TOKEN;
   const prevModel = process.env.HF_EMBEDDING_MODEL;
   const prevFetch = globalThis.fetch;
   const telemetryEvents = [];
   try {
+    process.env.EMBEDDING_PROVIDER = 'huggingface';
     process.env.HF_TOKEN = 'hf_test_token_123';
     process.env.HF_EMBEDDING_MODEL = 'sentence-transformers/all-MiniLM-L6-v2';
 
@@ -3056,6 +3058,8 @@ test('Hugging Face AI telemetry, diagnostics card, and INFO/WARNING/ERROR/CRITIC
     assert.equal(telemetryEvents[1].status, 429);
   } finally {
     globalThis.fetch = prevFetch;
+    if (prevEmbedProvider === undefined) delete process.env.EMBEDDING_PROVIDER;
+    else process.env.EMBEDDING_PROVIDER = prevEmbedProvider;
     if (prevToken === undefined) delete process.env.HF_TOKEN;
     else process.env.HF_TOKEN = prevToken;
     if (prevModel === undefined) delete process.env.HF_EMBEDDING_MODEL;
@@ -3355,11 +3359,13 @@ test('Hugging Face HTTP 402 falls back gracefully to Gemini chat/embeddings with
   assert.equal(chatTel[0].fallbackUsed, true);
 
   // 3. Semantic match skips non-HF model ID ('gemini-embedding-2') and falls back on HF HTTP 402
+  const prevEmbedProvider = process.env.EMBEDDING_PROVIDER;
   const prevTok = process.env.HF_TOKEN;
   const prevModel = process.env.HF_EMBEDDING_MODEL;
   const prevFb = process.env.HF_FALLBACK_TO_GEMINI;
   const prevFetch = globalThis.fetch;
   try {
+    process.env.EMBEDDING_PROVIDER = 'huggingface';
     process.env.HF_TOKEN = 'hf_tok';
     process.env.HF_FALLBACK_TO_GEMINI = 'true';
     const mockEmbedClient = {
@@ -3404,6 +3410,7 @@ test('Hugging Face HTTP 402 falls back gracefully to Gemini chat/embeddings with
     assert.equal(fb402Tel[0].fallbackUsed, true);
   } finally {
     globalThis.fetch = prevFetch;
+    if (prevEmbedProvider === undefined) delete process.env.EMBEDDING_PROVIDER; else process.env.EMBEDDING_PROVIDER = prevEmbedProvider;
     if (prevTok === undefined) delete process.env.HF_TOKEN; else process.env.HF_TOKEN = prevTok;
     if (prevModel === undefined) delete process.env.HF_EMBEDDING_MODEL; else process.env.HF_EMBEDDING_MODEL = prevModel;
     if (prevFb === undefined) delete process.env.HF_FALLBACK_TO_GEMINI; else process.env.HF_FALLBACK_TO_GEMINI = prevFb;
@@ -4220,6 +4227,70 @@ test('Phase 1: inspectBusinessWebsite promotes verified Leadpages parent and mer
   assert.equal(merged.mainWebsiteResolved, true);
   assert.equal(merged.hostedLandingPageUrl, 'https://katewalkertraining.lpages.co/free-guide');
   assert.ok(merged.detectedPlatforms.some(p => p.name === 'Leadpages'));
+});
+
+test('Review fixes: 100% threat regex, legal link dampening, reverse-backlink boundary, boilerplate dup guard, and single-pass semantic batch', async () => {
+  const { classifyTelegramErrorThreat } = await import('../ops-guardrails.mjs');
+  const {
+    extractBrandPageSignature,
+    scoreParentSiteLink,
+    findSemanticDuplicatePairs,
+    enrichBusinessesSemanticallyBatch
+  } = await import('../agents/discovery-semantics.mjs');
+
+  // 1. "100%" triggers ai_cap_breach threat
+  const capThreat = classifyTelegramErrorThreat({ severity: 'error', message: 'Daily AI spend reached 100% of limit' });
+  assert.equal(capThreat.tier, 'threat');
+  assert.equal(capThreat.category, 'ai_cap_breach');
+
+  // 2. Legal/utility penalized outbound link does NOT get +40 hard ownership signal
+  const leadSig = extractBrandPageSignature('<html><title>Offer</title><body><a href="https://vendor-cookie.com/privacy">Privacy</a></body></html>', 'https://brand.lpages.co/offer');
+  const vendorSig = extractBrandPageSignature('<html><title>Vendor</title><body>Cookie tool for mybrand.lpages.co/other</body></html>', 'https://vendor-cookie.com');
+  const legalScore = await scoreParentSiteLink(
+    leadSig,
+    vendorSig,
+    { origin: 'https://vendor-cookie.com', rootDomain: 'vendor-cookie.com', reasons: ['outbound_link', 'legal_or_utility_penalty'] },
+    { enableSemantics: false }
+  );
+  assert.ok(!legalScore.hardSignals.includes('outbound_link'));
+  assert.ok(!legalScore.hardSignals.includes('reverse_backlink'));
+  assert.equal(legalScore.status, 'rejected');
+
+  // 3. Boilerplate short/unrelated duplicate guard prevents false positives
+  const makeVecFactory = () => {
+    let calls = 0;
+    const factory = async () => async texts => ({
+      tolist: () => texts.map(t => {
+        const s = String(t || '').toLowerCase();
+        const v = [/plumb/.test(s) ? 1 : 0.1, /shop|ecommerce/.test(s) ? 1 : 0.1, 0.1];
+        const norm = Math.sqrt(v.reduce((a, b) => a + b * b, 0)) || 1;
+        return v.map(x => x / norm);
+      })
+    });
+    const countingFactory = async (...args) => {
+      calls += 1;
+      return factory(...args);
+    };
+    return { countingFactory, getCalls: () => calls };
+  };
+
+  const { countingFactory, getCalls } = makeVecFactory();
+  const unrelatedBoilerplate = await findSemanticDuplicatePairs([
+    { website: 'https://a.com', rootDomain: 'a.com', name: 'Alpha Drain', about: 'Residential plumbing services and emergency repairs in town' },
+    { website: 'https://b.com', rootDomain: 'b.com', name: 'Zulu Pipe', about: 'Residential plumbing services and emergency repairs in town' }
+  ], { pipelineFactory: countingFactory, threshold: 0.85 });
+  assert.equal(unrelatedBoilerplate.length, 0, 'Unrelated brands with generic copy must not be flagged as duplicates');
+
+  // 4. Single-pass enrichment embeds in ONE pipeline call
+  const { countingFactory: batchFactory, getCalls: getBatchCalls } = makeVecFactory();
+  const batchRes = await enrichBusinessesSemanticallyBatch([
+    { website: 'https://glow.lpages.co', rootDomain: 'lpages.co', name: 'Glow Skin', about: 'Shopify skincare ecommerce store with free shipping' },
+    { website: 'https://glowskin.com', rootDomain: 'glowskin.com', name: 'Glow Skin', about: 'Shopify skincare ecommerce store with free shipping' }
+  ], { industry: 'skincare ecommerce', pipelineFactory: batchFactory });
+  assert.equal(getBatchCalls(), 1, 'Single-pass enrichment should invoke local transformer pipeline once');
+  assert.equal(batchRes.fitScores.length, 2);
+  assert.equal(batchRes.models.length, 2);
+  assert.equal(batchRes.dupPairs.length, 1);
 });
 
 
