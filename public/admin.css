@@ -1760,7 +1760,12 @@ body {
   border-right: 1px solid rgba(226, 255, 244, .1);
   padding: 20px 14px;
   backdrop-filter: blur(18px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
+.admin-sidebar::-webkit-scrollbar { display: none; }
 .sidebar-brand { border-bottom-color: rgba(226, 255, 244, .1); }
 .sidebar-brand small { color: #6ee7b7; letter-spacing: .12em; }
 .sidebar-section-lbl {
