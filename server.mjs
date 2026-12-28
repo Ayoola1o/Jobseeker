@@ -88,6 +88,8 @@ import {
   resolveTelegramRuntimeConfig,
   sanitizeTelegramPublicConfig,
   formatTelegramErrorAlert,
+  formatTelegramErrorDigest,
+  classifyTelegramErrorThreat,
   formatTelegramPaymentAlert,
   formatTelegramSignupAlert,
   formatTelegramOutageAlert,
@@ -95,6 +97,8 @@ import {
   formatTelegramSummaryAlert,
   formatTelegramReport,
   sendTelegramMessage,
+  isBotSelfChatId,
+  getTelegramRecentChats,
   verifyTelegramWebhookSecret,
   verifyTelegramBot,
   setTelegramWebhook,
@@ -3392,6 +3396,8 @@ async function dispatchTelegramToAdmins(text = '', { kind = 'manual' } = {}) {
   s.opsConfig.telegram.lastDeliveryError = anyOk ? '' : firstErr;
   if (anyOk) {
     if (kind === 'error') s.opsConfig.telegram.lastErrorSentAt = nowIso;
+    if (kind === 'error_digest') s.opsConfig.telegram.lastErrorDigestSentAt = nowIso;
+    if (kind === 'threat') s.opsConfig.telegram.lastThreatSentAt = nowIso;
     if (kind === 'payment') s.opsConfig.telegram.lastPaymentSentAt = nowIso;
     if (kind === 'signup') s.opsConfig.telegram.lastSignupSentAt = nowIso;
     if (kind === 'outage') s.opsConfig.telegram.lastOutageSentAt = nowIso;
@@ -3407,15 +3413,68 @@ async function notifyTelegramOnError(ev = {}) {
   const s = getAdminState();
   const rt = resolveTelegramRuntimeConfig(s);
   if (!rt.enabled || !rt.ready || !rt.errorAlertsEnabled) return { skipped: true };
+  const threat = classifyTelegramErrorThreat(ev);
   const sevOrder = { info: 0, warn: 1, warning: 1, error: 2, critical: 3 };
   const evSev = sevOrder[String(ev.severity || 'error').toLowerCase()] ?? 2;
   const minSev = sevOrder[String(rt.minErrorSeverity || 'error').toLowerCase()] ?? 2;
-  if (evSev < minSev) return { skipped: true };
-  const lastMs = rt.lastErrorSentAt ? Date.parse(rt.lastErrorSentAt) : 0;
-  if (lastMs && (Date.now() - lastMs) < (Number(rt.errorCooldownSec) || 60) * 1000) {
-    return { skipped: true, reason: 'cooldown' };
+
+  // CRITICAL THREATS bypass minimum severity & digest batching when immediateThreatsEnabled is ON!
+  if (threat.immediate && rt.immediateThreatsEnabled) {
+    const dedupeKey = `${threat.category}:${String(ev.route || '').slice(0, 60)}`;
+    if (!s.opsMeta.threatLastSentByKey || typeof s.opsMeta.threatLastSentByKey !== 'object') {
+      s.opsMeta.threatLastSentByKey = {};
+    }
+    const lastKeyMs = s.opsMeta.threatLastSentByKey[dedupeKey] ? Date.parse(s.opsMeta.threatLastSentByKey[dedupeKey]) : 0;
+    const cooldownMs = Math.max(15, Number(rt.threatCooldownSec) || 60) * 1000;
+    if (lastKeyMs && (Date.now() - lastKeyMs) < cooldownMs) {
+      return { skipped: true, reason: 'threat_cooldown', tier: 'threat', category: threat.category };
+    }
+    s.opsMeta.threatLastSentByKey[dedupeKey] = new Date().toISOString();
+    // Prune stale dedupe keys
+    const keys = Object.keys(s.opsMeta.threatLastSentByKey);
+    if (keys.length > 100) {
+      for (const oldKey of keys.slice(0, keys.length - 100)) delete s.opsMeta.threatLastSentByKey[oldKey];
+    }
+    return dispatchTelegramToAdmins(formatTelegramErrorAlert({ ...ev, threat }), { kind: 'threat' });
   }
-  return dispatchTelegramToAdmins(formatTelegramErrorAlert(ev), { kind: 'error' });
+
+  if (evSev < minSev) return { skipped: true };
+
+  // Immediate delivery mode for non-threat errors
+  if (rt.errorDigestInterval === 'immediate') {
+    const lastMs = rt.lastErrorSentAt ? Date.parse(rt.lastErrorSentAt) : 0;
+    if (lastMs && (Date.now() - lastMs) < (Number(rt.errorCooldownSec) || 60) * 1000) {
+      return { skipped: true, reason: 'cooldown' };
+    }
+    return dispatchTelegramToAdmins(formatTelegramErrorAlert({ ...ev, threat }), { kind: 'error' });
+  }
+
+  // Batched digest mode: deduplicate & buffer until errorDigestInterval elapses
+  if (!Array.isArray(s.opsMeta.pendingTelegramErrors)) s.opsMeta.pendingTelegramErrors = [];
+  const fp = `${threat.category}:${String(ev.route || '')}:${String(ev.message || '').slice(0, 80)}`;
+  const existing = s.opsMeta.pendingTelegramErrors.find(item => item.fp === fp);
+  if (existing) {
+    existing.count = (Number(existing.count) || 1) + 1;
+    existing.lastSeenAt = new Date().toISOString();
+  } else {
+    s.opsMeta.pendingTelegramErrors.push({
+      fp,
+      category: threat.category,
+      label: threat.label,
+      severity: String(ev.severity || 'error').toLowerCase(),
+      source: String(ev.source || 'server'),
+      route: String(ev.route || '').slice(0, 120),
+      message: String(ev.message || '').slice(0, 220),
+      count: 1,
+      firstSeenAt: new Date().toISOString(),
+      lastSeenAt: new Date().toISOString()
+    });
+    if (s.opsMeta.pendingTelegramErrors.length > 100) {
+      s.opsMeta.pendingTelegramErrors.shift();
+    }
+  }
+  saveAdminState(false).catch(() => {});
+  return { queued: true, tier: 'routine', category: threat.category, pendingCount: s.opsMeta.pendingTelegramErrors.length };
 }
 
 async function notifyTelegramOnPayment(tx = {}) {
@@ -3446,24 +3505,42 @@ async function checkScheduledTelegramDigests(nowMs = Date.now()) {
   if (telegramDigestTickRunning) return { skipped: true };
   const s = getAdminState();
   const rt = resolveTelegramRuntimeConfig(s);
+  const pendingErrors = Array.isArray(s.opsMeta?.pendingTelegramErrors) ? s.opsMeta.pendingTelegramErrors : [];
+  const errorDigestDue = pendingErrors.length > 0 && isTelegramDigestDue(rt, 'error_digest', nowMs);
   const summaryDue = isTelegramDigestDue(rt, 'summary', nowMs);
   const reportDue = isTelegramDigestDue(rt, 'report', nowMs);
-  if (!summaryDue && !reportDue) return { skipped: true };
+  if (!errorDigestDue && !summaryDue && !reportDue) return { skipped: true };
   telegramDigestTickRunning = true;
   try {
-    const overview = await computeAdminOverview();
     const sent = [];
-    if (summaryDue) {
-      const label = rt.summaryInterval === 'hourly'
-        ? 'Hourly Ops Summary'
-        : (rt.summaryInterval === 'weekly' ? 'Weekly Ops Summary' : 'Daily Health Digest');
-      const res = await dispatchTelegramToAdmins(formatTelegramSummaryAlert(overview, label), { kind: 'summary' });
-      sent.push({ kind: 'summary', ok: res.ok });
+    if (errorDigestDue) {
+      const snapshot = pendingErrors.slice();
+      const res = await dispatchTelegramToAdmins(
+        formatTelegramErrorDigest(snapshot, rt.errorDigestInterval || '30m'),
+        { kind: 'error_digest' }
+      );
+      if (res.ok) {
+        s.opsMeta.pendingTelegramErrors = [];
+        saveAdminState(false).catch(() => {});
+      }
+      sent.push({ kind: 'error_digest', ok: res.ok, count: snapshot.length });
     }
-    if (reportDue) {
-      const win = LOG_WINDOWS.includes(rt.reportCadence) ? rt.reportCadence : 'weekly';
-      const res = await dispatchTelegramToAdmins(formatTelegramReport(overview, win), { kind: 'report' });
-      sent.push({ kind: 'report', ok: res.ok });
+    if (summaryDue || reportDue) {
+      const overview = await computeAdminOverview();
+      if (summaryDue) {
+        const label = rt.summaryInterval === 'hourly'
+          ? 'Hourly Ops Summary'
+          : (rt.summaryInterval === '6h'
+              ? '6-Hour Ops Summary'
+              : (rt.summaryInterval === 'weekly' ? 'Weekly Ops Summary' : 'Daily Health Digest'));
+        const res = await dispatchTelegramToAdmins(formatTelegramSummaryAlert(overview, label), { kind: 'summary' });
+        sent.push({ kind: 'summary', ok: res.ok });
+      }
+      if (reportDue) {
+        const win = LOG_WINDOWS.includes(rt.reportCadence) ? rt.reportCadence : 'weekly';
+        const res = await dispatchTelegramToAdmins(formatTelegramReport(overview, win), { kind: 'report' });
+        sent.push({ kind: 'report', ok: res.ok });
+      }
     }
     return { ok: true, sent };
   } finally {
@@ -16078,10 +16155,15 @@ export async function handleRequest(req, res) {
       }
       if (body?.telegram && typeof body.telegram === 'object') {
         const nextTg = { ...cfg.telegram };
+        const prevChatId = nextTg.chatId;
+        const prevToken = nextTg.botToken;
         if (body.telegram.enabled !== undefined) nextTg.enabled = Boolean(body.telegram.enabled);
         if (body.telegram.chatId !== undefined) nextTg.chatId = String(body.telegram.chatId || '').trim();
         if (Array.isArray(body.telegram.extraChatIds)) nextTg.extraChatIds = body.telegram.extraChatIds;
         if (body.telegram.errorAlertsEnabled !== undefined) nextTg.errorAlertsEnabled = Boolean(body.telegram.errorAlertsEnabled);
+        if (body.telegram.immediateThreatsEnabled !== undefined) nextTg.immediateThreatsEnabled = Boolean(body.telegram.immediateThreatsEnabled);
+        if (body.telegram.threatCooldownSec !== undefined) nextTg.threatCooldownSec = body.telegram.threatCooldownSec;
+        if (body.telegram.errorDigestInterval !== undefined) nextTg.errorDigestInterval = String(body.telegram.errorDigestInterval);
         if (body.telegram.paymentAlertsEnabled !== undefined) nextTg.paymentAlertsEnabled = Boolean(body.telegram.paymentAlertsEnabled);
         if (body.telegram.signupAlertsEnabled !== undefined) nextTg.signupAlertsEnabled = Boolean(body.telegram.signupAlertsEnabled);
         if (body.telegram.outageAlertsEnabled !== undefined) nextTg.outageAlertsEnabled = Boolean(body.telegram.outageAlertsEnabled);
@@ -16097,6 +16179,20 @@ export async function handleRequest(req, res) {
         else if (typeof body.telegram.botToken === 'string' && body.telegram.botToken.trim()) nextTg.botToken = body.telegram.botToken.trim();
         if (body.telegram.clearWebhookSecret) nextTg.webhookSecret = '';
         else if (typeof body.telegram.webhookSecret === 'string' && body.telegram.webhookSecret.trim()) nextTg.webhookSecret = body.telegram.webhookSecret.trim();
+        const activeTokenForCheck = nextTg.botToken || String(process.env.TELEGRAM_BOT_TOKEN || '').trim();
+        if (activeTokenForCheck && nextTg.chatId && isBotSelfChatId(activeTokenForCheck, nextTg.chatId)) {
+          return json({
+            ok: false,
+            error: "Admin Chat ID cannot be the bot's own ID (Telegram blocks bots from messaging themselves). Use your personal or group Chat ID — click 'Detect Chat IDs' after sending /start to your bot."
+          }, 400);
+        }
+        if (activeTokenForCheck && Array.isArray(nextTg.extraChatIds)) {
+          nextTg.extraChatIds = nextTg.extraChatIds.filter(id => !isBotSelfChatId(activeTokenForCheck, id));
+        }
+        if (nextTg.chatId !== prevChatId || nextTg.botToken !== prevToken) {
+          nextTg.lastDeliveryOk = null;
+          nextTg.lastDeliveryError = '';
+        }
         cfg.telegram = nextTg;
         updatedSections.push('telegram');
       }
@@ -16195,7 +16291,31 @@ export async function handleRequest(req, res) {
       const kind = String(body?.kind || 'summary').trim().toLowerCase();
       const overview = await computeAdminOverview();
       let text = '';
-      if (kind === 'error') {
+      if (kind === 'threat') {
+        text = formatTelegramErrorAlert({
+          severity: 'critical',
+          source: 'security',
+          route: '/api/admin/telegram/test',
+          method: 'POST',
+          userEmail: adminRecord.email,
+          message: 'Simulated SSRF / unauthorized admin security threat (bypasses error digest interval).',
+          count: 1,
+          time: new Date().toISOString()
+        });
+      } else if (kind === 'error_digest') {
+        const s = getAdminState();
+        const rt = resolveTelegramRuntimeConfig(s);
+        const queued = Array.isArray(s.opsMeta?.pendingTelegramErrors) ? s.opsMeta.pendingTelegramErrors : [];
+        const itemsToSend = queued.length ? queued.slice() : [
+          { category: 'external_scrape', label: 'External Website Scrape Error', route: '/api/enrich', message: 'Remote site timed out after 7s (simulated)', count: 4 },
+          { category: 'provider_transient', label: 'Search/External Provider Transient Error', route: '/api/search', message: 'Tavily returned HTTP 429; fell back to Bing (simulated)', count: 2 }
+        ];
+        text = formatTelegramErrorDigest(itemsToSend, queued.length ? (rt.errorDigestInterval || '30m') : 'test sample');
+        if (queued.length) {
+          s.opsMeta.pendingTelegramErrors = [];
+          await saveAdminState(false).catch(() => {});
+        }
+      } else if (kind === 'error') {
         text = formatTelegramErrorAlert({
           severity: 'error',
           source: 'server',
@@ -16262,6 +16382,16 @@ export async function handleRequest(req, res) {
         delivered: delivery.results.filter(r => r.ok).length,
         telegram: sanitizeTelegramPublicConfig(getAdminState())
       });
+    }
+    if (req.method === 'POST' && path === '/api/admin/telegram/detect-chats') {
+      await requireAdmin(session);
+      const s = getAdminState();
+      const rt = resolveTelegramRuntimeConfig(s);
+      if (!rt.tokenConfigured) {
+        return json({ ok: false, error: 'Telegram Bot Token is not configured.', chats: [] }, 400);
+      }
+      const detected = await getTelegramRecentChats({ botToken: rt.botToken });
+      return json(detected, detected.ok ? 200 : 502);
     }
     if (req.method === 'POST' && path === '/api/admin/telegram/verify') {
       const adminRecord = await requireAdmin(session);

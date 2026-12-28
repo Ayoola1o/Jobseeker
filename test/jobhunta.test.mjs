@@ -3784,6 +3784,174 @@ test('Telegram webhook helpers, real-time alert formatters, and Admin Settings p
   assert.ok(iconsMjs.includes('activity:'));
 });
 
+test('Telegram self-chat-ID guard blocks bot messaging itself and getTelegramRecentChats discovers valid DM/group chats', async () => {
+  const {
+    isBotSelfChatId,
+    sendTelegramMessage,
+    getTelegramRecentChats
+  } = await import('../ops-guardrails.mjs');
+
+  assert.equal(isBotSelfChatId('123456789:ABC_def', '123456789'), true);
+  assert.equal(isBotSelfChatId('123456789:ABC_def', '987654321'), false);
+  assert.equal(isBotSelfChatId('123456789:ABC_def', '-100123456789'), false);
+
+  let fetchCalled = false;
+  const selfBlocked = await sendTelegramMessage({
+    botToken: '123456789:ABC_def',
+    chatId: '123456789',
+    text: 'Test',
+    fetchFn: async () => { fetchCalled = true; return { ok: true, json: async () => ({ ok: true }) }; }
+  });
+  assert.equal(selfBlocked.ok, false);
+  assert.equal(fetchCalled, false, 'Should reject bot self-chat ID locally before hitting Telegram');
+  assert.match(selfBlocked.error, /cannot message themselves/i);
+
+  const detected = await getTelegramRecentChats({
+    botToken: '123456789:ABC_def',
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        result: [
+          { message: { chat: { id: 123456789, type: 'private', first_name: 'SelfBot' }, text: '/start' } },
+          { message: { chat: { id: 555666777, type: 'private', first_name: 'Ayoola', username: 'ayoola' }, text: '/start' } },
+          { message: { chat: { id: -5573515732, type: 'group', title: 'Job Hunta AI' }, text: '' } }
+        ]
+      })
+    })
+  });
+  assert.equal(detected.ok, true);
+  assert.equal(detected.chats.length, 2, 'Should filter out the bot self ID and return DM + group');
+  assert.equal(detected.chats[0].id, '555666777');
+  assert.equal(detected.chats[1].id, '-5573515732');
+
+  const webhookErr = await getTelegramRecentChats({
+    botToken: '123456789:ABC_def',
+    fetchFn: async () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({ ok: false, description: "Conflict: can't use getUpdates method while webhook is active" })
+    })
+  });
+  assert.equal(webhookErr.ok, false);
+  assert.match(webhookErr.error, /webhook is currently active/i);
+
+  const { readFile: rf } = await import('node:fs/promises');
+  const [serverMjs, adminJs] = await Promise.all([
+    rf(new URL('../server.mjs', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.js', import.meta.url), 'utf8')
+  ]);
+  assert.ok(serverMjs.includes("path === '/api/admin/telegram/detect-chats'"));
+  assert.ok(serverMjs.includes('isBotSelfChatId(activeTokenForCheck, nextTg.chatId)'));
+  assert.ok(adminJs.includes('Detect Chat IDs'));
+});
+
+test('Telegram threat categorization, error digest batching, interval scheduling, and /threats command', async () => {
+  const {
+    DEFAULT_TELEGRAM_CONFIG,
+    TELEGRAM_ERROR_DIGEST_INTERVALS,
+    classifyTelegramErrorThreat,
+    formatTelegramErrorAlert,
+    formatTelegramErrorDigest,
+    getTelegramIntervalMs,
+    isTelegramDigestDue,
+    buildTelegramCommandReply,
+    normalizeOpsState
+  } = await import('../ops-guardrails.mjs');
+
+  // Defaults & intervals
+  assert.equal(DEFAULT_TELEGRAM_CONFIG.immediateThreatsEnabled, true);
+  assert.equal(DEFAULT_TELEGRAM_CONFIG.errorDigestInterval, '30m');
+  assert.ok(TELEGRAM_ERROR_DIGEST_INTERVALS.includes('immediate'));
+  assert.ok(TELEGRAM_ERROR_DIGEST_INTERVALS.includes('5m'));
+  assert.ok(TELEGRAM_ERROR_DIGEST_INTERVALS.includes('6h'));
+  assert.equal(getTelegramIntervalMs('5m'), 5 * 60_000);
+  assert.equal(getTelegramIntervalMs('6h'), 6 * 3_600_000);
+
+  // Normalization preserves valid values and falls back on invalid ones
+  const normValid = normalizeOpsState({ opsConfig: { telegram: { errorDigestInterval: '15m', summaryInterval: '6h', threatCooldownSec: 90 } } });
+  assert.equal(normValid.opsConfig.telegram.errorDigestInterval, '15m');
+  assert.equal(normValid.opsConfig.telegram.summaryInterval, '6h');
+  assert.equal(normValid.opsConfig.telegram.threatCooldownSec, 90);
+  const normBad = normalizeOpsState({ opsConfig: { telegram: { errorDigestInterval: 'invalid', threatCooldownSec: 1 } } });
+  assert.equal(normBad.opsConfig.telegram.errorDigestInterval, '30m');
+  assert.equal(normBad.opsConfig.telegram.threatCooldownSec, 15);
+
+  // Immediate threat classifications
+  assert.equal(classifyTelegramErrorThreat({ severity: 'error', message: 'Blocked SSRF attempt to 169.254.169.254' }).category, 'security_attack');
+  assert.equal(classifyTelegramErrorThreat({ severity: 'error', message: 'Invalid Telegram webhook secret' }).immediate, true);
+  assert.equal(classifyTelegramErrorThreat({ severity: 'error', message: 'Paystack webhook signature mismatch' }).category, 'billing_critical');
+  assert.equal(classifyTelegramErrorThreat({ severity: 'error', message: 'Supabase RPC jobhunta_save_workspace failed' }).category, 'database_outage');
+  assert.equal(classifyTelegramErrorThreat({ severity: 'error', message: 'Gemini API key not valid (401)' }).category, 'credential_failure');
+  assert.equal(classifyTelegramErrorThreat({ severity: 'error', message: 'unhandledRejection: fatal crash' }).category, 'process_crash');
+  assert.equal(classifyTelegramErrorThreat({ severity: 'warn', message: 'AI spending cap reached (100%)' }).category, 'ai_cap_breach');
+  assert.equal(classifyTelegramErrorThreat({ severity: 'critical', message: 'Unexpected system fault' }).category, 'critical_system');
+
+  // Routine (batched) error classifications
+  const scrapeErr = classifyTelegramErrorThreat({ severity: 'error', route: '/api/enrich', message: 'Website scrape timed out after 7s' });
+  assert.equal(scrapeErr.immediate, false);
+  assert.equal(scrapeErr.category, 'external_scrape');
+
+  const providerErr = classifyTelegramErrorThreat({ severity: 'error', route: '/api/search', message: 'Tavily returned HTTP 429' });
+  assert.equal(providerErr.immediate, false);
+  assert.equal(providerErr.category, 'provider_transient');
+
+  const valErr = classifyTelegramErrorThreat({ severity: 'warn', route: '/api/lead', message: 'Enter a valid email' });
+  assert.equal(valErr.immediate, false);
+  assert.equal(valErr.category, 'validation_warning');
+
+  // Formatting
+  const threatMsg = formatTelegramErrorAlert({ severity: 'critical', source: 'security', route: '/api/enrich', message: 'Private network address blocked' });
+  assert.match(threatMsg, /\[THREAT · IMMEDIATE\]/);
+  assert.match(threatMsg, /Action:/);
+
+  const digestEmpty = formatTelegramErrorDigest([], '30m');
+  assert.match(digestEmpty, /No non-threat errors/);
+
+  const digestText = formatTelegramErrorDigest([
+    { category: 'external_scrape', label: 'External Website Scrape Error', route: '/api/enrich', message: 'Timed out', count: 3 },
+    { category: 'provider_transient', label: 'Search/External Provider Transient Error', route: '/api/search', message: 'HTTP 429', count: 2 }
+  ], '15m');
+  assert.match(digestText, /Total: 5 routine error/);
+  assert.match(digestText, /×3/);
+  assert.match(digestText, /×2/);
+
+  // Digest interval due checks
+  const now = Date.parse('2026-12-29T00:00:00Z');
+  assert.equal(isTelegramDigestDue({ enabled: true, ready: true, errorAlertsEnabled: true, errorDigestInterval: 'immediate' }, 'error_digest', now), false);
+  assert.equal(isTelegramDigestDue({ enabled: true, ready: true, errorAlertsEnabled: true, errorDigestInterval: '30m', lastErrorDigestSentAt: '2026-12-28T23:45:00Z' }, 'error_digest', now), false);
+  assert.equal(isTelegramDigestDue({ enabled: true, ready: true, errorAlertsEnabled: true, errorDigestInterval: '30m', lastErrorDigestSentAt: '2026-12-28T23:20:00Z' }, 'error_digest', now), true);
+  assert.equal(isTelegramDigestDue({ enabled: true, ready: true, summaryAlertsEnabled: true, summaryInterval: '6h', lastSummarySentAt: '2026-12-28T17:30:00Z' }, 'summary', now), true);
+
+  // /threats bot command
+  const threatsReply = buildTelegramCommandReply('/threats', {
+    errorEvents: [
+      { resolved: false, severity: 'error', message: 'Supabase connection refused', count: 2 },
+      { resolved: false, severity: 'error', route: '/api/enrich', message: 'Website scrape timed out', count: 5 }
+    ],
+    unusualUsageEvents: [{ resolved: false, userEmail: 'spam@example.com', reason: 'Burst traffic 90/min' }]
+  });
+  assert.match(threatsReply, /Active Threats \(2\)/);
+  assert.match(threatsReply, /Database Outage/);
+  assert.match(threatsReply, /Security Anomaly/);
+  assert.ok(!threatsReply.includes('Website scrape timed out'), 'Routine errors should not appear under /threats');
+
+  // Verify wiring in server.mjs and public/admin.js
+  const { readFile: rf } = await import('node:fs/promises');
+  const [serverMjs, adminJs] = await Promise.all([
+    rf(new URL('../server.mjs', import.meta.url), 'utf8'),
+    rf(new URL('../public/admin.js', import.meta.url), 'utf8')
+  ]);
+  assert.ok(serverMjs.includes('classifyTelegramErrorThreat(ev)'));
+  assert.ok(serverMjs.includes("kind === 'error_digest'"));
+  assert.ok(serverMjs.includes("kind === 'threat'"));
+  assert.ok(serverMjs.includes('pendingTelegramErrors'));
+  assert.ok(adminJs.includes('Non-Threat Error Update Interval'));
+  assert.ok(adminJs.includes('Test Threat Alert (Immediate)'));
+  assert.ok(adminJs.includes('immediateThreatsEnabled'));
+});
+
 
 
 

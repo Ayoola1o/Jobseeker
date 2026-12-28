@@ -55,6 +55,7 @@ let localDiagResult = null;
 let localDiagRunning = false;
 let tgVerifyResult = null;
 let tgWebhookInfo = null;
+let tgDetectedChats = null;
 
 function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
   const tgCard = el('section', '', 'card stack');
@@ -77,8 +78,13 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
         ? `Last delivery failed: ${tgCfg.lastDeliveryError || 'Check token & chat ID'}`
         : `Connected & active · Token source: ${tgCfg.tokenSource || 'saved'} · Webhook secret: ${tgCfg.webhookSecretConfigured ? 'Configured' : 'Not set'}`;
   tgStatusBox.append(el('strong', tgHeadline));
+  if (tgCfg.lastDeliveryOk === false && /send messages to the bot|own ID/i.test(tgCfg.lastDeliveryError || '')) {
+    tgStatusBox.append(el('small', 'Fix: Click "Detect Chat IDs" below to grab your personal or group Chat ID (not the bot ID), then click Save Telegram Settings.'));
+  }
   const fmtAt = iso => (iso ? new Date(iso).toLocaleString() : 'Never');
   tgStatusBox.append(el('small', [
+    `Threat: ${fmtAt(tgCfg.lastThreatSentAt)}`,
+    `Error Digest: ${fmtAt(tgCfg.lastErrorDigestSentAt)} (${tgCfg.pendingErrorCount || 0} queued)`,
     `Error: ${fmtAt(tgCfg.lastErrorSentAt)}`,
     `Payment: ${fmtAt(tgCfg.lastPaymentSentAt)}`,
     `Signup: ${fmtAt(tgCfg.lastSignupSentAt)}`,
@@ -114,6 +120,7 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
     : '123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ';
   const botTokF = field('Telegram Bot Token', 'botToken', '', { type: 'password', placeholder: botTokPlaceholder, autocomplete: 'new-password' });
   const chatIdF = field('Admin Chat ID', 'chatId', tgCfg.chatId || '', { placeholder: '-100123456789 or 987654321' });
+  chatIdF.append(el('small', 'Use a person or group chat ID, not another bot’s ID. Open your bot and send /start first; for group alerts, add the bot to the group.', 'card-sub'));
   tgGrid.append(botTokF, chatIdF);
 
   const tgExtraGrid = el('div', '', 'grid-2');
@@ -134,14 +141,23 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
     return { row, inp };
   };
   const errCheck = makeCheck('System Errors & Exceptions', tgCfg.errorAlertsEnabled !== false);
+  const threatCheck = makeCheck('🚨 Threats & Critical Errors — Send Immediately (bypass digest interval)', tgCfg.immediateThreatsEnabled !== false);
   const payCheck = makeCheck('Payment Webhooks (Charges & Refunds)', tgCfg.paymentAlertsEnabled !== false);
   const sigCheck = makeCheck('New User Registrations', tgCfg.signupAlertsEnabled !== false);
   const outCheck = makeCheck('AI Worker & Python Outages', tgCfg.outageAlertsEnabled !== false);
   const anoCheck = makeCheck('Security & Rate-Limit Anomalies', tgCfg.anomalyAlertsEnabled !== false);
   const sumCheck = makeCheck('Scheduled Summary Digests', tgCfg.summaryAlertsEnabled !== false);
   const repCheck = makeCheck('Scheduled Performance Reports', tgCfg.reportsEnabled !== false);
-  eventsGrid.append(errCheck.row, payCheck.row, sigCheck.row, outCheck.row, anoCheck.row, sumCheck.row, repCheck.row);
+  eventsGrid.append(threatCheck.row, errCheck.row, payCheck.row, sigCheck.row, outCheck.row, anoCheck.row, sumCheck.row, repCheck.row);
   eventsWrap.append(eventsGrid);
+
+  const threatPolicyNote = el('div', '', 'tg-status-strip');
+  threatPolicyNote.append(
+    el('strong', 'Alert Priority & Delivery Tiers'),
+    el('small', 'Immediate Threats (bypass digest): Security attacks / SSRF / webhook tampering, Database outages, Auth/API credential failures, Payment/billing failures, Runtime crashes & AI spend cap breaches.'),
+    el('small', 'Batched Error Digest (follows Error Update Interval): Remote scrape timeouts, search provider 429 fallbacks, validation warnings, and minor application errors — grouped into one message with no phone spam.')
+  );
+  eventsWrap.append(threatPolicyNote);
 
   const tgSchedGrid = el('div', '', 'ai-routing-grid');
   const makeTgSel = (lbl, cur, opts) => {
@@ -154,13 +170,24 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
     w.append(s);
     return { w, s };
   };
+  const errDigestIntSel = makeTgSel('Non-Threat Error Update Interval', tgCfg.errorDigestInterval || '30m', [
+    ['immediate', 'Immediate (each error)'],
+    ['5m', 'Every 5 minutes (batched)'],
+    ['15m', 'Every 15 minutes (batched)'],
+    ['30m', 'Every 30 minutes (Recommended)'],
+    ['hourly', 'Hourly (batched)'],
+    ['6h', 'Every 6 hours (batched)'],
+    ['daily', 'Daily digest (batched)']
+  ]);
+  const threatCooldownF = field('Threat Dedupe Cooldown (sec)', 'threatCooldownSec', String(tgCfg.threatCooldownSec ?? 60), { type: 'number', min: '15', max: '600' });
   const minSevSel = makeTgSel('Minimum Error Severity', tgCfg.minErrorSeverity || 'error', [
     ['warn', 'Warning & above'],
     ['error', 'Error & Critical'],
     ['critical', 'Critical only']
   ]);
-  const sumIntSel = makeTgSel('Summary Digest Interval', tgCfg.summaryInterval || 'daily', [
+  const sumIntSel = makeTgSel('Activity Summary Interval', tgCfg.summaryInterval || 'daily', [
     ['hourly', 'Hourly'],
+    ['6h', 'Every 6 hours'],
     ['daily', 'Daily'],
     ['weekly', 'Weekly']
   ]);
@@ -170,7 +197,7 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
     ['monthly', 'Monthly'],
     ['yearly', 'Yearly']
   ]);
-  tgSchedGrid.append(minSevSel.w, sumIntSel.w, repCadSel.w);
+  tgSchedGrid.append(errDigestIntSel.w, threatCooldownF, minSevSel.w, sumIntSel.w, repCadSel.w);
 
   // Webhook URL & Registration Controls
   const defaultWebhookUrl = tgCfg.webhookUrlOverride || `${location.origin}/api/telegram/webhook`;
@@ -225,6 +252,9 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
         chatId: chatIdF.lastChild.value.trim(),
         extraChatIds: extraChatsF.lastChild.value.split(',').map(x => x.trim()).filter(Boolean),
         errorCooldownSec: Number(cooldownF.lastChild.value) || 60,
+        threatCooldownSec: Number(threatCooldownF.lastChild.value) || 60,
+        errorDigestInterval: errDigestIntSel.s.value,
+        immediateThreatsEnabled: threatCheck.inp.checked,
         minErrorSeverity: minSevSel.s.value,
         summaryInterval: sumIntSel.s.value,
         reportCadence: repCadSel.s.value,
@@ -266,7 +296,40 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
     }
   }, 'btn-soft', 'shieldCheck');
 
-  tgActs.append(saveTgBtn, verifyTgBtn);
+  const detectChatsBtn = btn('Detect Chat IDs', async () => {
+    detectChatsBtn.disabled = true;
+    try {
+      const res = await api('/api/admin/telegram/detect-chats', {});
+      tgDetectedChats = res;
+      if (Array.isArray(res.chats) && res.chats.length) {
+        toast(`Found ${res.chats.length} Telegram chat(s)! Click one to fill Admin Chat ID.`);
+      } else {
+        toast('No chats found yet — open your bot in Telegram and send /start first.', true);
+      }
+    } catch (err) {
+      tgDetectedChats = { ok: false, error: err.message, chats: [] };
+      toast(err.message || 'Could not detect Telegram chats.', true);
+    } finally {
+      detectChatsBtn.disabled = false;
+      renderCurrentPage();
+    }
+  }, 'btn-soft', 'search');
+
+  tgActs.append(saveTgBtn, verifyTgBtn, detectChatsBtn);
+  if (tgDetectedChats && Array.isArray(tgDetectedChats.chats) && tgDetectedChats.chats.length) {
+    const picker = el('div', '', 'tg-status-strip');
+    picker.append(el('strong', 'Detected Telegram Chats (click to use):'));
+    const pickRow = el('div', '', 'actions');
+    for (const c of tgDetectedChats.chats) {
+      const tag = `${c.type === 'private' ? 'DM' : 'Group'}: ${c.label} (${c.id})`;
+      pickRow.append(btn(`Use ${tag}`, () => {
+        chatIdF.lastChild.value = c.id;
+        toast(`Filled Admin Chat ID with ${c.id} — click Save Telegram Settings.`);
+      }, 'btn-secondary btn-sm'));
+    }
+    picker.append(pickRow);
+    tgForm.append(picker);
+  }
   if (tgCfg.tokenSource === 'saved') {
     tgActs.append(btn('Clear Saved Token', () => {
       openConfirmDialog({
@@ -305,6 +368,8 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
   };
   const testActs = el('div', '', 'actions');
   testActs.append(
+    btn('Test Threat Alert (Immediate)', () => sendTgTest('threat', 'immediate threat alert'), 'btn-danger btn-sm', 'shieldAlert'),
+    btn(tgCfg.pendingErrorCount ? `Flush Error Digest (${tgCfg.pendingErrorCount})` : 'Test Error Digest', () => sendTgTest('error_digest', 'error digest'), 'btn-secondary btn-sm', 'fileText'),
     btn('Test System Error', () => sendTgTest('error', 'system error alert'), 'btn-secondary btn-sm', 'alertTriangle'),
     btn('Test Payment Webhook', () => sendTgTest('payment', 'payment webhook alert'), 'btn-secondary btn-sm', 'zap'),
     btn('Test New User Signup', () => sendTgTest('signup', 'new user registration alert'), 'btn-secondary btn-sm', 'users'),

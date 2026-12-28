@@ -46,6 +46,9 @@ export const DEFAULT_AUTO_RESTART = Object.freeze({
   autoResetCircuitOnProbe: true
 });
 
+export const TELEGRAM_ERROR_DIGEST_INTERVALS = Object.freeze(['immediate', '5m', '15m', '30m', 'hourly', '6h', 'daily']);
+export const TELEGRAM_SUMMARY_INTERVALS = Object.freeze(['hourly', '6h', 'daily', 'weekly']);
+
 export const DEFAULT_TELEGRAM_CONFIG = Object.freeze({
   enabled: false,
   botToken: '',
@@ -54,6 +57,9 @@ export const DEFAULT_TELEGRAM_CONFIG = Object.freeze({
   webhookSecret: '',
   webhookUrlOverride: '',
   errorAlertsEnabled: true,
+  immediateThreatsEnabled: true,
+  threatCooldownSec: 60,
+  errorDigestInterval: '30m',
   paymentAlertsEnabled: true,
   signupAlertsEnabled: true,
   outageAlertsEnabled: true,
@@ -67,6 +73,8 @@ export const DEFAULT_TELEGRAM_CONFIG = Object.freeze({
   lastSummarySentAt: null,
   lastReportSentAt: null,
   lastErrorSentAt: null,
+  lastErrorDigestSentAt: null,
+  lastThreatSentAt: null,
   lastPaymentSentAt: null,
   lastSignupSentAt: null,
   lastOutageSentAt: null,
@@ -206,6 +214,11 @@ export function normalizeOpsState(adminState) {
     webhookSecret: String(tg.webhookSecret || '').trim().slice(0, 128),
     webhookUrlOverride: String(tg.webhookUrlOverride || '').trim().slice(0, 300),
     errorAlertsEnabled: tg.errorAlertsEnabled !== false,
+    immediateThreatsEnabled: tg.immediateThreatsEnabled !== false,
+    threatCooldownSec: clampNum(tg.threatCooldownSec, DEFAULT_TELEGRAM_CONFIG.threatCooldownSec, 15, 600),
+    errorDigestInterval: TELEGRAM_ERROR_DIGEST_INTERVALS.includes(tg.errorDigestInterval)
+      ? tg.errorDigestInterval
+      : DEFAULT_TELEGRAM_CONFIG.errorDigestInterval,
     paymentAlertsEnabled: tg.paymentAlertsEnabled !== false,
     signupAlertsEnabled: tg.signupAlertsEnabled !== false,
     outageAlertsEnabled: tg.outageAlertsEnabled !== false,
@@ -213,12 +226,14 @@ export function normalizeOpsState(adminState) {
     minErrorSeverity: ['critical', 'error', 'warn'].includes(tg.minErrorSeverity) ? tg.minErrorSeverity : 'error',
     errorCooldownSec: clampNum(tg.errorCooldownSec, DEFAULT_TELEGRAM_CONFIG.errorCooldownSec, 10, 3600),
     summaryAlertsEnabled: tg.summaryAlertsEnabled !== false,
-    summaryInterval: ['hourly', 'daily', 'weekly'].includes(tg.summaryInterval) ? tg.summaryInterval : 'daily',
+    summaryInterval: TELEGRAM_SUMMARY_INTERVALS.includes(tg.summaryInterval) ? tg.summaryInterval : 'daily',
     reportsEnabled: tg.reportsEnabled !== false,
     reportCadence: LOG_WINDOWS.includes(tg.reportCadence) ? tg.reportCadence : 'weekly',
     lastSummarySentAt: tg.lastSummarySentAt || null,
     lastReportSentAt: tg.lastReportSentAt || null,
     lastErrorSentAt: tg.lastErrorSentAt || null,
+    lastErrorDigestSentAt: tg.lastErrorDigestSentAt || null,
+    lastThreatSentAt: tg.lastThreatSentAt || null,
     lastPaymentSentAt: tg.lastPaymentSentAt || null,
     lastSignupSentAt: tg.lastSignupSentAt || null,
     lastOutageSentAt: tg.lastOutageSentAt || null,
@@ -244,6 +259,12 @@ export function normalizeOpsState(adminState) {
   }
   if (!adminState.opsMeta.aiCapAlertSentWindow || typeof adminState.opsMeta.aiCapAlertSentWindow !== 'object') {
     adminState.opsMeta.aiCapAlertSentWindow = {};
+  }
+  if (!Array.isArray(adminState.opsMeta.pendingTelegramErrors)) {
+    adminState.opsMeta.pendingTelegramErrors = [];
+  }
+  if (!adminState.opsMeta.threatLastSentByKey || typeof adminState.opsMeta.threatLastSentByKey !== 'object') {
+    adminState.opsMeta.threatLastSentByKey = {};
   }
 
   return adminState;
@@ -777,24 +798,182 @@ export function resolveTelegramRuntimeConfig(adminState) {
 export function sanitizeTelegramPublicConfig(adminState) {
   const rt = resolveTelegramRuntimeConfig(adminState);
   const { botToken: _bt, webhookSecret: _ws, ...safe } = rt;
-  return safe;
+  const pendingErrors = Array.isArray(adminState?.opsMeta?.pendingTelegramErrors)
+    ? adminState.opsMeta.pendingTelegramErrors
+    : [];
+  return {
+    ...safe,
+    pendingErrorCount: pendingErrors.reduce((sum, item) => sum + (Number(item?.count) || 1), 0),
+    pendingErrorGroups: pendingErrors.length
+  };
+}
+
+/**
+ * Classifies an error event into either:
+ * - tier: 'threat' (immediate push, bypasses error digest interval)
+ * - tier: 'routine' (batched into the configurable errorDigestInterval digest)
+ */
+export function classifyTelegramErrorThreat(ev = {}) {
+  const sev = String(ev.severity || 'error').toLowerCase();
+  const src = String(ev.source || 'server').toLowerCase();
+  const route = String(ev.route || '').toLowerCase();
+  const msg = String(ev.message || '');
+  const hay = `${src} ${route} ${msg}`.toLowerCase();
+
+  const isBillingContext = /\b(payment|paystack|stripe|billing|chargeback|fraud|refund failed|dispute)\b/i.test(hay);
+  if (/\b(ssrf|private network|private ip|dns rebind|invalid.*webhook secret|unauthorized admin|csrf|sql injection|xss|brute.?force|forbidden.*admin|token tamper|account takeover|suspended)\b/i.test(hay) ||
+      (!isBillingContext && /\bsignature mismatch\b/i.test(hay))) {
+    return {
+      tier: 'threat',
+      category: 'security_attack',
+      label: 'Security Threat / Attack',
+      immediate: true,
+      actionHint: 'Inspect Admin → Security & Anomalies, verify IP/actor logs, and confirm secrets are rotated if tampered.'
+    };
+  }
+  if (isBillingContext && (sev === 'critical' || sev === 'error' || /fail|invalid|tamper|fraud|dispute|mismatch/i.test(hay))) {
+    return {
+      tier: 'threat',
+      category: 'billing_critical',
+      label: 'Billing / Payment Threat',
+      immediate: true,
+      actionHint: 'Check Payment Webhooks & Transactions in Admin and verify signature secret and ledger integrity.'
+    };
+  }
+  if (/\b(supabase|postgres|database|db_down|rpc.*failed|connection refused|econnrefused.*5432|jobhunta_save_workspace)\b/i.test(hay)) {
+    return {
+      tier: 'threat',
+      category: 'database_outage',
+      label: 'Database Outage / Failure',
+      immediate: true,
+      actionHint: 'Check Supabase project health and service_role connectivity immediately.'
+    };
+  }
+  if (/\b(invalid_grant|invalid api key|api key not valid|gemini.*401|gemini.*403|oauth.*invalid|gmail.*401|unauthorized.*token|revoked|permission denied)\b/i.test(hay)) {
+    return {
+      tier: 'threat',
+      category: 'credential_failure',
+      label: 'Auth / API Credential Failure',
+      immediate: true,
+      actionHint: 'Verify GOOGLE_CLIENT_SECRET, GEMINI_API_KEY, SUPABASE_SERVICE_ROLE_KEY, or reconnect Gmail.'
+    };
+  }
+  if (/\b(uncaughtexception|unhandledrejection|out of memory|oom|fatal|heap|process crash|segfault)\b/i.test(hay)) {
+    return {
+      tier: 'threat',
+      category: 'process_crash',
+      label: 'Runtime Crash / Uncaught Exception',
+      immediate: true,
+      actionHint: 'Check server logs, memory RSS, and recent deployment; trigger restart if degraded.'
+    };
+  }
+  if (/\b(cap reached|cap breach|spending cap|quota exhausted|100%)\b/i.test(hay)) {
+    return {
+      tier: 'threat',
+      category: 'ai_cap_breach',
+      label: 'AI Spend Cap Breach',
+      immediate: true,
+      actionHint: 'Review AI Spending Caps in Admin before automated research stops.'
+    };
+  }
+  if (sev === 'critical') {
+    return {
+      tier: 'threat',
+      category: 'critical_system',
+      label: 'Critical System Error',
+      immediate: true,
+      actionHint: 'Open Admin → Status & Errors to inspect stack trace and affected route.'
+    };
+  }
+
+  // Routine / non-threat errors — safe to batch into the configured digest interval
+  if (/\b(robots\.txt|timed out|timeout|enotfound|fetch failed|404|unreachable|blocked by website|oversized)\b/i.test(hay) && /scrape|enrich|crawl|research|inspect|website/i.test(hay)) {
+    return {
+      tier: 'routine',
+      category: 'external_scrape',
+      label: 'External Website Scrape Error',
+      immediate: false,
+      actionHint: 'Normal remote-site noise; jobs retry automatically or route to Needs Attention.'
+    };
+  }
+  if (/\b(429|rate.?limit|502|503|tavily|serper|bing|duckduckgo)\b/i.test(hay)) {
+    return {
+      tier: 'routine',
+      category: 'provider_transient',
+      label: 'Search/External Provider Transient Error',
+      immediate: false,
+      actionHint: 'Fallback provider handles this automatically unless it spikes across digests.'
+    };
+  }
+  if (sev === 'warn' || sev === 'warning' || /\b(validation|invalid input|enter a valid|bad request)\b/i.test(hay)) {
+    return {
+      tier: 'routine',
+      category: 'validation_warning',
+      label: 'Warning / Validation Notice',
+      immediate: false,
+      actionHint: 'Monitor trend in next digest; no immediate action required.'
+    };
+  }
+  return {
+    tier: 'routine',
+    category: 'application_error',
+    label: 'Application Error',
+    immediate: false,
+    actionHint: 'Review during your next error digest check in Admin → Errors.'
+  };
 }
 
 export function formatTelegramErrorAlert(ev = {}) {
+  const threat = ev.threat || classifyTelegramErrorThreat(ev);
   const sev = String(ev.severity || 'error').toUpperCase();
   const src = String(ev.source || 'server').toUpperCase();
   const route = ev.route ? `${ev.method ? ev.method + ' ' : ''}${ev.route}` : 'n/a';
   const user = ev.userEmail || 'System / Anonymous';
   const msg = String(ev.message || 'Application error').slice(0, 600);
   const when = new Date(ev.lastSeenAt || ev.time || Date.now()).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+  const header = threat.immediate
+    ? `🚨 [THREAT · IMMEDIATE] ${threat.label}`
+    : `⚠️ Job Hunta ${sev} Alert [${src}]`;
   return [
-    `🚨 Job Hunta ${sev} Alert [${src}]`,
+    header,
+    `Category: ${threat.category} · Source: ${src} · Severity: ${sev}`,
     `Message: ${msg}`,
     `Route: ${route}`,
     `Account: ${user}`,
     `Occurrences: ${Number(ev.count) || 1}`,
+    `Action: ${threat.actionHint}`,
     `Time: ${when}`
   ].join('\n');
+}
+
+export function formatTelegramErrorDigest(pendingItems = [], intervalLabel = '30m') {
+  const items = Array.isArray(pendingItems) ? pendingItems : [];
+  const totalCount = items.reduce((sum, it) => sum + (Number(it?.count) || 1), 0);
+  if (!items.length) {
+    return `✅ Job Hunta Error Digest (${intervalLabel})\nNo non-threat errors occurred during this window.`;
+  }
+  const byCategory = new Map();
+  for (const item of items) {
+    const cat = item.category || 'application_error';
+    const cur = byCategory.get(cat) || { label: item.label || cat, count: 0, routes: new Set(), sample: item.message || '' };
+    cur.count += Number(item.count) || 1;
+    if (item.route) cur.routes.add(item.route);
+    byCategory.set(cat, cur);
+  }
+  const lines = [
+    `📋 Job Hunta Error Digest (${intervalLabel})`,
+    `Total: ${totalCount} routine error(s) across ${byCategory.size} categor${byCategory.size === 1 ? 'y' : 'ies'}`,
+    `(Critical threats always bypass this digest and arrive immediately.)`,
+    ''
+  ];
+  const sorted = [...byCategory.values()].sort((a, b) => b.count - a.count).slice(0, 8);
+  for (const grp of sorted) {
+    const routeHint = grp.routes.size ? ` · Routes: ${[...grp.routes].slice(0, 2).join(', ')}` : '';
+    lines.push(`• ${grp.label}: ×${grp.count}${routeHint}`);
+    if (grp.sample) lines.push(`  Sample: ${String(grp.sample).slice(0, 140)}`);
+  }
+  lines.push('', 'Open Admin → Errors & Logs for full stack traces and resolution actions.');
+  return lines.join('\n').slice(0, 3850);
 }
 
 export function formatTelegramPaymentAlert(tx = {}) {
@@ -902,6 +1081,18 @@ export function formatTelegramReport(overview = {}, windowKey = 'weekly') {
   ].join('\n');
 }
 
+function telegramApiUrl(token, method) {
+  const clean = String(token || '').trim();
+  const pathToken = /^\d+:[A-Za-z0-9_-]+$/.test(clean) ? clean : encodeURIComponent(clean);
+  return `https://api.telegram.org/bot${pathToken}/${method}`;
+}
+
+export function isBotSelfChatId(botToken = '', chatId = '') {
+  const botId = String(botToken || '').trim().split(':')[0];
+  const target = String(chatId || '').trim();
+  return Boolean(botId && /^\d+$/.test(botId) && target === botId);
+}
+
 export async function sendTelegramMessage({
   botToken = '',
   chatId = '',
@@ -913,11 +1104,17 @@ export async function sendTelegramMessage({
   if (!token || !target) {
     return { ok: false, error: 'Telegram Bot Token and Chat ID are required.' };
   }
+  if (isBotSelfChatId(token, target)) {
+    return {
+      ok: false,
+      error: "Chat ID matches this bot's own ID. Telegram bots cannot message themselves — use your personal or group Chat ID (click 'Detect Chat IDs' after sending /start to your bot)."
+    };
+  }
   const cleanText = String(text || '').trim().slice(0, 3900);
   if (!cleanText) return { ok: false, error: 'Message text cannot be empty.' };
 
   try {
-    const res = await fetchFn(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
+    const res = await fetchFn(telegramApiUrl(token, 'sendMessage'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -937,6 +1134,47 @@ export async function sendTelegramMessage({
   }
 }
 
+export async function getTelegramRecentChats({ botToken = '', fetchFn = fetch } = {}) {
+  const token = String(botToken || '').trim();
+  if (!token) return { ok: false, error: 'Telegram Bot Token is not configured.', chats: [] };
+  try {
+    const res = await fetchFn(telegramApiUrl(token, 'getUpdates?limit=25'), {
+      method: 'GET',
+      signal: AbortSignal.timeout(8000)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      const desc = String(data?.description || `Telegram API returned HTTP ${res.status}`);
+      return {
+        ok: false,
+        error: /webhook is active/i.test(desc)
+          ? 'A webhook is currently active on this bot. Temporarily remove the webhook to detect Chat IDs via getUpdates, or message your bot while webhook is off.'
+          : desc,
+        chats: []
+      };
+    }
+    const botId = token.split(':')[0];
+    const map = new Map();
+    for (const upd of Array.isArray(data.result) ? data.result : []) {
+      const msg = upd?.message || upd?.edited_message || upd?.channel_post || upd?.my_chat_member;
+      const chat = msg?.chat;
+      if (!chat?.id) continue;
+      const id = String(chat.id);
+      if (id === botId) continue;
+      map.set(id, {
+        id,
+        type: String(chat.type || 'private'),
+        label: chat.title || [chat.first_name, chat.last_name].filter(Boolean).join(' ') || (chat.username ? `@${chat.username}` : id),
+        username: String(chat.username || ''),
+        lastText: String(msg?.text || '').slice(0, 60)
+      });
+    }
+    return { ok: true, chats: [...map.values()] };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || 'Unable to fetch recent Telegram chats.'), chats: [] };
+  }
+}
+
 export function verifyTelegramWebhookSecret(headerSecret = '', expectedSecret = '') {
   const cleanExpected = String(expectedSecret || '').trim();
   if (!cleanExpected) return false;
@@ -951,7 +1189,7 @@ export async function verifyTelegramBot({ botToken = '', fetchFn = fetch } = {})
   const token = String(botToken || '').trim();
   if (!token) return { ok: false, error: 'Telegram Bot Token is not configured.' };
   try {
-    const res = await fetchFn(`https://api.telegram.org/bot${encodeURIComponent(token)}/getMe`, {
+    const res = await fetchFn(telegramApiUrl(token, 'getMe'), {
       method: 'GET',
       signal: AbortSignal.timeout(8000)
     });
@@ -997,7 +1235,7 @@ export async function setTelegramWebhook({
   const cleanSecret = String(secretToken || '').trim();
   if (cleanSecret) payload.secret_token = cleanSecret;
   try {
-    const res = await fetchFn(`https://api.telegram.org/bot${encodeURIComponent(token)}/setWebhook`, {
+    const res = await fetchFn(telegramApiUrl(token, 'setWebhook'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -1017,7 +1255,7 @@ export async function getTelegramWebhookInfo({ botToken = '', fetchFn = fetch } 
   const token = String(botToken || '').trim();
   if (!token) return { ok: false, error: 'Telegram Bot Token is not configured.' };
   try {
-    const res = await fetchFn(`https://api.telegram.org/bot${encodeURIComponent(token)}/getWebhookInfo`, {
+    const res = await fetchFn(telegramApiUrl(token, 'getWebhookInfo'), {
       method: 'GET',
       signal: AbortSignal.timeout(8000)
     });
@@ -1043,7 +1281,7 @@ export async function deleteTelegramWebhook({ botToken = '', fetchFn = fetch } =
   const token = String(botToken || '').trim();
   if (!token) return { ok: false, error: 'Telegram Bot Token is not configured.' };
   try {
-    const res = await fetchFn(`https://api.telegram.org/bot${encodeURIComponent(token)}/deleteWebhook`, {
+    const res = await fetchFn(telegramApiUrl(token, 'deleteWebhook'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ drop_pending_updates: false }),
@@ -1059,21 +1297,40 @@ export async function deleteTelegramWebhook({ botToken = '', fetchFn = fetch } =
   }
 }
 
+export function getTelegramIntervalMs(intervalKey = '30m') {
+  switch (intervalKey) {
+    case 'immediate': return 0;
+    case '5m': return 5 * 60_000;
+    case '15m': return 15 * 60_000;
+    case '30m': return 30 * 60_000;
+    case 'hourly': return 3_600_000;
+    case '6h': return 6 * 3_600_000;
+    case 'daily': return 86_400_000;
+    case 'weekly': return 7 * 86_400_000;
+    case 'monthly': return 30 * 86_400_000;
+    case 'yearly': return 365 * 86_400_000;
+    default: return 30 * 60_000;
+  }
+}
+
 export function isTelegramDigestDue(tgConfig = {}, kind = 'summary', nowMs = Date.now()) {
   if (!tgConfig?.enabled || !tgConfig?.ready) return false;
+  if (kind === 'error_digest') {
+    if (!tgConfig.errorAlertsEnabled) return false;
+    if (tgConfig.errorDigestInterval === 'immediate') return false;
+    const intervalMs = getTelegramIntervalMs(tgConfig.errorDigestInterval || '30m');
+    const lastMs = tgConfig.lastErrorDigestSentAt ? Date.parse(tgConfig.lastErrorDigestSentAt) : 0;
+    return !lastMs || (nowMs - lastMs) >= intervalMs;
+  }
   if (kind === 'summary') {
     if (!tgConfig.summaryAlertsEnabled) return false;
-    const intervalMs = tgConfig.summaryInterval === 'hourly'
-      ? 3_600_000
-      : (tgConfig.summaryInterval === 'weekly' ? 7 * 86_400_000 : 86_400_000);
+    const intervalMs = getTelegramIntervalMs(tgConfig.summaryInterval || 'daily');
     const lastMs = tgConfig.lastSummarySentAt ? Date.parse(tgConfig.lastSummarySentAt) : 0;
     return !lastMs || (nowMs - lastMs) >= intervalMs;
   }
   if (kind === 'report') {
     if (!tgConfig.reportsEnabled) return false;
-    const cadenceMs = tgConfig.reportCadence === 'monthly'
-      ? 30 * 86_400_000
-      : (tgConfig.reportCadence === 'yearly' ? 365 * 86_400_000 : 7 * 86_400_000);
+    const cadenceMs = getTelegramIntervalMs(tgConfig.reportCadence || 'weekly');
     const lastMs = tgConfig.lastReportSentAt ? Date.parse(tgConfig.lastReportSentAt) : 0;
     return !lastMs || (nowMs - lastMs) >= cadenceMs;
   }
@@ -1090,10 +1347,29 @@ export function buildTelegramCommandReply(commandText = '', overview = {}) {
     return [
       'Job Hunta Admin Ops Bot Commands:',
       '/status — Live system health, workers & memory',
+      '/threats — Active immediate security/DB/auth threats',
       '/usage or /cap — AI spending caps & rate limit metrics',
       '/errors — Open error & anomaly summary',
       '/report [7d|weekly|monthly|yearly] — Usage & revenue report'
     ].join('\n');
+  }
+
+  if (cmd === '/threats') {
+    const open = (overview.errorEvents || [])
+      .filter(e => !e.resolved)
+      .map(e => ({ ev: e, threat: classifyTelegramErrorThreat(e) }))
+      .filter(x => x.threat.immediate)
+      .slice(0, 6);
+    const anomalies = (overview.unusualUsageEvents || []).filter(e => !e.resolved).slice(0, 4);
+    const lines = [`🚨 Active Threats (${open.length + anomalies.length})`];
+    for (const { ev, threat } of open) {
+      lines.push(`• [${threat.label}] ${String(ev.message || '').slice(0, 120)} (×${ev.count || 1})`);
+    }
+    for (const an of anomalies) {
+      lines.push(`• [Security Anomaly] ${an.userEmail || an.ip || an.actorKey} — ${String(an.reason || '').slice(0, 100)}`);
+    }
+    if (!open.length && !anomalies.length) lines.push('• No active threats detected. System looks healthy.');
+    return lines.join('\n');
   }
 
   if (cmd === '/status') {
