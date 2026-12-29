@@ -174,16 +174,22 @@ export function mapGeminiError(error) {
   return Object.assign(new Error(rawMsg.slice(0, 240)), { status: status >= 400 && status < 600 ? status : 502 });
 }
 
+export function isValidGeminiModelId(model = '') {
+  const clean = String(model || '').trim();
+  return Boolean(clean && !clean.includes('/') && /^gemini-/i.test(clean));
+}
+
 export function createGeminiAdapter({ apiKey = resolveGeminiApiKey().value, model = 'gemini-helium', fetchFn } = {}) {
+  const safeModel = isValidGeminiModelId(model) ? String(model).trim() : 'gemini-helium';
   return {
     provider: 'gemini',
-    model,
+    model: safeModel,
     async generateJson({ system, prompt, signal, timeoutMs = 25000, useSearch = false }) {
       const normalizedKey = cleanApiKey(apiKey);
       if (!normalizedKey) throw new Error('Set GEMINI_API_KEY to run business intelligence agents.');
       // Preserve injected fetchFn compatibility for existing unit tests.
       if (typeof fetchFn === 'function') {
-        const legacyModel = model === 'gemini-helium' ? 'gemini-2.5-flash' : model;
+        const legacyModel = safeModel === 'gemini-helium' ? 'gemini-2.5-flash' : safeModel;
         const response = await fetchFn(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(legacyModel)}:generateContent`, {
           method: 'POST',
           headers: { 'x-goog-api-key': normalizedKey, 'Content-Type': 'application/json' },
@@ -206,7 +212,7 @@ export function createGeminiAdapter({ apiKey = resolveGeminiApiKey().value, mode
         let interaction;
         try {
           interaction = await ai.interactions.create({
-            model,
+            model: safeModel,
             input: prompt,
             system_instruction: system,
             ...(useSearch ? { tools: [{ type: 'google_search' }] } : {}),
@@ -221,7 +227,7 @@ export function createGeminiAdapter({ apiKey = resolveGeminiApiKey().value, mode
           if (isAuthError) throw firstErr;
           if (firstStatus === 400) {
             interaction = await ai.interactions.create({
-              model,
+              model: safeModel,
               input: prompt,
               system_instruction: `${system}\n\nReturn strictly valid JSON only (no prose or markdown fences).`,
               ...(useSearch ? { tools: [{ type: 'google_search' }] } : {}),

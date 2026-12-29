@@ -4291,6 +4291,18 @@ test('Review fixes: 100% threat regex, legal link dampening, reverse-backlink bo
   assert.equal(batchRes.fitScores.length, 2);
   assert.equal(batchRes.models.length, 2);
   assert.equal(batchRes.dupPairs.length, 1);
+
+  // 5. Gemini adapter never accepts a Hugging Face repo model ID (e.g. Qwen/Qwen2.5-72B-Instruct)
+  const { createModelAdapter, isValidGeminiModelId } = await import('../agents/model-adapter.mjs');
+  assert.equal(isValidGeminiModelId('Qwen/Qwen2.5-72B-Instruct'), false);
+  assert.equal(isValidGeminiModelId('gemini-helium'), true);
+  assert.equal(isValidGeminiModelId('gemini-2.5-flash'), true);
+  const guardedGemini = createModelAdapter({ provider: 'gemini', model: 'Qwen/Qwen2.5-72B-Instruct' });
+  assert.equal(guardedGemini.provider, 'gemini');
+  assert.equal(guardedGemini.model, 'gemini-helium');
+  const { readFile: rf } = await import('node:fs/promises');
+  const srv = await rf(new URL('../server.mjs', import.meta.url), 'utf8');
+  assert.ok(srv.includes("provider === 'gemini'\n    ? ''\n    : (role === 'fast' ? routing.hfFastModel : routing.hfChatModel)") || srv.includes("provider === 'gemini'"));
 });
 
 

@@ -3147,7 +3147,10 @@ function recordHuggingFaceTelemetry(info = {}, source = 'agent_studio', userMeta
 function createTrackedModelAdapter({ role = 'chat', source = 'agent_studio', userId = '', userEmail = '' } = {}) {
   const routing = getEffectiveAiRouting();
   const provider = routing.chatProvider === 'gemini' ? 'gemini' : routing.chatProvider;
-  const modelOverride = role === 'fast' ? routing.hfFastModel : routing.hfChatModel;
+  // Never pass Hugging Face model IDs (e.g. Qwen/Qwen2.5-72B-Instruct) when routing to Gemini.
+  const modelOverride = provider === 'gemini'
+    ? ''
+    : (role === 'fast' ? routing.hfFastModel : routing.hfChatModel);
   return createModelAdapter({
     provider,
     role,
