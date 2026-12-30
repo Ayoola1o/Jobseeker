@@ -8,7 +8,8 @@
     "dev": "node server.mjs",
     "build": "node --check server.mjs",
     "start": "node server.mjs",
-    "test": "node --test"
+    "test": "node --test",
+    "test:load": "node scripts/load-read-test.mjs"
   },
   "engines": {
     "node": ">=22.15.0"

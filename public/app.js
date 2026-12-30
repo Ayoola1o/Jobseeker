@@ -1,4 +1,4 @@
-import { readBusinessCsv, writeBusinessCsv, writeDiscoveredBusinessCsv, writeAgentRunCsv } from './csv.mjs';
+import { readBusinessCsv, inspectBusinessCsv, BUSINESS_IMPORT_FIELDS, writeBusinessCsv, writeDiscoveredBusinessCsv, writeAgentRunCsv } from './csv.mjs';
 import { resolveSenderIdentity, applySenderIdentityToText } from './sender-identity.mjs';
 import {
   TAG_COLOR_PRESETS,
@@ -271,6 +271,7 @@ let searchController = null;
 let streamActive = false;
 let currentScrapeStep = '';
 let refreshing = false;
+let inboxRefreshError = '';
 let enrichingAll = false;
 const messages = new Map();
 const inboxCopilotResults = new Map();
@@ -1884,6 +1885,22 @@ function empty(iconName, title, description) {
   return box;
 }
 
+function loadingSkeleton(label = 'Loading content', rows = 3) {
+  const list = create('div', '', 'async-skeleton-list');
+  list.setAttribute('role', 'status');
+  list.setAttribute('aria-label', label);
+  for (let index = 0; index < rows; index += 1) {
+    const card = create('div', '', 'async-skeleton-card');
+    card.setAttribute('aria-hidden', 'true');
+    const icon = create('span', '', 'async-skeleton-icon');
+    const lines = create('span', '', 'async-skeleton-lines');
+    lines.append(create('span', '', 'async-skeleton-line is-wide'), create('span', '', 'async-skeleton-line'));
+    card.append(icon, lines);
+    list.append(card);
+  }
+  return list;
+}
+
 let workspaceWrite = Promise.resolve();
 let workspaceSyncBaseline = { userId: '', leads: new Map() };
 
@@ -3489,8 +3506,7 @@ async function renderResearchQueue() {
   heading.append(intro, actions);
 
   const content = create('div', '', 'research-workspace');
-  const feedback = create('p', 'Loading research jobs…', 'small');
-  feedback.setAttribute('role', 'status');
+  const feedback = loadingSkeleton('Loading research queue');
   page.replaceChildren(heading, feedback, content);
 
   actions.append(
@@ -3519,10 +3535,12 @@ async function renderResearchQueue() {
         if (currentUser?.id) localStorage.setItem(userSettingsKey(currentUser.id), JSON.stringify(settings));
       }
       await render();
-      if (successMsg) feedback.textContent = successMsg;
+      if (successMsg) { feedback.textContent = successMsg; feedback.hidden = false; }
       return res;
     } catch (error) {
       feedback.textContent = error.message;
+      feedback.hidden = false;
+      feedback.setAttribute('aria-label', 'Research queue action failed');
       report(error.message, true);
       return null;
     } finally {
@@ -4048,7 +4066,7 @@ async function renderResearchQueue() {
         }
         if (['queued', 'evidence'].includes(job.stage) && !running) {
           actRow.append(
-            button('Run step now', ev => update({ action: 'run_now', fingerprint: job.fingerprint }, ev.currentTarget, `Executed research step for ${job.business.name}.`), 'btn-soft'),
+            button('Run step now', ev => update({ action: 'run_now', fingerprint: job.fingerprint }, ev.currentTarget, `Queued ${job.business.name} for background research.`), 'btn-soft'),
             ...(!isDeep ? [button('Switch to Deep Research', ev => update({ action: 'upgrade_deep', fingerprint: job.fingerprint }, ev.currentTarget, `Upgraded ${job.business.name} to Deep Research.`), true)] : []),
             button('Cancel', ev => update({ action: 'cancel', fingerprint: job.fingerprint }, ev.currentTarget), true)
           );
@@ -4482,7 +4500,7 @@ async function renderResearchQueue() {
         const commonActs = create('div', '', 'actions');
         if (att.category !== 'already_contacted') {
           commonActs.append(
-            button('Run step now', ev => update({ action: 'run_now', fingerprint: job.fingerprint }, ev.currentTarget, `Ran research step for ${job.business.name}.`), 'btn-soft'),
+            button('Run step now', ev => update({ action: 'run_now', fingerprint: job.fingerprint }, ev.currentTarget, `Queued ${job.business.name} for background research.`), 'btn-soft'),
             ...(job.research_mode !== 'deep'
               ? [button('Upgrade to Deep Research', ev => update({ action: 'upgrade_deep', fingerprint: job.fingerprint }, ev.currentTarget, `Queued ${job.business.name} for multi-run Deep Research.`), 'btn-soft')]
               : []),
@@ -4609,8 +4627,19 @@ async function renderResearchQueue() {
 
   async function load(trigger) {
     if (trigger) trigger.disabled = true;
-    try { await render(); }
-    catch (error) { feedback.textContent = error.message; }
+    try {
+      await render();
+      feedback.replaceChildren();
+      feedback.hidden = true;
+    }
+    catch (error) {
+      feedback.hidden = false;
+      feedback.setAttribute('aria-label', 'Research queue failed to load');
+      feedback.replaceChildren(
+        create('span', `Could not load research jobs: ${error.message || 'Request failed.'}`),
+        button('Retry', event => load(event.currentTarget), 'btn-soft')
+      );
+    }
     finally { if (trigger) trigger.disabled = false; }
   }
   researchPollTimer = setInterval(() => {
@@ -5041,7 +5070,7 @@ async function renderAgentStudio() {
   }
   const body = create('div', '', 'agent-studio-view');
   const historyCard = create('section', '', 'surface card-pad stack agent-history');
-  historyCard.append(create('h2', 'Investigation history'));
+  historyCard.append(create('h2', 'Investigation history'), loadingSkeleton('Loading investigation history', 3));
   const detailCard = create('section', '', 'surface card-pad stack agent-run-detail');
   detailCard.hidden = true;
   body.append(historyCard, detailCard);
@@ -7670,6 +7699,7 @@ async function renderAgentStudio() {
       const payload = await api('/api/agents/runs');
       if (!shell.isConnected || currentUser?.id !== ownerId) return;
       cachedRuns = payload.runs || [];
+      status.replaceChildren();
       if (launchMode === 'bulk') refreshBulkStats();
       renderHistoryList(cachedRuns);
       syncStudioViewMode();
@@ -7704,7 +7734,11 @@ async function renderAgentStudio() {
       }
       return { ok: true };
     } catch (error) {
-      status.textContent = error.message;
+      const message = sanitizeUserErrorMessage(error?.message, error?.status || 0);
+      status.replaceChildren(create('span', `Could not load investigations: ${message}`));
+      const failed = empty('alertCircle', 'Investigation history unavailable', message);
+      failed.append(button('Retry', () => load(false), 'btn-soft'));
+      historyCard.replaceChildren(create('h2', 'Investigation history'), failed);
       const isRetryable = error?.status === 429 || (error?.status >= 500) || error?.name === 'TypeError' || /\b(503|502|504)\b/.test(error?.message || '');
       return { ok: false, retryable: isRetryable, retryAfterMs: error?.retryAfterMs || 0, status: error?.status || 0 };
     }
@@ -7901,9 +7935,19 @@ async function openRecurringDiscovery() {
     }
     content.replaceChildren(digest, form, schedulesList);
   }
-  content.append(create('p', 'Loading matches…', 'small'));
+  content.append(loadingSkeleton('Loading recurring matches'));
+  const showLoadError = error => {
+    const failed = empty('alertCircle', 'Could not load recurring matches', error.message || 'The match list could not be loaded. Try again.');
+    failed.append(button('Try again', async event => {
+      event.currentTarget.disabled = true;
+      content.replaceChildren(loadingSkeleton('Loading recurring matches'));
+      try { await render(); }
+      catch (retryError) { showLoadError(retryError); }
+    }, 'btn-soft'));
+    content.replaceChildren(failed);
+  };
   try { await render(); }
-  catch (error) { content.replaceChildren(create('p', error.message)); }
+  catch (error) { showLoadError(error); }
 }
 
 let discoverTelemetry = null;
@@ -12426,7 +12470,17 @@ function renderInbox() {
         msgsWrap.append(mail);
       }
     } else {
-      msgsWrap.append(create('p', 'Loading messages… (or click Refresh Inbox)', 'small'));
+      if (refreshing) {
+        msgsWrap.append(loadingSkeleton('Loading conversation messages', 2));
+      } else {
+        const messageState = empty(
+          inboxRefreshError ? 'alertCircle' : 'mail',
+          inboxRefreshError ? 'Could not refresh this conversation' : 'No messages loaded yet',
+          inboxRefreshError || 'Check Gmail for this conversation to load its messages.'
+        );
+        messageState.append(button('Refresh conversation', () => refresh(true), 'btn-soft'));
+        msgsWrap.append(messageState);
+      }
     }
 
     const replyForm = create('form', '', 'reply-box-wrap');
@@ -12788,6 +12842,7 @@ async function syncThread(lead, conversation) {
 async function refresh(manual = false) {
   if (!account.mailbox || refreshing) return;
   refreshing = true;
+  inboxRefreshError = '';
   renderInbox();
   let failed = 0;
   try {
@@ -12834,6 +12889,10 @@ async function refresh(manual = false) {
     }
     if (failed) report('Could not refresh ' + failed + ' conversation(s). Check Gmail or reconnect.', true);
     else if (manual) report(list.length ? 'Inbox is up to date.' : 'There are no outreach conversations to refresh.');
+    inboxRefreshError = failed ? `Gmail could not refresh ${failed} conversation${failed === 1 ? '' : 's'}. Check the connection and retry.` : '';
+  } catch (error) {
+    inboxRefreshError = error?.message || 'Gmail could not refresh this inbox. Try again.';
+    report(inboxRefreshError, true);
   } finally {
     refreshing = false;
     renderInbox();
@@ -13413,6 +13472,54 @@ function renderSettings() {
     const gPill = create('span', '', account.mailbox ? 'pill' : 'pill wait');
     gPill.append(create('i', '', 'status-dot'), document.createTextNode(account.mailbox ? 'Connected' : 'Not Connected'));
     gmailCard.append(cardHead('mail', '', 'Gmail Integration', 'Send 1-to-1 outreach emails and track replies directly from Job Hunta.', gPill));
+    const sendRecoveryCard = create('article', '', 'surface card-pad');
+    sendRecoveryCard.append(cardHead(
+      'alertCircle', 'wait', 'Send requests needing review',
+      'If Gmail timed out, check Sent before resolving. Job Hunta blocks uncertain requests from being sent again automatically.'
+    ));
+    const sendRecoveryList = create('div', '', 'stack');
+    sendRecoveryList.setAttribute('aria-live', 'polite');
+    sendRecoveryList.append(loadingSkeleton('Checking for unresolved sends', 2));
+    const refreshSendRecovery = async () => {
+      sendRecoveryList.replaceChildren(loadingSkeleton('Checking for unresolved sends', 2));
+      try {
+        const data = await api('/api/send/operations');
+        if (!data || !Array.isArray(data.operations)) throw new Error('Could not load send status. Retry this check.');
+        sendRecoveryList.replaceChildren();
+        if (!data.operations.length) {
+          sendRecoveryList.append(create('p', 'No email sends need review.', 'small'));
+          return;
+        }
+        for (const operation of data.operations) {
+          const row = create('div', '', 'setting-row');
+          const details = create('div', '', 'setting-row-copy');
+          details.append(
+            create('strong', `${operation.recipient} · ${operation.status === 'unknown' ? 'Gmail outcome unknown' : 'Send interrupted'}`),
+            create('small', `${operation.mailbox} · ${new Date(operation.updated_at).toLocaleString()}${operation.message_id_header ? ` · Message ID ${operation.message_id_header}` : ''}`)
+          );
+          const actions = create('div', '', 'actions');
+          const resolve = async action => {
+            if (action === 'sent' && !confirm(`Confirm ${operation.recipient} appears in Gmail Sent?`)) return;
+            if (action === 'not_sent' && !confirm(`Confirm ${operation.recipient} does not appear in Gmail Sent? You can then send a new request.`)) return;
+            try {
+              await api(`/api/send/operations/${operation.id}/resolve`, { action });
+              refreshSendRecovery();
+            } catch (error) { report(error.message || 'Could not save the send resolution.', true); }
+          };
+          actions.append(
+            button('Confirm sent', () => resolve('sent'), 'btn-soft'),
+            button('Confirm not sent', () => resolve('not_sent'), 'btn-soft')
+          );
+          row.append(details, actions);
+          sendRecoveryList.append(row);
+        }
+      } catch (error) {
+        sendRecoveryList.replaceChildren(create('p', error.message || 'Could not load send status. Retry this check.', 'small'));
+        sendRecoveryList.append(button('Check again', refreshSendRecovery, 'btn-soft'));
+      }
+    };
+    sendRecoveryCard.append(sendRecoveryList);
+    refreshSendRecovery();
 
     const expectedUri = account.redirectUri || (location.origin + '/oauth/callback');
     if (account.mailbox) {
@@ -13623,7 +13730,7 @@ function renderSettings() {
       geminiMetaLine.textContent = 'Could not reach server to check Gemini API status.';
     });
 
-    panel.append(gmailCard, geminiCard, sbCard, pixelCard, twilioCard);
+    panel.append(gmailCard, sendRecoveryCard, geminiCard, sbCard, pixelCard, twilioCard);
   } else if (settingsTab === 'outreach') {
     // 1. Sender Identity Card
     const idCard = create('article', '', 'surface card-pad');
@@ -14371,13 +14478,54 @@ function importLeads() {
   const template = create('a', 'Download CSV template');
   template.href = '/business-import.csv'; template.download = 'business-import.csv';
   const feedback = create('div', '', 'small');
+  const mappingPanel = create('div', '', 'stack');
   const submit = create('button', 'Import Businesses');
-  form.append(template, label, feedback, submit);
-  form.onsubmit = async event => {
-    event.preventDefault();
+  submit.disabled = true;
+  let inspected = null;
+  let csvText = '';
+  let mapSelects = [];
+  const renderMapping = () => {
+    mappingPanel.replaceChildren();
+    if (!inspected) return;
+    mappingPanel.append(create('strong', `${inspected.rowCount} data row(s) found. Match each CSV column to a lead field.`));
+    mapSelects = inspected.headers.map((header, column) => {
+      const wrap = create('label', '', 'stack');
+      wrap.append(create('span', header));
+      const select = create('select');
+      select.append(new Option('Ignore column', ''));
+      for (const [field, title] of BUSINESS_IMPORT_FIELDS) select.append(new Option(title, field));
+      select.value = inspected.mappings[column] || '';
+      select.onchange = () => { inspected.mappings[column] = select.value; renderMapping(); };
+      const samples = inspected.sampleRows.map(row => row[column] || '').filter(Boolean).slice(0, 2);
+      wrap.append(select, create('small', samples.length ? `Sample: ${samples.join(' · ')}` : 'No sample value', 'small'));
+      return wrap;
+    });
+    const grid = create('div', '', 'grid-2');
+    mapSelects.forEach(select => grid.append(select.parentElement));
+    mappingPanel.append(grid);
+    const mapped = inspected.mappings.filter(Boolean);
+    const hasName = mapped.includes('name');
+    const duplicateFields = mapped.some((field, i) => mapped.indexOf(field) !== i);
+    submit.disabled = !hasName || duplicateFields;
+    feedback.textContent = !hasName ? 'Map a column to Business name to continue.' : duplicateFields ? 'Each lead field can only be mapped once.' : '';
+  };
+  file.onchange = async () => {
+    inspected = null;
+    csvText = '';
     submit.disabled = true;
     try {
-      const { businesses, errors } = readBusinessCsv(await file.files[0].text());
+      csvText = await file.files[0].text();
+      inspected = inspectBusinessCsv(csvText);
+      renderMapping();
+    } catch (error) { feedback.textContent = error.message; mappingPanel.replaceChildren(); }
+  };
+  form.append(template, label, mappingPanel, feedback, submit);
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (!inspected) return;
+    submit.disabled = true;
+    try {
+      const { businesses, errors } = readBusinessCsv(csvText, inspected.mappings);
       let added = 0, skipped = 0;
       for (const b of businesses) {
         if (duplicate(b)) skipped++;
@@ -14385,6 +14533,8 @@ function importLeads() {
       }
       persist();
       feedback.textContent = `${added} imported, ${skipped} duplicates skipped, ${errors.length} invalid rows.`;
+      if (errors.length) feedback.title = errors.slice(0, 20).join('\n');
+      if (added && typeof renderResults === 'function') renderResults();
     } catch (e) { feedback.textContent = e.message; }
     finally { submit.disabled = false; }
   };

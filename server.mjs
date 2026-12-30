@@ -65,6 +65,8 @@ import { createModelAdapter, runGroundedSearchBrief, validateGeminiConnection, r
 import { createAgentRepository } from './agents/repository.mjs';
 import { mergePythonEmailResearch } from './agents/email-enrichment.mjs';
 import { computeAgentStudioMetrics } from './agents/metrics.mjs';
+import { fetchAllLeadRows } from './supabase/read-leads.mjs';
+import { evaluateSendClaim } from './supabase/send-operation.mjs';
 import { createAgentQueueWaker, shouldContinueAgentQueue } from './agents/queue-scheduler.mjs';
 import { SIMULATION_SCENARIOS, runPipelineSimulation, runAllPipelineSimulations } from './agents/simulation.mjs';
 import { crawlBusinessWebsite, detectEcommerceStorefront } from './agents/crawlee-site-crawler.mjs';
@@ -2009,26 +2011,21 @@ async function loadFromSupabase(userId = 'default') {
   if (!supabaseConfigured || !userId) return;
   const ws = getWorkspace(userId);
   try {
-    const [wsRes, leadsRes] = await Promise.all([
-      fetch(`${supabaseUrl}/rest/v1/jobhunta_workspace?id=eq.${encodeURIComponent(userId)}&select=*`, {
-        headers: supabaseHeaders(),
-        signal: AbortSignal.timeout(6000)
-      }),
-      fetch(`${supabaseUrl}/rest/v1/jobhunta_leads?user_id=eq.${encodeURIComponent(userId)}&select=*&order=updated_at.desc&limit=5000`, {
-        headers: supabaseHeaders(),
-        signal: AbortSignal.timeout(6000)
-      })
-    ]);
-    if (!wsRes.ok || !leadsRes.ok) {
-      supabaseStatus = {
-        configured: true,
-        connected: false,
-        error: `Supabase returned HTTP ${!wsRes.ok ? wsRes.status : leadsRes.status}.`
-      };
+    const wsRes = await fetch(`${supabaseUrl}/rest/v1/jobhunta_workspace?id=eq.${encodeURIComponent(userId)}&select=*`, {
+      headers: supabaseHeaders(), signal: AbortSignal.timeout(6000)
+    });
+    if (!wsRes.ok) {
+      supabaseStatus = { configured: true, connected: false, error: `Supabase returned HTTP ${wsRes.status}.` };
+      return;
+    }
+    let leadRows;
+    try {
+      leadRows = await fetchAllLeadRows({ supabaseUrl, userId, headers: supabaseHeaders() });
+    } catch (error) {
+      supabaseStatus = { configured: true, connected: false, error: error.message };
       return;
     }
     const wsRows = await wsRes.json();
-    const leadRows = await leadsRes.json();
     if (Array.isArray(wsRows) && wsRows[0]) {
       const row = wsRows[0];
       const rawAuth = typeof row.auth?.sealed === 'string' ? unsealCookie(row.auth.sealed) : row.auth;
@@ -2122,6 +2119,12 @@ async function loadAgentWorkspace(userId, business, cache = new Map()) {
 
 async function syncToSupabase(userId, leadChanges) {
   const ws = getWorkspace(userId);
+  const targeted = leadChanges && !Array.isArray(leadChanges) && typeof leadChanges === 'object';
+  const upsertIds = targeted && Array.isArray(leadChanges.upsertIds) ? new Set(leadChanges.upsertIds.map(String)) : null;
+  const removedIds = targeted && Array.isArray(leadChanges.removedIds) ? leadChanges.removedIds : (Array.isArray(leadChanges) ? leadChanges : []);
+  const rowsToSave = targeted
+    ? ws.leads.filter(lead => upsertIds.has(String(lead.id)))
+    : (leadChanges ? ws.leads : []);
   try {
     const response = await fetch(supabaseUrl + '/rest/v1/rpc/jobhunta_save_workspace', {
       method: 'POST',
@@ -2129,8 +2132,8 @@ async function syncToSupabase(userId, leadChanges) {
       body: JSON.stringify({
         workspace: { id: userId, settings: ws.settings, auth: ws.auth ? { sealed: sealCookie(ws.auth) } : null,
           thread_owners: {}, updated_at: new Date().toISOString() },
-        lead_rows: leadChanges ? ws.leads.map(lead => leadToSupabaseRow(lead, userId)) : [],
-        removed_ids: (leadChanges || []).map(id => dbRowId(userId, id))
+        lead_rows: rowsToSave.map(lead => leadToSupabaseRow(lead, userId)),
+        removed_ids: removedIds.map(id => dbRowId(userId, id))
       }),
       signal: AbortSignal.timeout(10000)
     });
@@ -4531,6 +4534,53 @@ async function registerOutreach(userId, id, registration) {
   if (!supabaseConfigured) await saveStore(userId);
 }
 
+async function claimDurableSend(userId, mailbox, requestId, payloadHash, recipient, leadId, threadId) {
+  if (!supabaseConfigured) return null;
+  const domain = (mailbox.split('@').pop() || 'jobhunta.invalid').toLowerCase();
+  const messageIdHeader = `<jh-${requestId.toLowerCase()}@${domain}>`;
+  const response = await fetch(supabaseUrl + '/rest/v1/rpc/jobhunta_claim_send_operation', {
+    method: 'POST', headers: supabaseHeaders(),
+    body: JSON.stringify({
+      p_user_id: userId, p_mailbox: mailbox, p_request_id: requestId,
+      p_payload_hash: payloadHash, p_recipient: recipient, p_lead_id: leadId || '',
+      p_thread_id: threadId || '', p_message_id_header: messageIdHeader
+    }),
+    signal: AbortSignal.timeout(8000)
+  });
+  if (!response.ok) throw new Error(`Send safety record could not be saved (HTTP ${response.status}).`);
+  const raw = await response.json();
+  return Array.isArray(raw) ? raw[0] : raw;
+}
+
+async function finishDurableSend(userId, operationId, status, result = {}, outcomeCode = '') {
+  if (!supabaseConfigured || !operationId) return true;
+  const response = await fetch(supabaseUrl + '/rest/v1/rpc/jobhunta_finish_send_operation', {
+    method: 'POST', headers: supabaseHeaders(),
+    body: JSON.stringify({
+      p_user_id: userId, p_operation_id: operationId, p_status: status,
+      p_provider_message_id: result.id || '', p_provider_thread_id: result.threadId || '',
+      p_outcome_code: outcomeCode
+    }),
+    signal: AbortSignal.timeout(8000)
+  });
+  if (!response.ok) throw new Error(`Send safety record update failed (HTTP ${response.status}).`);
+  return (await response.json()) === true;
+}
+
+async function listUnresolvedSends(userId) {
+  if (!supabaseConfigured) return [];
+  const params = new URLSearchParams({
+    user_id: 'eq.' + userId, status: 'in.(sending,unknown)',
+    select: 'id,mailbox,recipient,lead_id,thread_id,message_id_header,status,outcome_code,created_at,updated_at',
+    order: 'updated_at.desc', limit: '100'
+  });
+  const response = await fetch(supabaseUrl + '/rest/v1/jobhunta_send_operations?' + params, {
+    headers: supabaseHeaders(), signal: AbortSignal.timeout(6000)
+  });
+  if (!response.ok) throw new Error(`Unresolved sends could not be loaded (HTTP ${response.status}).`);
+  return response.json();
+}
+
 function emailMatches(headerValue, address) {
   const emails = (headerValue || '').match(/[A-Z0-9.!#$%&'*+/=?^_{}|~-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) || [];
   return Boolean(address) && emails.some(email => email.toLowerCase() === address.toLowerCase());
@@ -4782,6 +4832,37 @@ async function send(session, data) {
     }
     subjectParts.push(subjectPart);
     const encodedSubject = subjectParts.map(part => '=?UTF-8?B?' + Buffer.from(part).toString('base64') + '?=').join('\r\n ');
+    const payloadHash = createHash('sha256').update(JSON.stringify({
+      to: to.trim().toLowerCase(), subject, body, htmlBody, threadId: threadId || '',
+      leadId: data.leadId || '', researchFingerprint: data.researchFingerprint || '',
+      attachments: Array.isArray(attachments) ? attachments : []
+    })).digest('hex');
+    let durableOperation = null;
+    try {
+      durableOperation = await claimDurableSend(
+        session.userId, session.mailbox, requestId, payloadHash, to, data.leadId || '', threadId || ''
+      );
+    } catch (error) {
+      fail(503, 'Could not safely record this send. Nothing was sent; try again.');
+    }
+    const claimDecision = durableOperation ? evaluateSendClaim(durableOperation) : null;
+    if (durableOperation?.blocked_by) {
+      fail(409, 'An earlier email to this recipient still needs review. Check Gmail Sent and resolve it in Settings before sending again.');
+    }
+    if (claimDecision?.action === 'conflict') {
+      fail(409, 'This request ID was already used for a different email. Refresh the draft and send again.');
+    }
+    if (claimDecision?.action === 'replay') return claimDecision.result;
+    if (claimDecision?.action === 'blocked_unknown') {
+        fail(409, 'Gmail may have accepted this email. Check Sent before trying again; this request is blocked from resending.');
+    }
+    if (claimDecision?.action === 'blocked_sending') {
+        fail(409, 'This email request is already in progress or needs review. Check Sent before trying again.');
+    }
+    if (claimDecision && claimDecision.action !== 'send') {
+      fail(409, 'This email request was rejected earlier. Start a new send after reviewing the error.');
+    }
+    if (durableOperation?.message_id_header) extraHeaders.push('Message-ID: ' + durableOperation.message_id_header);
     const raw = buildRawMimeMessage({
       from: session.mailbox,
       to,
@@ -4805,6 +4886,7 @@ async function send(session, data) {
     }, 'PATCH', { lease_until: null }).catch(() => {});
     const chargedOn = await consumeQuota(session.userId, 'email').catch(async error => {
       await releaseResearchSend();
+      await finishDurableSend(session.userId, durableOperation?.id, 'rejected', {}, 'quota_rejected').catch(() => {});
       throw error;
     });
     let result;
@@ -4815,6 +4897,9 @@ async function send(session, data) {
       if (error.providerRejected) {
         await consumeQuota(session.userId, 'email', chargedOn).catch(console.error);
         await releaseResearchSend();
+        await finishDurableSend(session.userId, durableOperation?.id, 'rejected', {}, 'provider_rejected').catch(() => {});
+      } else {
+        await finishDurableSend(session.userId, durableOperation?.id, 'unknown', {}, 'provider_outcome_unknown').catch(() => {});
       }
       throw error;
     }
@@ -4828,6 +4913,7 @@ async function send(session, data) {
         await registerOutreach(session.userId, result.threadId, registration);
       } catch (error) {
         console.error('Gmail accepted outreach but registration failed:', error.message);
+        await finishDurableSend(session.userId, durableOperation?.id, 'sent', result, 'registration_failed').catch(() => {});
         return { ...result, trackingError: true };
       }
       if (researchJob) {
@@ -4842,6 +4928,9 @@ async function send(session, data) {
           console.error('Agent draft was sent but its status could not be updated:', error.message));
       }
     }
+    await finishDurableSend(session.userId, durableOperation?.id, 'sent', result).catch(error => {
+      console.error('Gmail accepted the email but the durable send status could not be updated:', error.message);
+    });
     return result;
   })();
   session.sends.set(key, operation);
@@ -9760,7 +9849,7 @@ async function persistCompletedAgentRun(runId, repository, workspaceOverride = n
       });
       if (!response.ok) throw new Error(`Could not update the Agent Studio lead email (HTTP ${response.status}).`);
     } else {
-      await saveStore(run.user_id, []);
+      await saveStore(run.user_id, { upsertIds: [matchingLead.id] });
     }
   }
 
@@ -10012,6 +10101,76 @@ async function requestAgentQueueWake(req) {
   }
 }
 
+async function enqueueResearchJobWake(req, userId, fingerprint) {
+  if (!isServerless) {
+    setImmediate(() => {
+      processResearchJobWake(userId, fingerprint).catch(error => {
+        console.error('Background research job failed:', String(error?.message || 'worker failed').slice(0, 180));
+      });
+    });
+    return { enqueued: true, mode: 'local_background' };
+  }
+  const token = process.env.QSTASH_TOKEN?.trim();
+  const cronSecret = process.env.CRON_SECRET?.trim();
+  if (!token || !cronSecret) {
+    return { enqueued: false, reason: 'The durable research job is queued; the configured research cron will pick it up.' };
+  }
+  const configuredBase = process.env.RESEARCH_WORKER_URL?.trim() || process.env.AGENT_WORKER_URL?.trim() || process.env.VERCEL_URL?.trim();
+  const baseUrl = configuredBase
+    ? (/^https?:\/\//i.test(configuredBase) ? configuredBase : `https://${configuredBase}`)
+    : getRequestOrigin(req);
+  const destination = new URL('/api/cron/research-job', baseUrl).href;
+  let response;
+  try {
+    response = await fetch(`https://qstash.upstash.io/v2/publish/${destination}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        'Upstash-Method': 'POST',
+        'Upstash-Forward-Authorization': `Bearer ${cronSecret}`,
+        'Upstash-Retries': '2',
+        'Upstash-Timeout': '25s',
+        'Upstash-Label': 'research-job'
+      },
+      body: JSON.stringify({ userId, fingerprint }),
+      signal: AbortSignal.timeout(4000)
+    });
+  } catch {
+    return { enqueued: false, reason: 'The durable research job is queued; the configured research cron will pick it up.' };
+  }
+  if (!response.ok) return { enqueued: false, reason: 'The durable research job is queued; the configured research cron will pick it up.' };
+  const result = await response.json().catch(() => ({}));
+  return { enqueued: true, messageId: result.messageId || '' };
+}
+
+async function processResearchJobWake(userId, fingerprint) {
+  if (!resolveGeminiApiKey().configured) throw new Error('Research requires GEMINI_API_KEY or CUSTOM_GEMINI_API_KEY.');
+  const account = await findUserById(userId);
+  if (!account || getUserAdminMeta(userId, account.email).status === 'suspended') {
+    return { outcome: 'skipped', reason: 'Account unavailable.' };
+  }
+  if (supabaseConfigured) await loadFromSupabase(userId);
+  const [job] = await discoveryRows('research_jobs', {
+    user_id: 'eq.' + userId,
+    fingerprint: 'eq.' + fingerprint,
+    stage: 'in.(queued,evidence)'
+  });
+  if (!job) return { outcome: 'skipped' };
+  const workspace = getWorkspace(userId);
+  const outcome = await runResearchJob(job, {
+    deadline: Date.now() + CRON_SAFE_BUDGET_MS,
+    preloadedAccount: account,
+    preloadedWorkspace: workspace,
+    forceImmediate: true
+  });
+  if (outcome?.outcome === 'completed') {
+    const config = normalizeResearchConfig(workspace.settings?.researchConfig);
+    await recordCompletedResearchRuns(userId, 1, config.timeZone);
+  }
+  return outcome;
+}
+
 async function runDiscoverySchedule(schedule, deadline = Date.now() + CRON_SAFE_BUDGET_MS) {
   if (deadline - Date.now() < 4500) return { deferred: true };
   const now = new Date().toISOString();
@@ -10165,7 +10324,7 @@ export async function assertSafePublicUrl(rawUrl, opts = {}) {
     if (!Array.isArray(records) || !records.length || records.some(record => isPrivateAddress(record.address))) {
       fail(400, 'Website address could not be verified as a public host.');
     }
-    parsed.resolvedAddresses = records.map(r => r.address);
+    parsed.resolvedAddresses = records.map(r => ({ address: r.address, family: r.family || isIP(r.address) }));
   } catch (error) {
     if (error.status) throw error;
     fail(502, 'Could not resolve website address.');
@@ -12612,7 +12771,7 @@ export async function handleRequest(req, res) {
             if (!Array.isArray(matchedLead.visitorHits)) matchedLead.visitorHits = [];
             matchedLead.visitorHits.unshift({ pageUrl: hit.pageUrl, time: hit.time });
             if (matchedLead.visitorHits.length > 20) matchedLead.visitorHits.length = 20;
-            await saveStore(wsId, [matchedLead.id]).catch(() => {});
+            await saveStore(wsId, { upsertIds: [matchedLead.id] }).catch(() => {});
           } else {
             await saveStore(wsId).catch(() => {});
           }
@@ -13050,7 +13209,7 @@ export async function handleRequest(req, res) {
           else workspace.leads[index] = merged;
           persistedRows.push(merged);
         }
-        if (persistedRows.length) await saveStore(session.userId, []);
+        if (persistedRows.length) await saveStore(session.userId, { upsertIds: persistedRows.map(lead => lead.id) });
       }
       return json({ ok: true, updated: persistedRows.length });
     }
@@ -13124,7 +13283,7 @@ export async function handleRequest(req, res) {
         };
       }
       try {
-        await saveStore(session.userId, removedIds);
+        await saveStore(session.userId, { removedIds });
         if (payload.settings?.researchConfig) {
           await syncResearchPreferencesFromConfig(session.userId, ws.settings.researchConfig);
         }
@@ -13160,6 +13319,15 @@ export async function handleRequest(req, res) {
       const failed = results.filter(result => result.status === 'rejected' || result.value?.status === 'retry').length;
       const deferred = results.filter(result => result.status === 'fulfilled' && result.value?.deferred).length;
       return json({ checked: uniqueJobs.length, failed, ...(deferred ? { deferred } : {}) });
+    }
+    if (req.method === 'POST' && path === '/api/cron/research-job') {
+      requireCronAuthorization(req);
+      const input = await readJson(req);
+      const userId = String(input.userId || '').trim();
+      const fingerprint = String(input.fingerprint || '').trim();
+      if (!userId || !/^[0-9a-f]{64}$/i.test(fingerprint)) fail(400, 'A valid research job reference is required.');
+      const outcome = await processResearchJobWake(userId, fingerprint);
+      return json({ ok: true, ...outcome });
     }
     if (req.method === 'GET' && path === '/api/cron/research') {
       requireCronAuthorization(req);
@@ -13902,7 +14070,7 @@ export async function handleRequest(req, res) {
           updated_at: new Date().toISOString(), last_error: null
         });
         lead.email = to;
-        await saveStore(session.userId, []);
+        await saveStore(session.userId, { upsertIds: [lead.id] });
         return json({ ok: true, recipient: to });
       }
       if (input.action === 'advance' || input.action === 'retry_now') {
@@ -14321,7 +14489,7 @@ export async function handleRequest(req, res) {
         const matchedLead = ws.leads.find(l => discoveryIdentity(l).some(k => identities.has(k)));
         if (matchedLead && !matchedLead.email) {
           matchedLead.email = nextContact.email;
-          await saveStore(session.userId, []);
+          await saveStore(session.userId, { upsertIds: [matchedLead.id] });
         }
         await discoveryRows('research_jobs', { ...owner, fingerprint: 'eq.' + input.fingerprint, stage: 'in.(ready,review)' }, 'PATCH', {
           stage: 'ready',
@@ -14365,7 +14533,7 @@ export async function handleRequest(req, res) {
           };
           ws.leads.unshift(matchedLead);
         }
-        await saveStore(session.userId, []);
+        await saveStore(session.userId, { upsertIds: [matchedLead.id] });
 
         const prevDossier = job.dossier || {};
         const senderName = ws.settings?.senderName || account.name || 'there';
@@ -14413,7 +14581,7 @@ export async function handleRequest(req, res) {
           const matchedLead = ws.leads.find(l => discoveryIdentity(l).some(k => identities.has(k)));
           if (matchedLead && !matchedLead.email) {
             matchedLead.email = recipient;
-            await saveStore(session.userId, []);
+            await saveStore(session.userId, { upsertIds: [matchedLead.id] });
           }
           const updatedDossier = {
             ...(job.dossier || {}),
@@ -14501,17 +14669,11 @@ export async function handleRequest(req, res) {
           });
           existing.stage = existing.evidence?.sources?.length ? 'evidence' : 'queued';
         }
-        const outcome = await runResearchJob(existing, {
-          deadline: Date.now() + 19500,
-          preloadedAccount: account,
-          preloadedWorkspace: ws,
-          forceImmediate: true
-        });
-        if (outcome?.outcome === 'completed') {
-          const cfg = normalizeResearchConfig(ws.settings?.researchConfig);
-          await recordCompletedResearchRuns(session.userId, 1, cfg.timeZone);
+        if (!['queued', 'evidence'].includes(existing.stage)) {
+          fail(409, 'This research job is already running or no longer needs a run. Refresh the queue to check its status.');
         }
-        return json({ ok: true, ...outcome });
+        const workerWake = await enqueueResearchJobWake(req, session.userId, input.fingerprint);
+        return json({ ok: true, outcome: 'queued', stage: existing.stage, workerWake }, 202);
       }
 
       if (input.action === 'retry_all_failed') {
@@ -15068,6 +15230,30 @@ export async function handleRequest(req, res) {
         eventSummary: `${session.user?.email || 'User'} sent outreach email to ${payload.to || 'lead'}`
       });
       return json(sentRes);
+    }
+    if (req.method === 'GET' && path === '/api/send/operations') {
+      if (!session.userId) fail(401, 'Sign in to review send status.');
+      try {
+        return json({ operations: await listUnresolvedSends(session.userId) });
+      } catch (error) {
+        fail(503, 'Could not load unresolved email sends. Try again.');
+      }
+    }
+    const sendResolution = path.match(/^\/api\/send\/operations\/([0-9a-f-]{36})\/resolve$/i);
+    if (req.method === 'POST' && sendResolution) {
+      if (!session.userId) fail(401, 'Sign in to review send status.');
+      const payload = await readJson(req);
+      const target = payload.action === 'sent' ? 'resolved_sent'
+        : payload.action === 'not_sent' ? 'resolved_not_sent' : '';
+      if (!target) fail(400, 'Choose whether you confirmed the email was sent or was not sent.');
+      let resolved = false;
+      try {
+        resolved = await finishDurableSend(session.userId, sendResolution[1], target, {}, 'user_confirmed');
+      } catch {
+        fail(503, 'Could not save the resolution. Try again.');
+      }
+      if (!resolved) fail(404, 'That send is no longer waiting for review.');
+      return json({ success: true, status: target });
     }
     if (req.method === 'POST' && path === '/api/billing/intent') {
       if (!session.userId) return json({ ok: false });

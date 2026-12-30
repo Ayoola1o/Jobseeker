@@ -75,7 +75,7 @@ body {
   background: var(--canvas);
   color: var(--ink);
   line-height: 1.6;
-  font-size: 16px;
+  font-size: 1rem;
   transition: background-color 180ms var(--ease), color 180ms var(--ease);
 }
 
@@ -135,7 +135,7 @@ a {
   align-items: center;
   gap: 10px;
   font-family: var(--font-display);
-  font-size: 19px;
+  font-size: 1.1875rem;
   font-weight: 700;
   letter-spacing: -0.025em;
   color: var(--ink);
@@ -158,7 +158,7 @@ a {
 }
 
 .site-nav a {
-  font-size: 14.5px;
+  font-size: 0.90625rem;
   font-weight: 500;
   color: var(--ink-muted);
   text-decoration: none;
@@ -248,7 +248,7 @@ a {
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
   font-family: var(--font-body);
-  font-size: 14.5px;
+  font-size: 0.90625rem;
   font-weight: 600;
   line-height: 1;
   text-decoration: none;
@@ -310,7 +310,7 @@ a {
 .btn-sm {
   min-height: 38px;
   padding: 9px 16px;
-  font-size: 14px;
+  font-size: 0.875rem;
 }
 
 /* Mobile menu button (hidden on desktop) */
@@ -342,7 +342,7 @@ a {
 
 .mobile-menu a {
   padding: 11px 4px;
-  font-size: 15px;
+  font-size: 0.9375rem;
   font-weight: 500;
   color: var(--ink);
   text-decoration: none;
@@ -382,7 +382,7 @@ a {
 
 .hero-kicker {
   margin: 0;
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 600;
   color: var(--accent);
   letter-spacing: 0.01em;
@@ -402,7 +402,7 @@ a {
 .hero-lead {
   margin: 0;
   max-width: 54ch;
-  font-size: 17px;
+  font-size: 1.0625rem;
   line-height: 1.65;
   color: var(--ink-muted);
 }
@@ -420,7 +420,7 @@ a {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px 10px;
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   color: var(--ink-subtle);
   padding-top: 4px;
 }
@@ -479,7 +479,7 @@ a {
 .section-head p {
   margin: 0;
   max-width: 48ch;
-  font-size: 15.5px;
+  font-size: 0.96875rem;
   color: var(--ink-muted);
 }
 
@@ -563,7 +563,7 @@ a {
 .bento-index {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 0.78125rem;
   font-weight: 500;
   color: var(--accent);
   font-variant-numeric: tabular-nums;
@@ -572,7 +572,7 @@ a {
 .bento-card h3 {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 21px;
+  font-size: 1.3125rem;
   font-weight: 700;
   letter-spacing: -0.02em;
   line-height: 1.25;
@@ -581,7 +581,7 @@ a {
 
 .bento-card p {
   margin: 0;
-  font-size: 15px;
+  font-size: 0.9375rem;
   line-height: 1.6;
   color: var(--ink-muted);
   max-width: 50ch;
@@ -617,7 +617,7 @@ a {
   align-items: baseline;
   justify-content: space-between;
   gap: 16px;
-  font-size: 14px;
+  font-size: 0.875rem;
   color: var(--ink-muted);
 }
 
@@ -628,7 +628,7 @@ a {
 
 .bento-detail-list span {
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 0.78125rem;
   color: var(--ink-subtle);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
@@ -663,7 +663,7 @@ a {
 .workflow-step h3 {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 19px;
+  font-size: 1.1875rem;
   font-weight: 700;
   letter-spacing: -0.015em;
   color: var(--ink);
@@ -671,7 +671,7 @@ a {
 
 .workflow-step p {
   margin: 0;
-  font-size: 14.5px;
+  font-size: 0.90625rem;
   line-height: 1.6;
   color: var(--ink-muted);
   max-width: 34ch;
@@ -713,7 +713,7 @@ a {
 
 .cta-band p {
   margin: 0;
-  font-size: 15.5px;
+  font-size: 0.96875rem;
   color: var(--deep-muted);
   line-height: 1.6;
 }
@@ -753,7 +753,7 @@ a {
 
 .footer-brand-col p {
   margin: 0;
-  font-size: 14px;
+  font-size: 0.875rem;
   color: var(--ink-muted);
   max-width: 34ch;
   line-height: 1.55;
@@ -762,7 +762,7 @@ a {
 .footer-col h4 {
   margin: 0 0 12px;
   font-family: var(--font-display);
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   font-weight: 700;
   color: var(--ink);
 }
@@ -776,7 +776,7 @@ a {
 }
 
 .footer-col a {
-  font-size: 14px;
+  font-size: 0.875rem;
   color: var(--ink-muted);
   text-decoration: none;
   transition: color 160ms var(--ease);
@@ -792,7 +792,7 @@ a {
   justify-content: space-between;
   gap: 16px;
   padding-top: 22px;
-  font-size: 13px;
+  font-size: 0.8125rem;
   color: var(--ink-subtle);
   flex-wrap: wrap;
 }
@@ -831,7 +831,7 @@ a {
 .legal-hero p {
   margin: 0;
   max-width: 64ch;
-  font-size: 16px;
+  font-size: 1rem;
   color: var(--ink-muted);
 }
 
@@ -839,7 +839,7 @@ a {
   display: flex;
   flex-wrap: wrap;
   gap: 8px 10px;
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   color: var(--ink-subtle);
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -862,13 +862,13 @@ a {
 
 .legal-toc-title {
   margin: 0 0 6px;
-  font-size: 12.5px;
+  font-size: 0.78125rem;
   font-weight: 700;
   color: var(--ink);
 }
 
 .legal-toc a {
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   line-height: 1.45;
   color: var(--ink-muted);
   text-decoration: none;
@@ -900,7 +900,7 @@ a {
 .legal-section h2 {
   margin: 0 0 12px;
   font-family: var(--font-display);
-  font-size: 21px;
+  font-size: 1.3125rem;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--ink);
@@ -909,14 +909,14 @@ a {
 .legal-section h3 {
   margin: 18px 0 8px;
   font-family: var(--font-display);
-  font-size: 16px;
+  font-size: 1rem;
   font-weight: 600;
   color: var(--ink);
 }
 
 .legal-section p {
   margin: 0 0 12px;
-  font-size: 15.5px;
+  font-size: 0.96875rem;
   line-height: 1.7;
   color: var(--ink-muted);
 }
@@ -930,7 +930,7 @@ a {
   padding-left: 20px;
   display: grid;
   gap: 8px;
-  font-size: 15.5px;
+  font-size: 0.96875rem;
   line-height: 1.65;
   color: var(--ink-muted);
 }
@@ -951,7 +951,7 @@ a {
 
 .legal-callout p {
   margin: 0;
-  font-size: 14.5px;
+  font-size: 0.90625rem;
   line-height: 1.65;
   color: var(--ink);
 }
@@ -1169,7 +1169,7 @@ a {
 
 .testimonial-card blockquote {
   margin: 0;
-  font-size: 15.5px;
+  font-size: 0.96875rem;
   line-height: 1.65;
   color: var(--ink);
 }
@@ -1183,13 +1183,13 @@ a {
 
 .testimonial-author strong {
   font-family: var(--font-display);
-  font-size: 14.5px;
+  font-size: 0.90625rem;
   font-weight: 700;
   color: var(--ink);
 }
 
 .testimonial-author span {
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   color: var(--ink-subtle);
 }
 
@@ -1298,7 +1298,7 @@ a {
 
 .faq-intro p {
   margin: 0;
-  font-size: 15.5px;
+  font-size: 0.96875rem;
   line-height: 1.6;
   color: var(--ink-muted);
   max-width: 38ch;
@@ -1326,7 +1326,7 @@ a {
   padding: 20px 0;
   cursor: pointer;
   font-family: var(--font-display);
-  font-size: 16.5px;
+  font-size: 1.03125rem;
   font-weight: 600;
   line-height: 1.35;
   color: var(--ink);
@@ -1355,7 +1355,7 @@ a {
   place-items: center;
   color: var(--ink-subtle);
   font-family: var(--font-mono);
-  font-size: 18px;
+  font-size: 1.125rem;
   line-height: 1;
   transition: transform 180ms var(--ease), color 150ms var(--ease);
 }
@@ -1367,7 +1367,7 @@ a {
 
 .faq-answer {
   padding: 0 36px 20px 0;
-  font-size: 15px;
+  font-size: 0.9375rem;
   line-height: 1.65;
   color: var(--ink-muted);
   max-width: 64ch;
@@ -1391,7 +1391,7 @@ a {
   width: 100%;
   border-collapse: collapse;
   text-align: left;
-  font-size: 14px;
+  font-size: 0.875rem;
 }
 
 .legal-table th {
@@ -1417,7 +1417,7 @@ a {
 
 .legal-table code {
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 0.78125rem;
   color: var(--ink);
 }
 
@@ -1448,7 +1448,7 @@ a {
 
 .cookie-notice p {
   margin: 0;
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   line-height: 1.45;
   color: var(--deep-muted);
 }
@@ -1552,7 +1552,7 @@ a {
 .scanner-head p {
   margin: 0;
   max-width: 60ch;
-  font-size: 15px;
+  font-size: 0.9375rem;
   color: var(--ink-muted);
 }
 
@@ -1574,7 +1574,7 @@ a {
   background: var(--surface);
   color: var(--ink);
   font-family: var(--font-body);
-  font-size: 15px;
+  font-size: 0.9375rem;
 }
 
 .scanner-form input:focus {
@@ -1588,7 +1588,7 @@ a {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 14px;
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   color: var(--ink-subtle);
 }
 
@@ -1598,7 +1598,7 @@ a {
   background: transparent;
   color: var(--accent);
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 0.78125rem;
   text-decoration: underline;
   text-underline-offset: 3px;
   cursor: pointer;
@@ -1610,7 +1610,7 @@ a {
 
 .scanner-error {
   margin: 0;
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   color: var(--status-bad);
   font-weight: 500;
 }
@@ -1636,7 +1636,7 @@ a {
 
 .scanner-domain {
   font-family: var(--font-mono);
-  font-size: 14px;
+  font-size: 0.875rem;
   font-weight: 600;
   color: var(--ink);
   word-break: break-word;
@@ -1644,7 +1644,7 @@ a {
 
 .scanner-trace {
   margin: 4px 0 0;
-  font-size: 14px;
+  font-size: 0.875rem;
   color: var(--ink-muted);
   max-width: 62ch;
 }
@@ -1658,7 +1658,7 @@ a {
 
 .scanner-score-num {
   font-family: var(--font-display);
-  font-size: 28px;
+  font-size: 1.75rem;
   font-weight: 700;
   line-height: 1;
   color: var(--score-ink);
@@ -1666,7 +1666,7 @@ a {
 }
 
 .scanner-score-label {
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--ink-subtle);
 }
 
@@ -1686,13 +1686,13 @@ a {
 }
 
 .scanner-metric span {
-  font-size: 12.5px;
+  font-size: 0.78125rem;
   color: var(--ink-subtle);
 }
 
 .scanner-metric strong {
   font-family: var(--font-display);
-  font-size: 16px;
+  font-size: 1rem;
   font-weight: 700;
   color: var(--ink);
   font-variant-numeric: tabular-nums;
@@ -1728,7 +1728,7 @@ a {
 
 .scanner-sev {
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 0.71875rem;
   font-weight: 600;
   padding: 3px 0;
   color: var(--ink-muted);
@@ -1748,14 +1748,14 @@ a {
 
 .scanner-finding strong {
   display: block;
-  font-size: 14.5px;
+  font-size: 0.90625rem;
   color: var(--ink);
   margin-bottom: 2px;
 }
 
 .scanner-finding p {
   margin: 0;
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   line-height: 1.5;
   color: var(--ink-muted);
 }
@@ -1771,7 +1771,7 @@ a {
 
 .scanner-result-foot p {
   margin: 0;
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   color: var(--ink-subtle);
   max-width: 58ch;
 }
@@ -1863,7 +1863,7 @@ a {
 .pricing-kicker {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 500;
   color: var(--ink-subtle);
 }
@@ -1875,7 +1875,7 @@ a {
 .pricing-card-head h3 {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 20px;
+  font-size: 1.25rem;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--ink);
@@ -1891,7 +1891,7 @@ a {
 
 .pricing-price strong {
   font-family: var(--font-display);
-  font-size: 30px;
+  font-size: 1.875rem;
   font-weight: 700;
   letter-spacing: -0.03em;
   line-height: 1;
@@ -1899,7 +1899,7 @@ a {
 }
 
 .pricing-price span {
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   color: var(--ink-subtle);
 }
 
@@ -1957,7 +1957,7 @@ a {
   background: transparent;
   color: var(--ink-muted);
   font-family: var(--font-sans);
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -1985,7 +1985,7 @@ a {
   background: var(--accent-soft);
   color: var(--accent);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 700;
   letter-spacing: 0.02em;
   transition: background-color 220ms var(--ease), color 220ms var(--ease), transform 260ms cubic-bezier(0.34, 1.56, 0.64, 1);
@@ -2008,7 +2008,7 @@ a {
 .pricing-cycle-note {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 600;
   color: var(--accent);
   font-variant-numeric: tabular-nums;
@@ -2017,7 +2017,7 @@ a {
 .pricing-local-price {
   display: inline-block;
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 0.78125rem;
   font-weight: 600;
   color: var(--accent);
   font-variant-numeric: tabular-nums;
@@ -2026,13 +2026,13 @@ a {
 .pricing-fx-note {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 0.78125rem;
   color: var(--ink-muted);
 }
 
 .pricing-tagline {
   margin: 2px 0 0;
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   line-height: 1.5;
   color: var(--ink-muted);
 }
@@ -2051,13 +2051,13 @@ a {
   align-items: baseline;
   justify-content: space-between;
   gap: 10px;
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   color: var(--ink-muted);
 }
 
 .pricing-quota-list strong {
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 600;
   color: var(--ink);
   font-variant-numeric: tabular-nums;
@@ -2082,7 +2082,7 @@ a {
 .pricing-table-header h3 {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 20px;
+  font-size: 1.25rem;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--ink);
@@ -2090,7 +2090,7 @@ a {
 
 .pricing-table-header p {
   margin: 0;
-  font-size: 14px;
+  font-size: 0.875rem;
   color: var(--ink-muted);
 }
 
@@ -2106,7 +2106,7 @@ a {
   min-width: 780px;
   border-collapse: collapse;
   text-align: left;
-  font-size: 14px;
+  font-size: 0.875rem;
   font-variant-numeric: tabular-nums;
 }
 
@@ -2119,7 +2119,7 @@ a {
 
 .pricing-table thead th {
   font-family: var(--font-display);
-  font-size: 14.5px;
+  font-size: 0.90625rem;
   font-weight: 700;
   color: var(--ink);
   background: var(--surface-alt);
@@ -2165,7 +2165,7 @@ a {
 
 .pricing-footnote {
   margin: 16px 0 0;
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   line-height: 1.55;
   color: var(--ink-subtle);
 }
@@ -2237,14 +2237,14 @@ a {
 }
 
 .comparison-head h3 {
-  font-size: 20px;
+  font-size: 1.25rem;
   font-weight: 700;
   letter-spacing: -0.02em;
   margin: 0 0 4px;
 }
 
 .comparison-head p {
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   color: var(--ink-subtle);
   margin: 0;
 }
@@ -2265,7 +2265,7 @@ a {
   background: var(--surface-alt);
   color: var(--ink-muted);
   font-family: var(--font-sans);
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 600;
   cursor: pointer;
   transition: all 160ms var(--ease);
@@ -2293,7 +2293,7 @@ a {
 .comparison-matrix-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   text-align: left;
 }
 
@@ -2326,7 +2326,7 @@ a {
 .comparison-foot {
   margin-top: 16px;
   text-align: center;
-  font-size: 13px;
+  font-size: 0.8125rem;
   color: var(--ink-subtle);
 }
 
@@ -2462,7 +2462,7 @@ a {
   background: transparent;
   color: var(--ink-muted);
   font-family: var(--font-sans, var(--font-body));
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -2506,21 +2506,21 @@ a {
 }
 
 .roi-field-label {
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   font-weight: 600;
   color: var(--ink);
 }
 
 .roi-field-meta {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--ink-muted);
   font-variant-numeric: tabular-nums;
 }
 
 .roi-field-output {
   font-family: var(--font-mono);
-  font-size: 14px;
+  font-size: 0.875rem;
   font-weight: 700;
   color: var(--accent);
   font-variant-numeric: tabular-nums;
@@ -2544,7 +2544,7 @@ a {
   background: transparent;
   color: var(--ink-muted);
   font-family: var(--font-body);
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -2617,7 +2617,7 @@ a {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--ink-subtle);
   font-variant-numeric: tabular-nums;
 }
@@ -2657,7 +2657,7 @@ a {
 .roi-currency-prefix,
 .roi-days-suffix {
   font-family: var(--font-mono);
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   font-weight: 600;
   color: var(--ink-subtle);
 }
@@ -2668,7 +2668,7 @@ a {
   background: transparent;
   color: var(--ink);
   font-family: var(--font-mono);
-  font-size: 15px;
+  font-size: 0.9375rem;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   outline: none;
@@ -2689,7 +2689,7 @@ a {
 .roi-result-kicker {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--deep-muted);
 }
 
@@ -2707,7 +2707,7 @@ a {
 
 .roi-annual-line {
   margin: 8px 0 0;
-  font-size: 13px;
+  font-size: 0.8125rem;
   color: var(--deep-muted);
   font-variant-numeric: tabular-nums;
   line-height: 1.45;
@@ -2727,7 +2727,7 @@ a {
   gap: 12px;
   padding: 11px 0;
   border-bottom: 1px solid var(--deep-line);
-  font-size: 13.5px;
+  font-size: 0.84375rem;
 }
 
 .roi-breakdown-row dt {
@@ -2766,7 +2766,7 @@ a {
 
 .roi-funnel-caption {
   margin: 0;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--deep-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -2784,7 +2784,7 @@ a {
 
 .roi-disclaimer {
   margin: 0;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--deep-muted);
   text-align: center;
 }
@@ -2861,7 +2861,7 @@ a {
   background: var(--accent);
   color: #ffffff;
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 0.71875rem;
   font-weight: 700;
   letter-spacing: 0.03em;
   text-transform: uppercase;
@@ -2870,7 +2870,7 @@ a {
 
 .promo-banner-headline {
   margin: 0;
-  font-size: 14.5px;
+  font-size: 0.90625rem;
   font-weight: 600;
   color: var(--ink);
   line-height: 1.4;
@@ -2878,7 +2878,7 @@ a {
 
 .promo-banner-ends {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--ink-subtle);
   white-space: nowrap;
 }
@@ -2897,7 +2897,7 @@ a {
   background: var(--surface);
   color: var(--accent);
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 700;
   letter-spacing: 0.06em;
   user-select: all;
@@ -2913,7 +2913,7 @@ a {
   border-radius: 8px;
   background: var(--surface);
   color: var(--ink-muted);
-  font-size: 20px;
+  font-size: 1.25rem;
   line-height: 1;
   cursor: pointer;
   transition: background-color 160ms var(--ease), color 160ms var(--ease);
@@ -2940,7 +2940,7 @@ a {
   background: var(--surface);
   color: var(--ink);
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 0.78125rem;
   font-weight: 700;
   letter-spacing: 0.05em;
   text-transform: uppercase;
@@ -2955,7 +2955,7 @@ a {
 .pricing-voucher-status {
   flex: 1 0 100%;
   margin: 0;
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 600;
   color: var(--status-good);
 }
@@ -2966,7 +2966,7 @@ a {
 
 .pricing-price-old {
   font-family: var(--font-display);
-  font-size: 17px;
+  font-size: 1.0625rem;
   font-weight: 600;
   color: var(--ink-subtle);
   text-decoration: line-through;

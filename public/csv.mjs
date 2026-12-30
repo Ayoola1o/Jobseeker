@@ -5,18 +5,58 @@ const columns = {
   about_business: 'about', industry: 'industry', address: 'address', city: 'city',
   source: 'source', follow_up_date: 'due', status: 'classification',
   open_hours: 'openHours', rating: 'rating',
-  facebook: 'facebook', instagram: 'instagram', twitter: 'twitter'
+  facebook: 'facebook', instagram: 'instagram', twitter: 'twitter', linkedin: 'linkedin', youtube: 'youtube',
+  tiktok: 'tiktok', platform: 'platform', folder: 'folder', notes: 'notes', search_rank: 'searchRank', rating_info: 'ratingInfo'
 };
 const aliases = {
   name: 'business_name', business: 'business_name', title: 'business_name',
   phone: 'phone_number', tel: 'phone_number',
-  description: 'about_business', about: 'about_business', notes: 'about_business',
+  description: 'about_business', about: 'about_business',
   email_address: 'email', emails: 'email',
   category: 'industry', type: 'industry',
   bing_maps_url: 'source', listing_url: 'source', url: 'website',
   follow_up: 'follow_up_date', due: 'follow_up_date', classification: 'status',
-  hours: 'open_hours'
+  hours: 'open_hours', company: 'business_name', company_name: 'business_name', organization: 'business_name',
+  organisation: 'business_name', contact_email: 'email', primary_email: 'email', mobile: 'phone_number',
+  telephone: 'phone_number', domain: 'website', company_website: 'website', business_website: 'website',
+  location: 'address', lead_status: 'status', lead_source: 'source', linkedin_url: 'linkedin',
+  facebook_url: 'facebook', instagram_url: 'instagram', twitter_url: 'twitter', x_url: 'twitter',
+  youtube_url: 'youtube', tiktok_url: 'tiktok', lead_notes: 'notes', folder_name: 'folder',
+  business_type: 'industry', rank: 'search_rank', search_position: 'search_rank'
 };
+
+export const BUSINESS_IMPORT_FIELDS = [
+  ['name', 'Business name'], ['email', 'Email'], ['phone', 'Phone'], ['website', 'Website'],
+  ['about', 'About / description'], ['industry', 'Industry'], ['address', 'Address'], ['city', 'City'],
+  ['source', 'Source URL'], ['due', 'Follow-up date'], ['classification', 'Status'], ['openHours', 'Open hours'],
+  ['rating', 'Rating'], ['ratingInfo', 'Rating details'], ['platform', 'Platform'], ['folder', 'Folder'],
+  ['notes', 'Notes'], ['searchRank', 'Search rank'], ['facebook', 'Facebook URL'], ['instagram', 'Instagram URL'],
+  ['twitter', 'Twitter / X URL'], ['linkedin', 'LinkedIn URL'], ['youtube', 'YouTube URL'], ['tiktok', 'TikTok URL']
+];
+
+function normalizeHeader(value) {
+  return String(value || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+}
+function headerTarget(value) {
+  const key = normalizeHeader(value);
+  const canonical = Object.hasOwn(aliases, key) ? aliases[key] : key;
+  return Object.hasOwn(columns, canonical) ? columns[canonical] : '';
+}
+
+export function inspectBusinessCsv(text) {
+  const rows = records(String(text || '').replace(/^\uFEFF/, ''));
+  const header = rows.findIndex(row => row.some(value => String(value || '').trim()));
+  if (header < 0) throw new Error('This CSV is empty. Add a header row and at least one lead.');
+  const headers = rows[header].map((value, index) => String(value || '').trim() || `Column ${index + 1}`);
+  const mappings = headers.map(headerTarget);
+  const seen = new Set();
+  for (let i = 0; i < mappings.length; i++) {
+    if (mappings[i] && seen.has(mappings[i])) mappings[i] = '';
+    else if (mappings[i]) seen.add(mappings[i]);
+  }
+  const dataRows = rows.slice(header + 1).filter(row => row.some(Boolean));
+  return { headers, mappings, sampleRows: dataRows.slice(0, 3), rowCount: dataRows.length };
+}
 
 const emailRegex = /^[^\s@,<>]+@[^\s@,<>]+\.[^\s@,<>]+$/;
 const validStatuses = new Set(['interested', 'declined', 'away', 'unsubscribe', 'bounced']);
@@ -75,15 +115,13 @@ function records(text) {
   return rows;
 }
 
-export function readBusinessCsv(text) {
+export function readBusinessCsv(text, suppliedMappings = null) {
   const rows = records(text.replace(/^\uFEFF/, ''));
   const header = rows.findIndex(row => row.some(Boolean));
-  const keys = (rows[header] || []).map(value => {
-    const key = value.toLowerCase().replace(/[\s-]+/g, '_');
-    return Object.hasOwn(aliases, key) ? aliases[key] : key;
-  });
-  if (!keys.includes('business_name')) throw new Error('Add the business_name column or use the CSV template.');
-  const known = keys.filter(key => Object.hasOwn(columns, key));
+  if (header < 0) throw new Error('This CSV is empty. Add a header row and at least one lead.');
+  const fields = suppliedMappings || rows[header].map(headerTarget);
+  if (!fields.includes('name')) throw new Error('Map one CSV column to Business name before importing.');
+  const known = fields.filter(Boolean);
   if (new Set(known).size !== known.length) throw new Error('Remove repeated column headers.');
   const businesses = [];
   const errors = [];
@@ -92,10 +130,11 @@ export function readBusinessCsv(text) {
     if (!row.some(Boolean)) continue;
     const item = {
       name: '', email: '', phone: '', website: '', about: '', industry: '', address: '', city: '',
-      source: '', due: '', classification: '', openHours: '', rating: '', facebook: '', instagram: '', twitter: ''
+      source: '', due: '', classification: '', openHours: '', rating: '', ratingInfo: '', platform: '', folder: '',
+      notes: '', searchRank: null, facebook: '', instagram: '', twitter: '', linkedin: '', youtube: '', tiktok: ''
     };
-    keys.forEach((key, column) => {
-      if (Object.hasOwn(columns, key)) item[columns[key]] = cleanScraperValue(row[column] || '');
+    fields.forEach((field, column) => {
+      if (field) item[field] = cleanScraperValue(row[column] || '');
     });
     if (/^upgrade to pro plan/i.test(item.name)) continue;
     item.email = extractEmail(item.email);
@@ -107,10 +146,15 @@ export function readBusinessCsv(text) {
       item.classification = validStatuses.has(normalizedStatus) ? normalizedStatus : '';
     }
     let issue;
-    if (row.length > keys.length) issue = 'extra fields. Put text containing commas inside double quotes.';
+    if (row.length > fields.length) issue = 'extra fields. Put text containing commas inside double quotes.';
     else if (!item.name) issue = 'missing business name.';
     else if (item.email && !emailRegex.test(item.email)) issue = 'invalid email address.';
-    for (const urlField of ['website', 'source', 'facebook', 'instagram', 'twitter']) {
+    if (item.searchRank !== null && item.searchRank !== '') {
+      const rank = Number(String(item.searchRank).replace(/,/g, ''));
+      if (!Number.isFinite(rank) || rank < 0) issue ||= 'invalid search rank.';
+      else item.searchRank = rank;
+    } else item.searchRank = null;
+    for (const urlField of ['website', 'source', 'facebook', 'instagram', 'twitter', 'linkedin', 'youtube', 'tiktok']) {
       if (!issue && item[urlField]) {
         try {
           const url = new URL(/^[a-z][a-z\d+.-]*:/i.test(item[urlField]) ? item[urlField] : 'https://' + item[urlField]);
@@ -135,10 +179,9 @@ function escapeCsvField(value = '') {
 }
 
 export function writeBusinessCsv(leads) {
-  const headers = [
-    'email', 'business_name', 'phone_number', 'website', 'about_business', 'industry', 'address', 'city',
-    'status', 'follow_up_date', 'source', 'open_hours', 'rating', 'facebook', 'instagram', 'twitter'
-  ];
+  const headers = ['email', 'business_name', 'phone_number', 'website', 'about_business', 'industry', 'address', 'city',
+    'status', 'follow_up_date', 'source', 'open_hours', 'rating', 'rating_info', 'platform', 'folder', 'notes', 'search_rank',
+    'facebook', 'instagram', 'twitter', 'linkedin', 'youtube', 'tiktok'];
   const lines = [headers.join(',')];
   for (const lead of leads) {
     lines.push([
@@ -155,9 +198,17 @@ export function writeBusinessCsv(leads) {
       lead.source || '',
       lead.openHours || '',
       lead.rating || '',
+      lead.ratingInfo || '',
+      lead.platform || '',
+      lead.folder || '',
+      lead.notes || '',
+      lead.searchRank ?? '',
       lead.facebook || '',
       lead.instagram || '',
-      lead.twitter || ''
+      lead.twitter || '',
+      lead.linkedin || '',
+      lead.youtube || '',
+      lead.tiktok || ''
     ].map(escapeCsvField).join(','));
   }
   return lines.join('\r\n');
