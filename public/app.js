@@ -205,6 +205,54 @@ function getResearchConfig() {
 const userLeadsKey = userId => `jobhunta.leads.v2.${userId}`;
 const userSettingsKey = userId => `jobhunta.settings.v2.${userId}`;
 const userDiscoveryKey = userId => `jobhunta.discovery.v1.${userId}`;
+let localLeadCacheNoticeShown = false;
+let localLeadCacheMode = { userId: '', compact: false };
+
+const bulkyLocalLeadFields = [
+  'siteImages', 'crawledPages', 'auditReport', 'serverMeta', 'brokenLinks', 'brokenAssets',
+  'shopifyProducts', 'platformEvidence', 'emailResearch', 'solutionPack', 'aiBrief'
+];
+
+function compactLeadForLocalCache(lead) {
+  const compact = { ...lead };
+  for (const key of bulkyLocalLeadFields) delete compact[key];
+  return compact;
+}
+
+function writeLocalLeadCache(userId, sourceLeads = leads) {
+  if (!userId) return { saved: false, compacted: false };
+  if (localLeadCacheMode.userId !== userId) {
+    localLeadCacheMode = { userId, compact: false };
+    localLeadCacheNoticeShown = false;
+  }
+  const key = userLeadsKey(userId);
+  if (!localLeadCacheMode.compact) {
+    try {
+      localStorage.setItem(key, JSON.stringify(sourceLeads));
+      return { saved: true, compacted: false };
+    } catch {
+      localLeadCacheMode.compact = true;
+    }
+  }
+
+  try {
+    localStorage.setItem(key, JSON.stringify(sourceLeads.map(compactLeadForLocalCache)));
+    return { saved: true, compacted: true };
+  } catch {
+    return { saved: false, compacted: true };
+  }
+}
+
+function notifyLocalLeadCacheFallback(cacheResult) {
+  if (!cacheResult?.compacted || localLeadCacheNoticeShown) return;
+  localLeadCacheNoticeShown = true;
+  report(
+    cacheResult.saved
+      ? 'Browser storage is full. A compact lead cache was saved; the app is syncing full details to your account.'
+      : 'Browser storage is full. Full lead details remain in this session; keep the app open while it syncs to your account.',
+    true
+  );
+}
 
 function loadLocalUserCache(userId) {
   if (!userId) return { cachedLeads: [], cachedSettings: {} };
@@ -1977,8 +2025,9 @@ function syncWorkspaceToServer() {
 function persist({ syncWorkspace = true } = {}) {
   let savePromise = Promise.resolve();
   if (currentUser?.id) {
-    localStorage.setItem(userLeadsKey(currentUser.id), JSON.stringify(leads));
-    localStorage.setItem(userSettingsKey(currentUser.id), JSON.stringify(settings));
+    const cacheResult = writeLocalLeadCache(currentUser.id, leads);
+    notifyLocalLeadCacheFallback(cacheResult);
+    try { localStorage.setItem(userSettingsKey(currentUser.id), JSON.stringify(settings)); } catch {}
     if (syncWorkspace) savePromise = syncWorkspaceToServer();
   }
   updateHeaderBadges();
@@ -10993,7 +11042,7 @@ function renderBusinessPage() {
         pack.replyProposalSubject = propSubj.lastChild.value.trim();
         pack.replyProposalBody = propBody.lastChild.value;
         if (currentUser?.id) {
-          localStorage.setItem(userLeadsKey(currentUser.id), JSON.stringify(leads));
+          notifyLocalLeadCacheFallback(writeLocalLeadCache(currentUser.id, leads));
           syncWorkspaceToServer();
         }
       };
@@ -11370,7 +11419,7 @@ function renderBusinessPage() {
           lead.aiBrief.pitchSubject = editSubj.lastChild.value.trim();
           lead.aiBrief.pitchBody = editBody.lastChild.value;
           if (currentUser?.id) {
-            localStorage.setItem(userLeadsKey(currentUser.id), JSON.stringify(leads));
+            notifyLocalLeadCacheFallback(writeLocalLeadCache(currentUser.id, leads));
             syncWorkspaceToServer();
           }
           autoPill.replaceChildren(iconEl('check', 12), document.createTextNode('Saved edits'));
@@ -14687,7 +14736,7 @@ async function enrichMissingEmails() {
           enrichBtn.textContent = `Combing ${processed}/${targets.length} (${foundCount} found)…`;
         }
         if (processed % 8 === 0 && currentUser?.id) {
-          localStorage.setItem(userLeadsKey(currentUser.id), JSON.stringify(leads));
+          notifyLocalLeadCacheFallback(writeLocalLeadCache(currentUser.id, leads));
         }
       }
     }));
