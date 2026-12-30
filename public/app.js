@@ -3998,11 +3998,12 @@ async function renderResearchQueue() {
 
         // Structured Telemetry Strip: Current step, Source count, Last update, Next eligible run
         const metaStrip = create('div', '', 'research-telemetry-grid');
+        const unavailableWebsitePages = job.evidenceMeta?.crawlFailedPageCount || job.evidenceMeta?.websiteUnavailablePages || 0;
         const srcDetail = job.evidenceMeta?.crawlIncomplete
-          ? `${job.evidenceMeta.pagesScanned || 0} pages visited · ${job.evidenceMeta.crawlQueueRemaining || 0} queued`
+          ? `${job.evidenceMeta.pagesScanned || 0} pages visited · ${job.evidenceMeta.crawlQueueRemaining || 0} queued${unavailableWebsitePages ? ` · ${unavailableWebsitePages} unavailable` : ''}`
           : sourceCount > 0
-          ? `${sourceCount} source${sourceCount === 1 ? '' : 's'}${job.dossier?.diagnostics ? ` (${job.dossier.diagnostics.websiteSourcesCount || 0} site · ${job.dossier.diagnostics.externalSourcesCount || 0} web)` : ''}`
-          : (job.stage === 'queued' ? 'Pending crawl' : '0 readable sources');
+          ? `${sourceCount} source${sourceCount === 1 ? '' : 's'}${job.dossier?.diagnostics ? ` (${job.dossier.diagnostics.websiteSourcesCount || 0} site · ${job.dossier.diagnostics.externalSourcesCount || 0} web)` : ''}${unavailableWebsitePages ? ` · ${unavailableWebsitePages} website pages unavailable` : ''}`
+          : (job.stage === 'queued' ? 'Pending crawl' : `0 readable sources${unavailableWebsitePages ? ` · ${unavailableWebsitePages} website pages unavailable` : ''}`);
         for (const [k, v] of [
           ['Current step', stageLabel],
           ['Sources reviewed', srcDetail],

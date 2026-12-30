@@ -53,7 +53,9 @@ import {
   normalizeBusinessDedupeKey,
   mergeBusinessRecords
 } from './public/platform-engine.mjs';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { Readable } from 'node:stream';
 import { randomBytes, randomUUID, createHash, createHmac, createCipheriv, createDecipheriv, scryptSync, timingSafeEqual } from 'node:crypto';
 import { AGENT_REGISTRY } from './agents/agent-registry.mjs';
 import { planBusinessInvestigation } from './agents/task-planner.mjs';
@@ -8383,10 +8385,10 @@ function requireCronAuthorization(req) {
 async function readResearchPage(url, signal) {
   let target = await assertSafePublicUrl(url);
   for (let redirects = 0; redirects < 3; redirects++) {
-    const response = await fetch(target.href, {
-      redirect: 'manual',
+    if (!(await isRobotsAllowed(target))) return null;
+    const response = await fetchPinnedPublicUrl(target, {
       headers: { Accept: 'text/html,application/xhtml+xml', 'User-Agent': 'JobhuntaResearch/1.0' },
-      signal: AbortSignal.any([signal, AbortSignal.timeout(3400)])
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(3400)]) : AbortSignal.timeout(3400)
     });
     const location = response.headers.get('location');
     if ([301, 302, 303, 307, 308].includes(response.status) && location) {
@@ -8401,10 +8403,13 @@ async function readResearchPage(url, signal) {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let html = '';
+    let totalBytes = 0;
     try {
       while (html.length < 160000) {
         const { done, value } = await reader.read();
         if (done) break;
+        totalBytes += value.byteLength;
+        if (totalBytes > 512 * 1024) return null;
         html += decoder.decode(value, { stream: true });
       }
       html = (html + decoder.decode()).slice(0, 160000);
@@ -8606,6 +8611,8 @@ async function collectResearchEvidence(business, budgetSignal, options = {}) {
         sources: prior?.sources || [], contacts: prior?.contacts || [],
         candidateContacts: prior?.candidateContacts || [], siteSignals: prior?.siteSignals || null,
         pagesScanned: Number(prior?.pagesScanned) || 0, crawlIncomplete: false,
+        crawlFailedPageCount: Number(prior?.crawlFailedPageCount) || 0,
+        crawlFailureCounts: prior?.crawlFailureCounts || {},
         webSearchAvailable: false, updatedAt: new Date().toISOString()
       };
     }
@@ -8655,10 +8662,13 @@ async function collectResearchEvidence(business, budgetSignal, options = {}) {
       mode: 'deep', pass: 1, targetPasses: 2, sources: sources.map(({ emails: _emails, ...source }) => source),
       contacts, candidateContacts, siteSignals,
       pagesScanned: crawled.pages.length, crawlIncomplete: crawled.hasMore,
+      crawlFailedPageCount: crawled.failedUrls.length,
+      crawlFailureCounts: crawled.failureCounts || {},
       crawlPageLimit: crawled.maxPages, crawlQueueRemaining: crawled.pendingUrls.length,
       crawlCheckpoint: crawled.hasMore ? {
         origin: crawled.origin, pendingUrls: crawled.pendingUrls, visitedUrls: crawled.visitedUrls,
-        pages: crawled.pages, failedUrls: crawled.failedUrls, sitemapPageCount: crawled.sitemapPageCount
+        pages: crawled.pages, failedUrls: crawled.failedUrls, failureCounts: crawled.failureCounts,
+        sitemapPageCount: crawled.sitemapPageCount
       } : null,
       webSearchAvailable: false, updatedAt: new Date().toISOString()
     };
@@ -8680,6 +8690,7 @@ async function collectResearchEvidence(business, budgetSignal, options = {}) {
   let siteSignals = null;
   let externalCandidates = [];
   let pagesScanned = 0;
+  let websiteUnavailablePages = 0;
 
   const siteRequest = (async () => {
     if (!primary) return [];
@@ -8693,9 +8704,11 @@ async function collectResearchEvidence(business, budgetSignal, options = {}) {
     ) ? primaryHierarchy.mainWebpage : (primary.pathname !== '/' && !primaryHierarchy?.isSharedPlatform ? primary.origin : '');
 
     const home = await readResearchPage(primary.href, signal);
+    if (!home) websiteUnavailablePages++;
     const rootHome = rootPageHref
       ? await readResearchPage(rootPageHref, signal).catch(() => null)
       : null;
+    if (rootPageHref && !rootHome) websiteUnavailablePages++;
     if (!home && !rootHome) return [];
     const seedPages = [rootHome, home].filter(Boolean);
     pagesScanned = seedPages.length;
@@ -8748,6 +8761,7 @@ async function collectResearchEvidence(business, budgetSignal, options = {}) {
     const urls = [...links].sort((a, b) => a[1] - b[1]).slice(0, maxInternalLinks);
     const pages = await Promise.allSettled(urls.map(([url]) => readResearchPage(url, signal)));
     const fulfilledPages = pages.flatMap(result => result.status === 'fulfilled' && result.value ? [result.value] : []);
+    websiteUnavailablePages += Math.max(0, pages.length - fulfilledPages.length);
     pagesScanned += fulfilledPages.length;
     const allSitePages = [...seedPages, ...fulfilledPages];
     externalCandidates = allSitePages.flatMap(p => (p.externalEmails || []).map(email => ({
@@ -8761,6 +8775,7 @@ async function collectResearchEvidence(business, budgetSignal, options = {}) {
 
   const [siteSettled, extSettled] = await Promise.allSettled([siteRequest, externalPromise]);
   const sitePages = siteSettled.status === 'fulfilled' ? siteSettled.value : [];
+  if (siteSettled.status === 'rejected') websiteUnavailablePages++;
   const extData = extSettled.status === 'fulfilled' ? extSettled.value : { items: [], webSearchAvailable: false, anyRejected: true };
 
   const combinedSources = [...new Map(
@@ -8796,6 +8811,7 @@ async function collectResearchEvidence(business, budgetSignal, options = {}) {
     candidateContacts,
     siteSignals,
     pagesScanned,
+    websiteUnavailablePages,
     webSearchAvailable: extData.webSearchAvailable,
     updatedAt: new Date().toISOString()
   };
@@ -10157,6 +10173,49 @@ export async function assertSafePublicUrl(rawUrl, opts = {}) {
   return parsed;
 }
 
+function pinnedAddressLookup(addresses = []) {
+  const safeRecords = addresses
+    .map(record => typeof record === 'string' ? { address: record, family: isIP(record) } : record)
+    .filter(record => record?.address && !isPrivateAddress(record.address))
+    .map(record => ({ address: record.address, family: Number(record.family) || isIP(record.address) }));
+  return (_hostname, options, callback) => {
+    if (typeof options === 'function') {
+      callback = options;
+      options = {};
+    }
+    const family = Number(options?.family) || 0;
+    const eligible = family ? safeRecords.filter(record => record.family === family) : safeRecords;
+    if (!eligible.length) {
+      callback(Object.assign(new Error('Validated public address is unavailable.'), { code: 'ENOTFOUND' }));
+      return;
+    }
+    if (options?.all) callback(null, eligible.map(record => ({ ...record })));
+    else callback(null, eligible[0].address, eligible[0].family);
+  };
+}
+
+function fetchPinnedPublicUrl(urlObj, init = {}) {
+  if (!(urlObj instanceof URL) || !['http:', 'https:'].includes(urlObj.protocol)) {
+    return Promise.reject(new TypeError('A validated public URL is required.'));
+  }
+  const requestFn = urlObj.protocol === 'https:' ? httpsRequest : httpRequest;
+  const requestOptions = {
+    headers: init.headers || {},
+    ...(init.signal ? { signal: init.signal } : {})
+  };
+  if (!isIP(urlObj.hostname)) requestOptions.lookup = pinnedAddressLookup(urlObj.resolvedAddresses || []);
+
+  return new Promise((resolve, reject) => {
+    const req = requestFn(urlObj, requestOptions, response => {
+      const status = Number(response.statusCode) || 502;
+      const noBody = status === 204 || status === 205 || status === 304;
+      resolve(new Response(noBody ? null : Readable.toWeb(response), { status, headers: response.headers }));
+    });
+    req.once('error', reject);
+    req.end();
+  });
+}
+
 export async function isRobotsAllowed(urlObj, opts = {}) {
   try {
     const origin = urlObj.origin;
@@ -10165,12 +10224,16 @@ export async function isRobotsAllowed(urlObj, opts = {}) {
     if (cached && cached.expiresAt > Date.now()) {
       disallowRules = cached.disallowRules;
     } else {
-      const fetchFn = opts.fetchFn || fetch;
-      const res = await fetchFn(origin + '/robots.txt', {
-        headers: { 'User-Agent': 'JobhuntaDiscovery/1.0' },
-        redirect: 'manual',
-        signal: AbortSignal.timeout(2200)
-      }).catch(() => null);
+      const signal = AbortSignal.timeout(2200);
+      const robotsUrl = new URL(origin + '/robots.txt');
+      robotsUrl.resolvedAddresses = urlObj.resolvedAddresses || [];
+      const res = opts.fetchFn
+        ? await opts.fetchFn(origin + '/robots.txt', {
+            headers: { 'User-Agent': 'JobhuntaDiscovery/1.0' }, redirect: 'manual', signal
+          }).catch(() => null)
+        : await fetchPinnedPublicUrl(robotsUrl, {
+            headers: { 'User-Agent': 'JobhuntaDiscovery/1.0' }, signal
+          }).catch(() => null);
       if (res && res.ok) {
         const txt = (await res.text().catch(() => '')).slice(0, 32000);
         let inWildcard = false;
@@ -10202,14 +10265,11 @@ export async function safeFetchPublicPage(rawUrl, opts = {}) {
   const maxRedirects = Number.isInteger(opts.maxRedirects) ? opts.maxRedirects : 3;
   const maxBytes = Math.max(1024, Number(opts.maxBytes) || 512 * 1024);
   const timeoutMs = Math.max(1000, Number(opts.timeoutMs) || 7500);
-  const fetchFn = opts.fetchFn || fetch;
+  const injectedFetchFn = opts.fetchFn;
   const lookupFn = opts.lookupFn || lookup;
   const checkRobots = opts.checkRobots !== false;
 
   let target = await assertSafePublicUrl(rawUrl, { lookupFn });
-  if (checkRobots && !(await isRobotsAllowed(target, { fetchFn }))) {
-    fail(403, 'Blocked by website robots.txt policy.');
-  }
 
   const t0 = Date.now();
   let response = null;
@@ -10220,14 +10280,20 @@ export async function safeFetchPublicPage(rawUrl, opts = {}) {
     if (hop > 0) {
       target = await assertSafePublicUrl(target.href, { lookupFn });
     }
-    response = await fetchFn(target.href, {
+    if (checkRobots && !(await isRobotsAllowed(target, { fetchFn: injectedFetchFn }))) {
+      fail(403, 'Blocked by website robots.txt policy.');
+    }
+    const requestOptions = {
       headers: {
         'User-Agent': 'Mozilla/5.0 (compatible; JobhuntaDiscovery/2.0)',
         Accept: 'text/html,application/xhtml+xml'
       },
       redirect: 'manual',
       signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs)
-    });
+    };
+    response = injectedFetchFn
+      ? await injectedFetchFn(target.href, requestOptions)
+      : await fetchPinnedPublicUrl(target, requestOptions);
     if (![301, 302, 303, 307, 308].includes(response.status)) break;
     const location = response.headers?.get?.('location');
     await response.body?.cancel?.().catch(() => {});
@@ -13904,6 +13970,8 @@ export async function handleRequest(req, res) {
             pagesScanned: Number(evidence.pagesScanned) || 0,
             crawlPageLimit: Number(evidence.crawlPageLimit) || 0,
             crawlQueueRemaining: Number(evidence.crawlQueueRemaining) || 0,
+            crawlFailedPageCount: Number(evidence.crawlFailedPageCount) || 0,
+            websiteUnavailablePages: Number(evidence.websiteUnavailablePages) || 0,
             sourceCount: Array.isArray(evidence.sources) ? evidence.sources.length : 0,
             websiteSources: Array.isArray(evidence.sources) ? evidence.sources.filter(s => s.kind === 'website').length : 0,
             externalSources: Array.isArray(evidence.sources) ? evidence.sources.filter(s => s.kind !== 'website').length : 0,

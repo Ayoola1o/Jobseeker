@@ -120,6 +120,11 @@ export async function crawlBusinessWebsite({
   const discoveredUrls = [];
   const failedUrls = [];
   const failedSet = new Set();
+  const failureCounts = { ...(checkpoint?.failureCounts || {}) };
+  const recordFailure = reason => {
+    const key = String(reason || 'request_failure').slice(0, 48);
+    failureCounts[key] = Math.max(0, Number(failureCounts[key]) || 0) + 1;
+  };
   const sitemapUrls = [];
   let isEcommerceSite = Boolean(checkpoint?.isEcommerceSite);
   let ecommerceSignals = Array.isArray(checkpoint?.ecommerceSignals) ? checkpoint.ecommerceSignals : [];
@@ -235,12 +240,25 @@ export async function crawlBusinessWebsite({
               headers: { 'content-type': 'text/html; charset=utf-8', 'x-jobhunta-skip': 'unsafe_url' }
             });
           }
-          const page = await safeFetchPublicPage(safeUrl, {
-            timeoutMs: Math.min(4500, Math.max(1500, options.timeoutMillis || 4000)),
-            maxBytes: 300000,
-            signal: options.signal && signal ? AbortSignal.any([options.signal, signal]) : (options.signal || signal),
-            checkRobots: true
-          });
+          const requestSignal = options.signal && signal ? AbortSignal.any([options.signal, signal]) : (options.signal || signal);
+          let page;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              page = await safeFetchPublicPage(safeUrl, {
+                timeoutMs: Math.min(4500, Math.max(1500, options.timeoutMillis || 4000)),
+                maxBytes: 300000,
+                signal: requestSignal,
+                checkRobots: true
+              });
+              const retryableStatus = page.status === 408 || page.status === 425 || page.status === 429 || page.status >= 500;
+              if (!retryableStatus || attempt > 0) break;
+            } catch (error) {
+              const permanentClientError = Number(error?.status) >= 400 && Number(error?.status) < 500 && ![408, 425, 429].includes(Number(error.status));
+              if (attempt > 0 || permanentClientError || requestSignal?.aborted) throw error;
+            }
+            await new Promise(resolve => setTimeout(resolve, 180));
+            if (requestSignal?.aborted) throw requestSignal.reason || new Error('Crawl aborted.');
+          }
           const headers = new Headers();
           const contentType = page.headers?.['content-type'];
           if (contentType) headers.set('content-type', contentType);
@@ -287,6 +305,7 @@ export async function crawlBusinessWebsite({
         : response?.headers?.['x-jobhunta-skip'];
       if (status >= 400 || skipHeader) {
         if (failedUrls.length < 100) failedUrls.push(request.url);
+        recordFailure(skipHeader || `http_${status}`);
         const failed = crawlableUrl(request.url, origin);
         if (failed) failedSet.add(failed);
         return;
@@ -319,6 +338,7 @@ export async function crawlBusinessWebsite({
     },
     failedRequestHandler({ request }) {
       if (failedUrls.length < 100) failedUrls.push(request.url);
+      recordFailure('request_failure');
       const failed = crawlableUrl(request.url, origin);
       if (failed) failedSet.add(failed);
     }
@@ -384,6 +404,7 @@ export async function crawlBusinessWebsite({
     ecommerceSkippedCatalog,
     sitemapPageCount: Number(checkpoint?.sitemapPageCount) || sitemapUrls.length,
     failedUrls: [...new Set([...(checkpoint?.failedUrls || []), ...failedUrls])].slice(0, 100),
+    failureCounts,
     maxPages: pageLimit,
     capReached: visitedUrls.length >= pageLimit,
     timeLimitReached,
