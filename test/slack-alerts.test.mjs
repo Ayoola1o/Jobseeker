@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validSlackWebhook, publicSlackConfig, normalizeSlackConfig, buildSlackErrorPayload,
   buildSlackOutagePayload, buildSlackTestPayload, claimSlackAlert, sendSlackWebhook,
+  buildSlackActivityPayload, recordSlackActivity, claimSlackActivity, acknowledgeSlackActivity, normalizeSlackSeverity,
   withSlackAlertScope, trackSlackAlert, flushSlackAlerts } from '../slack-alerts.mjs';
 import { createDefaultOpsState, normalizeOpsState, classifyTelegramErrorThreat } from '../ops-guardrails.mjs';
 const url = 'https://hooks.slack.com/services/FAKE_TEAM/FAKE_APP/FAKE_SECRET';
@@ -44,6 +45,8 @@ test('automatic Slack alerts respect independent switch, severity, threat bypass
   const event = { source: 'server', severity: 'warn', route: '/api/analyze', dedupeKey: 'one' };
   assert.equal(claimSlackAlert(state, { event, env, now: 1000 }), false);
   state.opsConfig.slack.enabled = true;
+  assert.equal(state.opsConfig.slack.minErrorSeverity, 'warn');
+  state.opsConfig.slack.minErrorSeverity = 'error';
   assert.equal(claimSlackAlert(state, { event, env, now: 1000 }), false);
   assert.equal(claimSlackAlert(state, { event, threat: { immediate: true }, env, now: 1000 }), true);
   assert.equal(claimSlackAlert(state, { event, threat: { immediate: true }, env, now: 2000 }), false);
@@ -84,4 +87,34 @@ test('request scope drains queued notification before a response', async () => {
     await flushSlackAlerts();
     assert.equal(finished, true);
   });
+});
+
+test('warning and higher levels relay by default, including normalized fatal', () => {
+  const state = createDefaultOpsState();
+  state.opsConfig.slack.enabled = true;
+  assert.equal(normalizeSlackSeverity('WARNING'), 'warn');
+  assert.equal(normalizeSlackSeverity('fatal'), 'critical');
+  for (const [index, severity] of ['info', 'warning', 'error', 'critical', 'fatal'].entries()) {
+    assert.equal(claimSlackAlert(state, {event:{severity,dedupeKey:'event'+index},env,now:1000+index*2000}), index > 0);
+  }
+});
+test('activity is independent, batches safe counts and retains new counts after delivery', () => {
+  const state = createDefaultOpsState();
+  const activityEnv = { ...env, SLACK_ACTIVITY_WEBHOOK_URL: 'https://hooks.slack.com/services/FAKE_TEAM/ACTIVITY/FAKE_SECRET' };
+  assert.equal(recordSlackActivity(state,'results',12,activityEnv),false);
+  state.opsConfig.slack.activityEnabled = true;
+  assert.equal(publicSlackConfig(state.opsConfig.slack, {...env, SLACK_ACTIVITY_WEBHOOK_URL:url}).activityReady,false);
+  assert.equal(recordSlackActivity(state,'results',12,activityEnv),true);
+  assert.equal(recordSlackActivity(state,'signups',1,activityEnv),true);
+  assert.equal(recordSlackActivity(state,'private@example.com',99,activityEnv),false);
+  const snapshot = claimSlackActivity(state,1000,activityEnv);
+  assert.deepEqual(snapshot,{signups:1,results:12});
+  assert.equal(claimSlackActivity(state,2000,activityEnv),null);
+  recordSlackActivity(state,'results',4,activityEnv);
+  acknowledgeSlackActivity(state,snapshot);
+  assert.deepEqual(claimSlackActivity(state,61000,activityEnv),{results:4});
+  const payload = buildSlackActivityPayload({...snapshot,email:'private@example.com',userId:'private-id'});
+  assert.match(payload.text,/Lead results granted: 12/);
+  assert.doesNotMatch(payload.text,/private/);
+  assert.match(buildSlackActivityPayload({signups:1},{test:true}).text,/Simulated activity only/);
 });

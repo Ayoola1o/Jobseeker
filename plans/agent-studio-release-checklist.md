@@ -41,3 +41,7 @@ References: [Vercel cron restrictions](https://vercel.com/docs/schedules/cron-jo
 ## Slack error notifications
 
 The independent Slack relay is implemented and the isolated regression suite passed 126/126 tests. The Jobhunta Alerts app has been authorized for #user-errors. A simulated notification was delivered and independently confirmed in Slack. The channel webhook is stored in the ignored local .env and as the Production-only Secret SLACK_WEBHOOK_URL in Vercel; no value is committed or recorded here. Production has not been redeployed. After deploying, use Admin > System Status & Ops Guardrails > Slack error notifications to send a simulated test, enable automatic alerts, and save. Slack messages contain safe technical categories and an internal error reference; raw error text, credentials and user data stay inside Admin. Repeat alerts and bursts are rate-limited. Telegram is unchanged.
+
+### Slack two-channel follow-up
+
+Set #user-errors minimum severity to Warnings and above after deployment. Configure the second, private #jobhunta-activity webhook as SLACK_ACTIVITY_WEBHOOK_URL (same app, different channel), then use the separate test and enable switches in Admin. Aggregate activity counts only; no names, emails, location, lead content, search terms or credentials. Pending activity is batched and retried on subsequent requests/cron ticks. The internal admin logs remain the authoritative source.

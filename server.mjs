@@ -82,7 +82,7 @@ import {
 import { resolveSenderIdentity, applySenderIdentityToText, applySenderIdentityToDraft } from './public/sender-identity.mjs';
 import { normalizeCustomTags, DEFAULT_STARTER_TAGS } from './public/tags.mjs';
 import { readFile, writeFile } from 'node:fs/promises';
-import { publicSlackConfig, claimSlackAlert, buildSlackErrorPayload, buildSlackOutagePayload, buildSlackTestPayload, sendSlackWebhook, withSlackAlertScope, trackSlackAlert, flushSlackAlerts } from './slack-alerts.mjs';
+import { publicSlackConfig, claimSlackAlert, normalizeSlackSeverity, recordSlackActivity, claimSlackActivity, acknowledgeSlackActivity, buildSlackActivityPayload, buildSlackErrorPayload, buildSlackOutagePayload, buildSlackTestPayload, sendSlackWebhook, withSlackAlertScope, trackSlackAlert, flushSlackAlerts } from './slack-alerts.mjs';
 import { lookup, resolveMx, resolveCname } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -933,6 +933,12 @@ export function trackApiUsage({
     };
     s.apiUsageLogs.unshift(entry);
     if (s.apiUsageLogs.length > 1500) s.apiUsageLogs.length = 1500;
+    if (derivedSeverity !== 'info') {
+      trackSlackAlert(notifySlackOnError({
+        ...entry, source: 'api', route: entry.endpoint, severity: normalizeSlackSeverity(derivedSeverity),
+        dedupeKey: ['api', safeService, entry.endpoint, safeStatus, derivedSeverity].join('|')
+      }));
+    }
     addToMetricRollups(s, 'apiCalls', 1);
     if (safeStatus >= 400 || safeStatus === 0) addToMetricRollups(s, 'apiErrors', 1);
     if (safeService === 'gemini' || safeService === 'ai') {
@@ -1925,9 +1931,15 @@ async function consumeQuota(userId, kind, refundDate = null, requested = 1) {
     };
     changes[field] = Math.max(0, used + (refundDate ? -1 : granted));
     const result = kind === 'result' ? granted : quota.usageDate;
+    const recordUsage = () => {
+      if (!refundDate && ['result', 'search'].includes(kind)) {
+        queueSlackActivity(kind === 'result' ? 'results' : 'searches', granted);
+      }
+    };
     if (!supabaseConfigured) {
       Object.assign(record, changes);
       await saveStore(userId);
+      recordUsage();
       return result;
     }
     const match = new URLSearchParams({
@@ -1942,7 +1954,7 @@ async function consumeQuota(userId, kind, refundDate = null, requested = 1) {
       signal: AbortSignal.timeout(6000)
     }).catch(() => fail(503, 'Usage is temporarily unavailable.'));
     if (!response.ok) fail(503, 'Usage is temporarily unavailable.');
-    if ((await response.json()).length) return result;
+    if ((await response.json()).length) { recordUsage(); return result; }
   }
   fail(503, 'Usage changed during the request. Try again.');
 }
@@ -2226,7 +2238,13 @@ async function saveAdminState(immediate = true) {
   }
 }
 
+let slackActivityDirty = false;
+function queueSlackActivity(kind, amount) {
+  if (recordSlackActivity(getAdminState(), kind, amount)) slackActivityDirty = true;
+}
+
 function recordPlatformTelemetry(kind, amount = 1, extra = {}) {
+  if (['signups', 'emails', 'audits', 'aiBriefs'].includes(kind)) queueSlackActivity(kind, amount);
   const s = getAdminState();
   const day = todayUsageDate();
   if (!s.dailyStats[day]) {
@@ -2336,8 +2354,9 @@ export function logAppError({
     const safeSource = ALLOWED_ERROR_SOURCES.has(String(source || '').toLowerCase())
       ? String(source).toLowerCase()
       : 'server';
-    const safeSeverity = ALLOWED_ERROR_SEVERITIES.has(String(severity || '').toLowerCase())
-      ? String(severity).toLowerCase()
+    const severityName = normalizeSlackSeverity(severity);
+    const safeSeverity = ALLOWED_ERROR_SEVERITIES.has(severityName)
+      ? severityName
       : 'error';
     const safeRoute = redactSensitiveErrorText(route, 180);
     const safePage = redactSensitiveErrorText(page, 180);
@@ -2360,6 +2379,8 @@ export function logAppError({
     if (existing) {
       existing.count = Math.min(9999, (Number(existing.count) || 1) + 1);
       existing.lastSeenAt = nowIso;
+      const order = { warn: 1, error: 2, critical: 3 };
+      if (order[safeSeverity] > (order[existing.severity] || 0)) existing.severity = safeSeverity;
       if (safeStack && !existing.stack) existing.stack = safeStack;
       if (safeUserEmail && !existing.userEmail) existing.userEmail = safeUserEmail;
       trackSlackAlert(notifySlackOnError(existing));
@@ -3407,6 +3428,26 @@ async function dispatchSlackAlert(payload) {
   // Persist delivery/cooldown state before the serverless invocation can end.
   await saveAdminState(true).catch(() => {});
   return result;
+}
+async function dispatchSlackActivity(payload) {
+  const s = getAdminState();
+  const result = await sendSlackWebhook({ webhookUrl: process.env.SLACK_ACTIVITY_WEBHOOK_URL, payload, envName: 'SLACK_ACTIVITY_WEBHOOK_URL' });
+  const cfg = s.opsConfig.slack;
+  cfg.activityLastDeliveryOk = result.ok;
+  cfg.activityLastDeliveryAt = new Date().toISOString();
+  cfg.activityLastDeliveryError = result.error || '';
+  return result;
+}
+async function flushSlackActivity() {
+  const s = getAdminState();
+  const snapshot = claimSlackActivity(s);
+  if (!snapshot && !slackActivityDirty) return;
+  if (snapshot) {
+    const result = await dispatchSlackActivity(buildSlackActivityPayload(snapshot));
+    if (result.ok) acknowledgeSlackActivity(s, snapshot);
+  }
+  slackActivityDirty = false;
+  try { await saveAdminState(true); } catch { slackActivityDirty = true; }
 }
 async function notifySlackOnError(event) {
   const s = getAdminState();
@@ -10223,8 +10264,11 @@ async function runDiscoverySchedule(schedule, deadline = Date.now() + CRON_SAFE_
     if (candidates.length) {
       const granted = await consumeQuota(schedule.user_id, 'result', null, candidates.length);
       if (!granted) status = 'quota';
-      else await discoveryRows('matches', { on_conflict: 'user_id,fingerprint' }, 'POST', candidates.slice(0, granted),
-        'resolution=ignore-duplicates,return=minimal');
+      else {
+        const saved = await discoveryRows('matches', { on_conflict: 'user_id,fingerprint' }, 'POST', candidates.slice(0, granted),
+          'resolution=ignore-duplicates,return=representation');
+        if (Array.isArray(saved)) queueSlackActivity('discoveryMatches', saved.length);
+      }
     }
   } catch (error) {
     if (charged && !completedSearch) await consumeQuota(schedule.user_id, 'search', charged).catch(() => {});
@@ -12538,7 +12582,9 @@ function hydrateSession(session, rawAuthCookie, rawUserCookie) {
 }
 
 export async function handleRequest(req, res) {
-  return withSlackAlertScope(() => handleRequestInternal(req, res));
+  return withSlackAlertScope(async () => {
+    try { return await handleRequestInternal(req, res); } finally { await flushSlackActivity().catch(() => {}); }
+  });
 }
 
 async function handleRequestInternal(req, res) {
@@ -12552,7 +12598,7 @@ async function handleRequestInternal(req, res) {
   const buildCspHeader = (includeNonce = false) =>
     `default-src 'self'; script-src 'self'${includeNonce ? ` 'nonce-${cspScriptNonce}'` : ''} https://www.gstatic.com https://apis.google.com; worker-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://apis.google.com https://*.firebaseapp.com https://*.firebaseio.com${devSourceMapOrigin}; frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; base-uri 'none'; form-action 'self'`;
   res.setHeader('Content-Security-Policy', buildCspHeader(false));
-  const json = async (value, status = 200) => { await flushSlackAlerts(); res.writeHead(status, jsonHeaders); res.end(JSON.stringify(value)); };
+  const json = async (value, status = 200) => { await flushSlackActivity().catch(() => {}); await flushSlackAlerts(); res.writeHead(status, jsonHeaders); res.end(JSON.stringify(value)); };
   const redirect = location => { res.writeHead(303, { Location: location }); res.end(); };
   try {
     const reqOrigin = getRequestOrigin(req);
@@ -13021,6 +13067,7 @@ async function handleRequestInternal(req, res) {
         const removed = new Set(removedIds);
         workspace.leads = workspace.leads.filter(lead => !removed.has(String(lead.id)));
       }
+      queueSlackActivity('leadsSaved', updates.length);
       return json({ ok: true, updated: updates.length, removed: removedIds.length });
     }
     if (req.method === 'POST' && path === '/api/leads/enrichment') {
@@ -13088,6 +13135,7 @@ async function handleRequestInternal(req, res) {
         }
         if (persistedRows.length) await saveStore(session.userId, { upsertIds: persistedRows.map(lead => lead.id) });
       }
+      queueSlackActivity('leadsSaved', persistedRows.length);
       return json({ ok: true, updated: persistedRows.length });
     }
     if (req.method === 'POST' && path === '/api/workspace') {
@@ -16461,7 +16509,7 @@ async function handleRequestInternal(req, res) {
       const clientSource = String(body?.source || '').toLowerCase();
       const recorded = logAppError({
         source: (clientSource === 'worker' || clientSource === 'api') ? clientSource : 'client',
-        severity: ALLOWED_ERROR_SEVERITIES.has(String(body?.severity || '').toLowerCase()) ? body.severity : 'error',
+        severity: ALLOWED_ERROR_SEVERITIES.has(normalizeSlackSeverity(body?.severity)) ? normalizeSlackSeverity(body.severity) : 'error',
         code: body?.code || '',
         status: body?.status ?? null,
         route: body?.route || '',
@@ -16629,7 +16677,7 @@ async function handleRequestInternal(req, res) {
       if (body?.slack && typeof body.slack === 'object') {
         const p = body.slack;
         const next = { ...cfg.slack };
-        for (const key of ['enabled', 'errorAlertsEnabled', 'outageAlertsEnabled']) {
+        for (const key of ['enabled', 'errorAlertsEnabled', 'outageAlertsEnabled', 'activityEnabled']) {
           if (typeof p[key] === 'boolean') next[key] = p[key];
         }
         if (['warn', 'error', 'critical'].includes(p.minErrorSeverity)) next.minErrorSeverity = p.minErrorSeverity;
@@ -16730,11 +16778,14 @@ async function handleRequestInternal(req, res) {
     if (req.method === 'POST' && path === '/api/admin/slack/test') {
       const adminRecord = await requireAdmin(session);
       const s = getAdminState();
-      if (!publicSlackConfig(s.opsConfig.slack).ready) return json({ ok: false, error: 'Configure SLACK_WEBHOOK_URL first.' }, 400);
-      const last = Date.parse(s.opsConfig.slack.lastDeliveryAt || '');
+      const body = await readJson(req);
+      const activity = body?.kind === 'activity';
+      const cfg = publicSlackConfig(s.opsConfig.slack);
+      if (activity ? !cfg.activityReady : !cfg.ready) return json({ ok: false, error: activity ? 'Configure a separate SLACK_ACTIVITY_WEBHOOK_URL first.' : 'Configure SLACK_WEBHOOK_URL first.' }, 400);
+      const last = Date.parse((activity ? cfg.activityLastDeliveryAt : cfg.lastDeliveryAt) || '');
       if (Number.isFinite(last) && Date.now() - last < 3000) return json({ ok: false, error: 'Please wait a few seconds before testing again.' }, 429);
-      const result = await dispatchSlackAlert(buildSlackTestPayload());
-      logAdminAudit(adminRecord.email, 'test_slack_alert', '', result.ok ? 'Slack test delivered' : 'Slack test failed');
+      const result = activity ? await dispatchSlackActivity(buildSlackActivityPayload({ signups: 1, results: 12 }, { test: true })) : await dispatchSlackAlert(buildSlackTestPayload());
+      logAdminAudit(adminRecord.email, 'test_slack_alert', '', (activity ? 'Slack activity' : 'Slack error') + (result.ok ? ' test delivered' : ' test failed'));
       await saveAdminState(true);
       return json({ ...result, slack: publicSlackConfig(s.opsConfig.slack) }, result.ok ? 200 : 502);
     }
@@ -17303,6 +17354,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (!isServerless) {
     setInterval(() => {
       checkScheduledTelegramDigests().catch(() => {});
+      flushSlackActivity().catch(() => {});
     }, 5 * 60_000).unref?.();
   }
 }
