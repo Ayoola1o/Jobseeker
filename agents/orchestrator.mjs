@@ -2,6 +2,18 @@ import { createSharedContext } from './shared-context.mjs';
 
 const isoNow = clock => new Date(clock()).toISOString();
 
+function nextTaskWakeAt(tasks, completed, now) {
+  let next = Infinity;
+  for (const task of tasks) {
+    if (!(task.dependencies || []).every(key => completed.has(key))) continue;
+    const due = task.status === 'running' ? task.lease_until
+      : ['pending', 'retrying'].includes(task.status) ? task.available_at : null;
+    const time = Date.parse(due || '');
+    if (time > now) next = Math.min(next, time);
+  }
+  return Number.isFinite(next) ? new Date(next).toISOString() : null;
+}
+
 async function updateRunIfStatus(repository, runId, statuses, patch) {
   if (typeof repository.updateRunIfStatus === 'function') {
     return repository.updateRunIfStatus(runId, statuses, patch);
@@ -18,6 +30,35 @@ async function updateTaskIfStatus(repository, taskId, statuses, patch, runId) {
   const current = (await repository.listTasks(runId)).find(task => task.id === taskId);
   if (!current || !statuses.includes(current.status)) return null;
   return repository.updateTask(taskId, patch);
+}
+
+// Only tasks whose dependency chain is terminally blocked may be skipped.
+// Independent branches must remain runnable, including when a peer is leased by another worker.
+async function skipFailedDependencies(repository, tasks, runId, at) {
+  const blocked = new Set(tasks.filter(task => ['failed', 'skipped', 'cancelled'].includes(task.status)).map(task => task.task_key));
+  let changed = false;
+  let propagated;
+  do {
+    propagated = false;
+    for (const task of tasks) {
+      if (blocked.has(task.task_key) || !['pending', 'retrying'].includes(task.status) ||
+          !(task.dependencies || []).some(key => blocked.has(key))) continue;
+      const saved = await updateTaskIfStatus(repository, task.id, ['pending', 'retrying'], {
+        status: 'skipped', last_error: 'A required agent task failed.', updated_at: at, lease_until: null
+      }, runId);
+      if (!saved) continue;
+      blocked.add(task.task_key);
+      changed = propagated = true;
+    }
+  } while (propagated);
+  return changed ? repository.listTasks(runId) : tasks;
+}
+
+function canRunTask(task, completed, now, forceDue) {
+  return (['pending', 'retrying'].includes(task.status) ||
+      (task.status === 'running' && task.lease_until && Date.parse(task.lease_until) <= now)) &&
+    ((forceDue && task.status === 'retrying') || !task.available_at || Date.parse(task.available_at) <= now) &&
+    (task.dependencies || []).every(key => completed.has(key));
 }
 
 async function updateClaimedTask(repository, task, patch) {
@@ -64,46 +105,51 @@ export async function advanceAgentRun({
   if (deadline - clock() < minimumTaskBudgetMs) return { run, task: null, outcome: 'deferred_budget' };
 
   const completed = new Set(tasks.filter(task => task.status === 'complete').map(task => task.task_key));
-  const hadFailedTask = tasks.some(task => task.status === 'failed');
   const runnable = tasks
-    .filter(task => ['pending', 'retrying'].includes(task.status) || (task.status === 'running' && task.lease_until && Date.parse(task.lease_until) <= clock()))
-    .filter(task => (forceDue && task.status === 'retrying') || !task.available_at || Date.parse(task.available_at) <= clock())
-    .filter(task => (task.dependencies || []).every(key => completed.has(key)))
+    .filter(task => canRunTask(task, completed, clock(), forceDue))
     .sort((a, b) => (a.sequence || 0) - (b.sequence || 0));
 
   if (!runnable.length) {
-    const hasFutureRetry = tasks.some(task => task.status === 'retrying' && task.available_at && Date.parse(task.available_at) > clock());
-    if (hadFailedTask && !hasFutureRetry) {
-      for (const task of tasks.filter(item => ['pending', 'retrying'].includes(item.status))) {
-        await repository.updateTask(task.id, { status: 'skipped', last_error: 'A required agent task failed.', updated_at: at, lease_until: null });
-      }
-      tasks = await repository.listTasks(runId);
-    }
-    const allDone = tasks.every(task => ['complete', 'cancelled', 'skipped'].includes(task.status));
-    const status = hadFailedTask ? 'failed' : allDone ? 'complete' : 'running';
-    run = await repository.updateRun(runId, {
+    tasks = await skipFailedDependencies(repository, tasks, runId, at);
+    const currentCompleted = new Set(tasks.filter(task => task.status === 'complete').map(task => task.task_key));
+    const failed = tasks.filter(task => task.status === 'failed').length;
+    const allDone = tasks.every(task => ['complete', 'failed', 'cancelled', 'skipped'].includes(task.status));
+    const status = allDone ? (failed ? 'failed' : 'complete') : 'running';
+    const updated = await updateRunIfStatus(repository, runId, ['queued', 'running'], {
       status,
-      progress: { total: tasks.length, completed: completed.size, failed: tasks.filter(task => task.status === 'failed').length },
+      progress: { total: tasks.length, completed: currentCompleted.size, failed },
       updated_at: at,
-      ...(allDone || hadFailedTask ? { completed_at: at } : {})
+      ...(allDone ? { completed_at: at } : {})
     });
-    return { run, task: null, outcome: status, hasRunnable: false };
+    if (!updated) {
+      const controlled = await getRunControlOutcome(repository, runId);
+      run = controlled?.run || await repository.getRun(runId);
+      return { run, task: null, outcome: controlled?.outcome || run?.status || 'superseded', hasRunnable: false };
+    }
+    return { run: updated, task: null, outcome: status,
+      hasRunnable: !allDone && tasks.some(task => canRunTask(task, currentCompleted, clock(), forceDue)),
+      nextWakeAt: !allDone ? nextTaskWakeAt(tasks, currentCompleted, clock()) : null };
   }
 
   const claimedEntries = [];
+  let expiredFinalAttempt = false;
   const candidates = runnable.slice(0, Math.max(1, Math.min(4, Math.round(Number(maxParallel) || 1))));
   for (const candidate of candidates) {
     if (deadline - clock() < minimumTaskBudgetMs) break;
     if (candidate.status === 'running' && candidate.attempts >= candidate.max_attempts) {
-      await repository.updateTask(candidate.id, { status: 'failed', last_error: 'Worker lease expired after the final allowed attempt.', lease_until: null, updated_at: at });
+      const saved = await updateClaimedTask(repository, candidate, { status: 'failed', last_error: 'Worker lease expired after the final allowed attempt.', lease_until: null, updated_at: at });
+      if (!saved) continue;
       await repository.appendActivity(runId, { type: 'task_failed', task_key: candidate.task_key, message: `${candidate.task_key} stopped after its worker lease expired.`, created_at: at });
+      expiredFinalAttempt = true;
       continue;
     }
     const claim = await repository.claimTask(candidate.id, { now: isoNow(clock), leaseUntil: new Date(clock() + 90_000).toISOString() });
     if (claim) claimedEntries.push({ candidate, claimed: { ...candidate, ...claim, attempts: Number(claim.attempts) || candidate.attempts + 1, status: 'running' } });
   }
   if (!claimedEntries.length) {
-    return { run: await repository.getRun(runId) || run, task: null, outcome: 'claimed_elsewhere', hasRunnable: false };
+    tasks = await repository.listTasks(runId);
+    return { run: await repository.getRun(runId) || run, task: null, outcome: 'claimed_elsewhere', hasRunnable: expiredFinalAttempt,
+      nextWakeAt: nextTaskWakeAt(tasks, completed, clock()) };
   }
 
   run = await updateRunIfStatus(repository, runId, ['queued', 'running'], {
@@ -183,22 +229,10 @@ export async function advanceAgentRun({
     }
   }));
 
-  let updatedTasks = await repository.listTasks(runId);
-  const taskHasFailures = updatedTasks.some(task => task.status === 'failed');
+  const updatedTasks = await skipFailedDependencies(repository, await repository.listTasks(runId), runId, isoNow(clock));
   const doneTaskKeys = new Set(updatedTasks.filter(task => task.status === 'complete').map(task => task.task_key));
-  const hasRunnable = updatedTasks.some(task =>
-    (['pending', 'retrying'].includes(task.status) || (task.status === 'running' && task.lease_until && Date.parse(task.lease_until) <= clock())) &&
-    (forceDue || !task.available_at || Date.parse(task.available_at) <= clock()) &&
-    (task.dependencies || []).every(key => doneTaskKeys.has(key))
-  );
-  const hasFutureRetry = updatedTasks.some(task => task.status === 'retrying' && task.available_at && Date.parse(task.available_at) > clock());
-  if (taskHasFailures && !hasRunnable && !hasFutureRetry) {
-    for (const task of updatedTasks.filter(item => ['pending', 'retrying'].includes(item.status))) {
-      await repository.updateTask(task.id, { status: 'skipped', last_error: 'A required agent task failed.', updated_at: isoNow(clock), lease_until: null });
-    }
-    updatedTasks = await repository.listTasks(runId);
-  }
-  const allDone = updatedTasks.every(task => ['complete', 'cancelled', 'skipped'].includes(task.status));
+  const hasRunnable = updatedTasks.some(task => canRunTask(task, doneTaskKeys, clock(), forceDue));
+  const allDone = updatedTasks.every(task => ['complete', 'failed', 'cancelled', 'skipped'].includes(task.status));
   const failedCount = updatedTasks.filter(task => task.status === 'failed').length;
   const doneCount = updatedTasks.filter(task => task.status === 'complete').length;
   const finalAt = isoNow(clock);
@@ -213,7 +247,8 @@ export async function advanceAgentRun({
     run = controlled?.run || await repository.getRun(runId);
     return { run, task: outcomes[0]?.task || null, outcome: controlled?.outcome || 'superseded', tasks: outcomes.map(item => item.task), taskOutcomes: outcomes, hasRunnable: false };
   }
-  return { run, task: outcomes[0]?.task || null, outcome: outcomes.length === 1 ? outcomes[0].outcome : 'batch_completed', tasks: outcomes.map(item => item.task), taskOutcomes: outcomes, hasRunnable };
+  return { run, task: outcomes[0]?.task || null, outcome: outcomes.length === 1 ? outcomes[0].outcome : 'batch_completed', tasks: outcomes.map(item => item.task), taskOutcomes: outcomes, hasRunnable,
+    nextWakeAt: allDone ? null : nextTaskWakeAt(updatedTasks, doneTaskKeys, clock()) };
 }
 
 export async function pauseAgentRun(runId, repository, clock = Date.now) {

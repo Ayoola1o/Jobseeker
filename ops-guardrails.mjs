@@ -1,4 +1,5 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { DEFAULT_SLACK_CONFIG, normalizeSlackConfig } from './slack-alerts.mjs';
 
 export const LOG_WINDOWS = Object.freeze(['7d', 'weekly', 'monthly', 'yearly']);
 
@@ -104,7 +105,8 @@ export function createDefaultOpsState() {
       unusualUsage: { ...DEFAULT_UNUSUAL_USAGE, allowlist: [] },
       autoRestart: { ...DEFAULT_AUTO_RESTART },
       aiRouting: { ...DEFAULT_AI_ROUTING },
-      telegram: { ...DEFAULT_TELEGRAM_CONFIG, extraChatIds: [] }
+      telegram: { ...DEFAULT_TELEGRAM_CONFIG, extraChatIds: [] },
+      slack: { ...DEFAULT_SLACK_CONFIG }
     },
     weeklyRollups: {},
     monthlyRollups: {},
@@ -242,6 +244,8 @@ export function normalizeOpsState(adminState) {
     lastDeliveryAt: tg.lastDeliveryAt || null,
     lastDeliveryError: String(tg.lastDeliveryError || '').slice(0, 240)
   };
+
+  cfg.slack = normalizeSlackConfig(cfg.slack);
 
   if (!adminState.weeklyRollups || typeof adminState.weeklyRollups !== 'object') adminState.weeklyRollups = {};
   if (!adminState.monthlyRollups || typeof adminState.monthlyRollups !== 'object') adminState.monthlyRollups = {};

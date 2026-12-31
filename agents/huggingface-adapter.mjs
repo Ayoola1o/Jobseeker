@@ -205,14 +205,21 @@ export function createHuggingFaceAdapter({
       if (useSearch && fallbackAdapter) {
         return fallbackAdapter.generateJson({ system, prompt, signal, timeoutMs, useSearch: true });
       }
+      const budgetMs = Math.max(1, Math.floor(Number(timeoutMs) || 25000));
+      const deadline = Date.now() + budgetMs;
+      const deadlineSignal = AbortSignal.timeout(budgetMs);
+      const requestSignal = signal ? AbortSignal.any([signal, deadlineSignal]) : deadlineSignal;
+      const canFallback = Boolean(fallbackToGemini && fallbackAdapter);
+      const primaryTimeout = canFallback && budgetMs >= 4000
+        ? Math.max(2000, Math.floor(budgetMs * 0.65)) : budgetMs;
       const sysPrompt = `${system}\n\nReturn strictly valid JSON only (no markdown fences, no commentary).`;
       try {
         const res = await callHuggingFaceChat({
           model: cleanModel,
           system: sysPrompt,
           prompt,
-          timeoutMs,
-          signal,
+          timeoutMs: primaryTimeout,
+          signal: requestSignal,
           token,
           responseFormatJson: true,
           fetchFn
@@ -253,7 +260,8 @@ export function createHuggingFaceAdapter({
         });
         return parsed;
       } catch (err) {
-        const willFallback = Boolean(fallbackToGemini && fallbackAdapter && !signal?.aborted);
+        const remainingMs = deadline - Date.now();
+        const willFallback = canFallback && !requestSignal.aborted && remainingMs >= 1000;
         const httpStatus = Number(err?.httpStatus ?? 502);
         if (!err?._telemetryEmitted) {
           const fallbackNote = (httpStatus === 402 && willFallback)
@@ -273,7 +281,7 @@ export function createHuggingFaceAdapter({
           });
         }
         if (willFallback) {
-          return fallbackAdapter.generateJson({ system, prompt, signal, timeoutMs, useSearch });
+          return fallbackAdapter.generateJson({ system, prompt, signal: requestSignal, timeoutMs: remainingMs, useSearch });
         }
         throw err;
       }

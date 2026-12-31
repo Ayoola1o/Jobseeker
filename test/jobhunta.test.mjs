@@ -472,7 +472,7 @@ test('buildLeadIntelligence incorporates user-spotted issues into a detailed lea
   assert.ok(brief.pitchBody.includes('Mobile checkout button is cut off'));
   assert.ok(brief.pitchBody.includes('Homepage hero image loads slowly'));
   assert.ok(brief.pitchBody.includes('Social Media Presence:'));
-  assert.ok(brief.pitchBody.includes('Lack of Social Media Presence'));
+  assert.ok(!brief.pitchBody.includes('Lack of Social Media Presence'), 'Unscanned social data must not become a finding');
   assert.ok(brief.pitchBody.includes('We also recorded a free 2-minute video audit walking through your mobile checkout.'));
   assert.ok(brief.pitchBody.length > 500, 'Expected detailed multi-paragraph outreach email with all business data');
 });
@@ -640,12 +640,12 @@ test('6 Personas filter AI pitches, audit outreach, and solution packs to person
   assert.equal(diamondState.addedTools.length, 3);
 
   // When Web Dev checks 'social_brand' on Silver+, Social Media gaps ARE added to their pitch!
-  const webDevPlusSocial = buildLeadIntelligence(sampleLead, {
+  const webDevPlusSocial = buildLeadIntelligence({ ...sampleLead, crawledPages: [sampleLead.website] }, {
     senderName: 'Ayoola',
     persona: 'web_dev',
     addedTools: ['social_brand']
   }, '', '', 2);
-  assert.ok(webDevPlusSocial.pitchBody.includes('Lack of Social Media Presence'));
+  assert.ok(webDevPlusSocial.pitchBody.includes('Social Links Not Detected'));
 });
 
 test('Cloudflare cfemail, obfuscated [at]/[dot], JSON-LD, and email ranking work accurately', () => {
@@ -2701,7 +2701,7 @@ test('Seasonal promo code banner & discount vouchers validate server-side and ap
       code: 'SPRING25',
       discountPct: 25,
       targetTier: 'all',
-      endsAt: '2026-12-31'
+      endsAt: '2099-12-31'
     },
     promoCodes: [
       {

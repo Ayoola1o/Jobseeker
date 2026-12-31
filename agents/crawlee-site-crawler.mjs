@@ -46,7 +46,8 @@ function crawlableUrl(rawUrl, origin, opts = {}) {
   try {
     const url = new URL(rawUrl, origin);
     if (!['http:', 'https:'].includes(url.protocol) || url.origin !== origin) return null;
-    if (url.username || url.password || SKIP_PATH.test(url.pathname)) return null;
+    const isSitemap = opts.allowSitemapXml && /\.xml$/i.test(url.pathname);
+    if (url.username || url.password || (!isSitemap && SKIP_PATH.test(url.pathname))) return null;
     if (opts.skipEcommerceCatalog) {
       for (const key of url.searchParams.keys()) {
         if (ECOMMERCE_QUERY_PARAMS.test(key)) return null;
@@ -153,9 +154,10 @@ export async function crawlBusinessWebsite({
       const footerHtml = html.match(/<footer\b[^>]*>[\s\S]*?<\/footer\s*>|<(?:div|section)\b[^>]*(?:id|class)\s*=\s*["'][^"']*\bfooter\b[^"']*["'][^>]*>[\s\S]*?<\/(?:div|section)>/gi)?.join(' ') || '';
       const rankedLinks = [];
       const addLinks = (source, priority) => {
-        for (const match of source.matchAll(/<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>/gi)) {
+        for (const match of source.matchAll(/<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a\s*>/gi)) {
           const href = match[1];
-          if (!CONTACT_ABOUT_PATTERN.test(href)) continue;
+          const label = match[2].replace(/<[^>]*>/g, ' ').trim();
+          if (!CONTACT_ABOUT_PATTERN.test(href) && !CONTACT_ABOUT_PATTERN.test(label)) continue;
           const safe = crawlableUrl(href, origin);
           if (safe && !rankedLinks.some(item => item.url === safe)) rankedLinks.push({ url: safe, priority });
         }
@@ -163,7 +165,7 @@ export async function crawlBusinessWebsite({
       addLinks(footerHtml, 0);
       addLinks(html, 1);
       if (!rankedLinks.length && pageLimit > 5) {
-        for (const fallbackPath of ['/contact', '/contact-us']) {
+        for (const fallbackPath of ['/contact', '/contact-us', '/about', '/about-us']) {
           const safeFallback = crawlableUrl(fallbackPath, origin);
           if (safeFallback && !rankedLinks.some(item => item.url === safeFallback)) {
             rankedLinks.push({ url: safeFallback, priority: 2 });
@@ -171,20 +173,22 @@ export async function crawlBusinessWebsite({
         }
       }
       rankedLinks.sort((a, b) => a.priority - b.priority);
-      const maxContactSeeds = Math.max(0, Math.min(3, pageLimit - 2));
+      const maxContactSeeds = Math.min(4, pageLimit - 1);
       seedUrls.push(...rankedLinks.map(item => item.url).slice(0, maxContactSeeds));
     } catch {}
     // Sitemaps reveal valid pages that may not be linked from the homepage.
     for (const sitemapUrl of [new URL('/sitemap.xml', origin).href, new URL('/sitemap_index.xml', origin).href]) {
       if (Date.now() - startedAt > 2500) break;
       try {
-        const sitemap = await safeFetchPublicPage(sitemapUrl, { timeoutMs: 1400, maxBytes: 300000, signal });
+        const sitemap = await safeFetchPublicPage(sitemapUrl, { timeoutMs: 1400, maxBytes: 300000, allowSitemapXml: true, signal });
         if (!sitemap.html) continue;
-        let locations = sitemapLocations(sitemap.html, origin, urlFilterOpts);
-        if (/<sitemapindex\b/i.test(sitemap.html)) {
-          for (const childUrl of locations.slice(0, 2)) {
+        const isIndex = /<sitemapindex\b/i.test(sitemap.html);
+        const locations = isIndex ? [] : sitemapLocations(sitemap.html, origin, urlFilterOpts);
+        if (isIndex) {
+          const children = sitemapLocations(sitemap.html, origin, { ...urlFilterOpts, allowSitemapXml: true });
+          for (const childUrl of children.slice(0, 2)) {
             try {
-              const child = await safeFetchPublicPage(childUrl, { timeoutMs: 1000, maxBytes: 300000, signal });
+              const child = await safeFetchPublicPage(childUrl, { timeoutMs: 1000, maxBytes: 300000, allowSitemapXml: true, signal });
               locations.push(...sitemapLocations(child.html, origin, urlFilterOpts));
             } catch {}
           }

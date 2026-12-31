@@ -8,7 +8,7 @@
     "dev": "node server.mjs",
     "build": "node --check server.mjs",
     "start": "node server.mjs",
-    "test": "node --test",
+    "test": "node --test \"test/**/*.test.mjs\"",
     "test:load": "node scripts/load-read-test.mjs"
   },
   "engines": {

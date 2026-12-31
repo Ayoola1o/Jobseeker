@@ -75,6 +75,9 @@ Use that exact value in all 3 places:
    - `RESEND_API_KEY`, `BROADCAST_FROM_EMAIL`
    - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_WEBHOOK_SECRET` *(use your personal/group Chat ID, not the bot's own ID)*
 
+   **Optional Slack error notifications:**
+   - SLACK_WEBHOOK_URL (secret Slack incoming webhook for a private ops channel)
+
    **Optional Python Research Worker (add after Step 6):**
    - `PYTHON_WORKER_URL=https://<your-render-service>.onrender.com` *(no trailing slash, no `/healthz` or `/v1/research` — NOT localhost in Vercel!)*
    - `PYTHON_WORKER_TOKEN=<exact same value as WORKER_TOKEN on Render>`
@@ -94,6 +97,7 @@ Use that exact value in all 3 places:
    - Click **Detect Chat IDs** if needed, save, and register webhook:
      `https://jobseeker-kohl-kappa.vercel.app/api/telegram/webhook`
    - Click **Test Threat Alert (Immediate)** and **Test Error Digest** to verify.
+4. **Slack error notifications:** Create a [Slack incoming webhook](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/) for a private channel. Add its URL as a secret SLACK_WEBHOOK_URL in the server environment and redeploy. Open Admin > System Status & Ops Guardrails > Slack error notifications, send a test, then enable automatic alerts and save. Slack and Telegram operate independently; full error details remain in Admin.
 
 ---
 

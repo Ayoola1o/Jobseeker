@@ -283,6 +283,7 @@ function buildSandboxHandlers({ scenario, business, researchJob, clock, counters
         summary: targetEmail
           ? `Prepared personalized first-touch draft for ${targetEmail}.`
           : 'Prepared draft without a verified recipient; requires review.',
+        recipientVerification: targetEmail ? { verified: true, email: targetEmail, sourceUrl: baseUrl } : null,
         draft: {
           id: `sim-draft-${randomUUID().slice(0, 8)}`,
           to: targetEmail,

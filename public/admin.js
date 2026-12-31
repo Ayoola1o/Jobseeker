@@ -57,6 +57,89 @@ let tgVerifyResult = null;
 let tgWebhookInfo = null;
 let tgDetectedChats = null;
 
+function buildSlackNotificationPanel({ slackCfg = {} } = {}) {
+  const card = el('section', '', 'card stack');
+  card.id = 'slack-notification-panel';
+  card.append(el('h2', 'Slack error notifications'),
+    el('p', 'Send operational errors, security alerts and worker outages to a private Slack channel. Telegram alerts continue independently.', 'card-sub'));
+  const status = el('p', '', 'card-sub');
+  status.setAttribute('role', 'status');
+  const info = el('p', '', 'card-sub');
+  info.setAttribute('aria-live', 'polite');
+  const setup = el('p', 'Create an incoming webhook for your private Slack channel and set SLACK_WEBHOOK_URL in your server environment. Never paste the webhook into a public message.', 'card-sub');
+  const link = el('a', 'Set up a Slack incoming webhook');
+  link.href = 'https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/';
+  link.target = '_blank'; link.rel = 'noopener noreferrer';
+  setup.append(document.createTextNode(' '), link);
+  const checkbox = (label, checked) => {
+    const row = el('label', '', 'broadcast-check-row');
+    const input = document.createElement('input');
+    input.type = 'checkbox'; input.checked = checked;
+    row.append(input, document.createTextNode(label));
+    return { row, input };
+  };
+  const enabled = checkbox('Enable automatic Slack alerts', Boolean(slackCfg.enabled));
+  const errors = checkbox('Application and security errors', slackCfg.errorAlertsEnabled !== false);
+  const outages = checkbox('Worker outages', slackCfg.outageAlertsEnabled !== false);
+  const sevWrap = el('label');
+  sevWrap.append(el('span', 'Minimum error severity'));
+  const severity = el('select');
+  for (const [v, label] of [['warn', 'Warnings and above'], ['error', 'Errors and critical'], ['critical', 'Critical only']]) {
+    const option = el('option', label); option.value = v; severity.append(option);
+  }
+  severity.value = slackCfg.minErrorSeverity || 'error';
+  sevWrap.append(severity, el('small', 'Security and critical threats bypass this filter.', 'card-sub'));
+  const cooldown = field('Repeat alert cooldown (seconds)', 'slackCooldown', slackCfg.errorCooldownSec || 120, { type: 'number', min: 30, max: 3600 });
+  const grid = el('div', '', 'grid-2'); grid.append(sevWrap, cooldown);
+  let current = slackCfg;
+  const renderStatus = () => {
+    status.textContent = !current.ready ? 'Not connected: webhook environment variable missing or invalid.'
+      : !current.enabled ? 'Webhook configured. Automatic alerts are disabled.'
+      : 'Slack notifications enabled.';
+    info.textContent = current.lastDeliveryAt
+      ? 'Last delivery: ' + (current.lastDeliveryOk ? 'Successful' : 'Failed') + ' / ' + new Date(current.lastDeliveryAt).toLocaleString() + (current.lastDeliveryError ? ' / ' + current.lastDeliveryError : '')
+      : 'No delivery tested yet.';
+    testBtn.disabled = !current.ready;
+  };
+  const sync = cfg => {
+    if (!cfg) return;
+    current = cfg;
+    if (overviewData?.opsConfig) overviewData.opsConfig.slack = cfg;
+    if (liveStatusData) liveStatusData.slack = cfg;
+    renderStatus();
+  };
+  const saveBtn = btn('Save Slack settings', async () => {
+    saveBtn.disabled = true; testBtn.disabled = true;
+    try {
+      const seconds = Number(cooldown.querySelector('input').value);
+      if (!Number.isFinite(seconds) || seconds < 30 || seconds > 3600) throw new Error('Cooldown must be between 30 and 3600 seconds.');
+      const res = await api('/api/admin/ops-config', { slack: {
+        enabled: enabled.input.checked, errorAlertsEnabled: errors.input.checked,
+        outageAlertsEnabled: outages.input.checked, minErrorSeverity: severity.value, errorCooldownSec: seconds
+      } });
+      sync(res.opsConfig?.slack);
+      toast('Slack settings saved.');
+    } catch (err) { toast(err.message || 'Unable to save Slack settings.', true); }
+    finally { saveBtn.disabled = false; testBtn.disabled = !current.ready; }
+  }, 'btn-primary');
+  const testBtn = btn('Send test notification', async () => {
+    testBtn.disabled = true; saveBtn.disabled = true;
+    try {
+      const res = await api('/api/admin/slack/test', {});
+      sync(res.slack);
+      toast('Slack test notification delivered.');
+    } catch (err) {
+      info.textContent = 'Test failed: ' + (err.message || 'Unable to deliver to Slack.');
+      toast(err.message || 'Slack test failed.', true);
+    } finally { testBtn.disabled = !current.ready; saveBtn.disabled = false; }
+  }, 'btn-secondary');
+  const actions = el('div', '', 'row'); actions.append(saveBtn, testBtn);
+  card.append(status, setup, enabled.row, errors.row, outages.row, grid, actions, info,
+    el('small', 'Slack receives error type, source, area, HTTP status and log reference only. Full details remain in Admin; no stack traces, customer data or credentials are sent.', 'card-sub'));
+  renderStatus();
+  return card;
+}
+
 function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
   const tgCard = el('section', '', 'card stack');
   tgCard.id = 'telegram-notification-panel';
@@ -3855,7 +3938,7 @@ function renderCurrentPage() {
     const quotaBanner = buildQuotaAlertBanner(apiU);
     const sysNodes = [head];
     if (quotaBanner) sysNodes.push(quotaBanner);
-    sysNodes.push(kpis, tgSettingsCard, envCard, quotaCard, apiLogsCard, g, logCard);
+    sysNodes.push(kpis, tgSettingsCard, buildSlackNotificationPanel({ slackCfg: d.opsConfig?.slack || {} }), envCard, quotaCard, apiLogsCard, g, logCard);
     main.replaceChildren(...sysNodes);
     return;
   }
@@ -3865,7 +3948,7 @@ function renderCurrentPage() {
     const hLeft = el('div');
     hLeft.append(
       el('h1', 'System Status & Ops Guardrails'),
-      el('p', 'Python research worker diagnostics, Gemini API health, live logs, AI spending caps, auto-healing, and Telegram phone alerting.')
+      el('p', 'Python research worker diagnostics, Gemini API health, live logs, AI spending caps, auto-healing, and Telegram / Slack alerting.')
     );
     const hActs = el('div', '', 'actions');
     const loadStatus = async (runProbes = false) => {
@@ -4593,7 +4676,7 @@ function renderCurrentPage() {
     }
     statusLogsCard.append(slFeed);
 
-    statusNodes.push(pyCard, hfCard, statusLogsCard, compCard, tfCard, formsGrid, tgCard);
+    statusNodes.push(pyCard, hfCard, statusLogsCard, compCard, tfCard, formsGrid, tgCard, buildSlackNotificationPanel({ slackCfg: st.slack || overviewData?.opsConfig?.slack || {} }));
     main.replaceChildren(...statusNodes);
     return;
   }

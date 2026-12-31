@@ -6,7 +6,9 @@ import { mergePythonEmailResearch } from '../agents/email-enrichment.mjs';
 import { createSharedContext } from '../agents/shared-context.mjs';
 import { advanceAgentRun, cancelAgentRun, pauseAgentRun } from '../agents/orchestrator.mjs';
 import { createGeminiAdapter, mapGeminiError, validateGeminiConnection, resolveGeminiApiKey } from '../agents/model-adapter.mjs';
-import { createEvidenceQaAgent, createSpecialistRegistry } from '../agents/specialist-agents.mjs';
+import { createEvidenceQaAgent, createSpecialistRegistry, runAgentAnalysis } from '../agents/specialist-agents.mjs';
+import { verifyAgentRecipient } from '../agents/agent-recipient.mjs';
+import { createHuggingFaceAdapter } from '../agents/huggingface-adapter.mjs';
 import { createAgentRepository } from '../agents/repository.mjs';
 import { computeAgentStudioMetrics } from '../agents/metrics.mjs';
 import { SIMULATION_SCENARIOS, runAllPipelineSimulations, runPipelineSimulation } from '../agents/simulation.mjs';
@@ -116,10 +118,12 @@ test('orchestrator checkpoints resumable work and delays its next attempt', asyn
     registry: { crawl: async () => ({ __checkpoint: true, checkpoint: { cursor: 'page-2' }, availableAt: new Date(now + 30_000).toISOString() }) }
   });
   assert.equal(result.outcome, 'checkpointed');
+  assert.equal(result.nextWakeAt, new Date(now + 30_000).toISOString());
   assert.equal(repo.tasks[0].status, 'retrying');
   assert.deepEqual(repo.tasks[0].checkpoint, { cursor: 'page-2' });
   const notDue = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, registry: { crawl: async () => ({ done: true }) } });
   assert.equal(notDue.outcome, 'running');
+  assert.equal(notDue.nextWakeAt, result.nextWakeAt);
   assert.equal(repo.tasks[0].attempts, 1);
   now += 30_000;
   const resumed = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, registry: { crawl: async ({ checkpoint }) => ({ cursor: checkpoint.cursor, done: true }) } });
@@ -134,6 +138,7 @@ test('orchestrator retries failures with backoff and stops after the configured 
   const retry = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, registry: { flaky: async () => { calls++; throw new Error('Transient failure'); } } });
   assert.equal(retry.outcome, 'retrying');
   const retryAt = Date.parse(repo.tasks[0].available_at);
+  assert.equal(retry.nextWakeAt, repo.tasks[0].available_at);
   assert.ok(retryAt >= now + 96_000 && retryAt <= now + 144_000, `expected jittered backoff in [96s, 144s], got ${retryAt - now}ms`);
   now = retryAt;
   repo.tasks[0].max_attempts = 2;
@@ -142,6 +147,36 @@ test('orchestrator retries failures with backoff and stops after the configured 
   const final = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, registry: { flaky: async () => ({}) } });
   assert.equal(final.outcome, 'failed');
   assert.equal(calls, 2);
+});
+
+test('orchestrator preserves an independent branch while another agent exhausts retries', async () => {
+  const now = Date.now();
+  const leaseUntil = new Date(now + 90_000).toISOString();
+  const repo = memoryRepository({ ...minimalRun(), status: 'running' }, [
+    { ...task('t1', 'business_research', 0), max_attempts: 1 },
+    { ...task('t2', 'website_audit', 1), status: 'running', attempts: 1, lease_until: leaseUntil },
+    task('t3', 'marketing_intelligence', 2, ['website_audit']),
+    task('t4', 'competitor_intelligence', 3, ['business_research']),
+    task('t5', 'strategy', 4, ['marketing_intelligence', 'competitor_intelligence'])
+  ]);
+  const registry = {
+    business_research: async () => { throw new Error('Research failed'); },
+    marketing_intelligence: async () => ({ summary: 'Independent branch completed' })
+  };
+  const first = await advanceAgentRun({ runId: 'run-1', repository: repo, registry, clock: () => now });
+  assert.equal(first.run.status, 'running');
+  assert.equal(first.nextWakeAt, leaseUntil);
+  assert.equal(repo.tasks[2].status, 'pending');
+  assert.equal(repo.tasks[3].status, 'skipped');
+  assert.equal(repo.tasks[4].status, 'skipped');
+  const waiting = await advanceAgentRun({ runId: 'run-1', repository: repo, registry, clock: () => now });
+  assert.equal(waiting.run.status, 'running');
+  assert.equal(repo.tasks[2].status, 'pending');
+  await repo.updateTask('t2', { status: 'complete', lease_until: null });
+  const resumed = await advanceAgentRun({ runId: 'run-1', repository: repo, registry, clock: () => now });
+  assert.equal(repo.tasks[2].status, 'complete');
+  assert.equal(resumed.run.status, 'failed');
+  assert.equal(resumed.run.progress.completed, 2);
 });
 
 test('orchestrator reclaims an expired worker lease and resumes the durable task', async () => {
@@ -205,10 +240,111 @@ test('specialist registry requires explicit handlers and QA checks recipient and
   const qa = createEvidenceQaAgent();
   const result = await qa({ context: { results: {
     business_research: { sources: [{ url: 'https://example.com' }], findings: [{ statement: 'Has a booking page.' }] },
-    outreach: { draft: { to: 'owner@example.com', claims: [{ sourceIds: [0] }] } }
+    outreach: { recipientVerification: { verified: true, email: 'owner@example.com', sourceUrl: 'https://example.com/contact' },
+      draft: { to: 'owner@example.com', claims: [{ sourceIds: [0] }] } }
   } } });
   assert.equal(result.status, 'passed');
   assert.equal(result.sourceCount, 1);
+});
+
+test('Agent Studio verifies business provenance and MX before allowing a recipient', async () => {
+  const checked = [];
+  const sourceUrl = 'https://example.com/contact';
+  const verification = await verifyAgentRecipient({
+    website: 'https://www.example.com/',
+    contacts: [
+      { email: 'agency@vendor.example', url: sourceUrl },
+      { email: 'sales@example.com', url: 'https://vendor.example/contact' },
+      { email: 'noreply@example.com', url: sourceUrl },
+      { email: 'hello@example.com', url: sourceUrl }
+    ],
+    verifyMx: async email => {
+      checked.push(email);
+      return { mxValid: true, mxHost: 'mail.example.com' };
+    }
+  });
+  assert.deepEqual(checked, ['hello@example.com']);
+  assert.equal(verification.email, 'hello@example.com');
+  const rejected = await verifyAgentRecipient({
+    website: 'https://example.com', contacts: [{ email: verification.email, url: sourceUrl }],
+    verifyMx: async () => ({ mxValid: true, mxHost: '.' })
+  });
+  assert.equal(rejected.verified, false);
+  const qa = createEvidenceQaAgent();
+  const result = await qa({ context: { results: {
+    business_research: { sources: [{ url: sourceUrl }], findings: [{ statement: 'Has contact page.' }] },
+    outreach: { recipientVerification: verification, draft: { to: 'sales@example.com', claims: [{ sourceIds: [0] }] } }
+  } } });
+  assert.equal(result.status, 'needs_review');
+  assert.equal(result.recipientValid, false);
+});
+
+test('model failure retains evidence and forces Agent Studio review', async () => {
+  const source = { url: 'https://example.com/contact' };
+  const output = await runAgentAnalysis({ generateJson: async () => { throw new Error('provider error'); } }, {}, {
+    sources: [source]
+  });
+  assert.deepEqual(output.sources, [source]);
+  const verify = { verified: true, email: 'hello@example.com', sourceUrl: source.url };
+  const review = await createEvidenceQaAgent()({ context: { results: {
+    business_research: { sources: [source], findings: [{}] },
+    competitor_intelligence: output,
+    outreach: { recipientVerification: verify, draft: { to: verify.email, claims: [{ sourceIds: [0] }] } }
+  } } });
+  assert.equal(review.status, 'needs_review');
+  assert.match(review.problems.join(' '), /analysis was unavailable/i);
+});
+
+test('hosted Hugging Face fallback uses the remaining model budget', async () => {
+  let fallback;
+  const model = createHuggingFaceAdapter({
+    model: 'fixture/model',
+    token: 'fixture-token',
+    fallbackToGemini: true,
+    fetchFn: async () => {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      return Response.json({ error: 'provider busy' }, { status: 503 });
+    },
+    fallbackAdapter: { generateJson: async request => {
+      fallback = request;
+      return { summary: 'Recovered' };
+    } }
+  });
+  assert.deepEqual(await model.generateJson({ system: 'Fixture', prompt: 'Evidence', timeoutMs: 5000 }), { summary: 'Recovered' });
+  assert.ok(fallback.timeoutMs > 0 && fallback.timeoutMs < 5000);
+  assert.ok(fallback.signal instanceof AbortSignal);
+});
+
+test('delayed queue wakes at the checkpoint time without a browser request', async () => {
+  const at = Date.parse('2026-12-30T00:00:00Z');
+  const scheduled = [];
+  const delayed = [];
+  let processed = 0;
+  const wake = createAgentQueueWaker({
+    clock: () => at,
+    processQueue: async () => {
+      processed++;
+      return processed === 1 ? { nextWakeAt: new Date(at + 5000).toISOString() } : {};
+    },
+    schedule: fn => scheduled.push(fn),
+    scheduleDelayed: (fn, ms) => {
+      delayed.push({ fn, ms });
+      return delayed.length;
+    },
+    cancelDelayed: () => {}
+  });
+  await wake({});
+  await scheduled.shift()();
+  assert.equal(delayed[0].ms, 5000);
+  delayed[0].fn();
+  await scheduled.shift()();
+  assert.equal(processed, 2);
+  const published = [];
+  const remoteWake = createAgentQueueWaker({
+    isServerless: true, enqueueContinuation: async (_request, dueAt) => published.push(dueAt)
+  });
+  await remoteWake({}, new Date(at + 5000).toISOString());
+  assert.deepEqual(published, [new Date(at + 5000).toISOString()]);
 });
 
 test('agent activity persistence maps event type to the database column', async () => {
@@ -335,6 +471,36 @@ test('crawlBusinessWebsite supplies valid response URLs for Crawlee v4 enqueueLi
   });
   assert.deepEqual(errored.pages, []);
   assert.deepEqual(errored.failedUrls, ['https://errored.example/']);
+});
+
+test('Crawlee discovers unlinked pages from child sitemaps without adding XML as pages', async () => {
+  const { safeFetchPublicPage } = await import('../server.mjs');
+  const origin = 'https://sitemaps.example';
+  const rootIndex = origin + '/sitemap.xml';
+  const child = origin + '/sitemaps/pages.xml';
+  const unlinked = origin + '/our-services';
+  const site = new Map([
+    [origin + '/', '<html><title>Home</title><body>Home</body></html>'],
+    [rootIndex, `<sitemapindex><sitemap><loc>${child}</loc></sitemap></sitemapindex>`],
+    [child, `<urlset><url><loc>${unlinked}</loc></url></urlset>`],
+    [unlinked, '<html><title>Our services</title><body>Services</body></html>']
+  ]);
+  const result = await crawlBusinessWebsite({
+    website: origin,
+    safeFetchPublicPage: (url, options) => safeFetchPublicPage(url, {
+      ...options,
+      lookupFn: async () => [{ address: '93.184.216.34' }],
+      checkRobots: false,
+      fetchFn: requestedUrl => new Response(site.get(requestedUrl) || '', {
+        status: site.has(requestedUrl) ? 200 : 404,
+        headers: { 'content-type': requestedUrl.endsWith('.xml') ? 'application/xml' : 'text/html' }
+      })
+    }),
+    isRobotsAllowed: async () => true
+  });
+  assert.ok(result.pages.some(page => page.url === unlinked));
+  assert.ok(result.pages.every(page => !page.url.endsWith('.xml')));
+  assert.equal(result.sitemapPageCount, 1);
 });
 
 test('Agent Studio pipeline simulation verifies research queue to email dispatch and safety gates', async () => {

@@ -283,6 +283,7 @@ let autoPersistTimer = null;
 let discoveryPersistTimer = null;
 let activeBusinessId = null;
 let dossierTab = 'overview';
+const dossierAiWorkflows = new Map();
 let auditCategoryFilter = 'all';
 let auditOutreachTab = 'coldEmail';
 let settingsTab = 'integrations';
@@ -1307,34 +1308,14 @@ function renderResearchEvidenceSection(lead) {
   const titleLine = create('div', '', 'actions');
   const hlBadge = create('span', '', 'pill');
   hlBadge.append(iconEl('sparkles', 12), document.createTextNode(`${chosenImages.length}/${images.length} Picture${images.length === 1 ? '' : 's'} · ${chosenLinks.length}/${links.length} Link${links.length === 1 ? '' : 's'} Selected`));
-  titleLine.append(create('h3', 'Highlighted Business Research & Evidence (Used by AI)'), hlBadge);
+  titleLine.append(create('h3', 'Collected research & optional attachments'), hlBadge);
   titleBox.append(
     titleLine,
-    create('p', 'Check or uncheck any picture or link below — click "Bundle & Send Docs, Pictures + Links" to attach the Research Document, real picture files, and verified links directly to your outgoing email.', 'small')
+    create('p', 'These are captured sources and optional attachments. Selection controls what accompanies the email, not which facts the AI can see.', 'small')
   );
 
   const shareActs = create('div', '', 'actions');
-  if (lead.website && !images.length && !(lead.crawledPages || []).length) {
-    shareActs.append(btnWithIcon('refresh', 'Scan Website for Pictures & Links', async e => {
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      btn.textContent = 'Scanning website…';
-      try {
-        const enriched = await api('/api/enrich', emailEnrichmentPayload(lead));
-        lead.scanned = true;
-        applyEnrichmentToItem(lead, enriched);
-        persist();
-        renderBusinessPage();
-        report(`Extracted pictures, links, and technical signals from ${lead.name}.`);
-      } catch (err) {
-        report(err.message, true);
-        btn.disabled = false;
-        btn.textContent = 'Scan Website for Pictures & Links';
-      }
-    }, 'btn-soft', 13));
-  }
   shareActs.append(
-    btnWithIcon('mail', 'Bundle & Send Docs, Pictures + Links', e => launchComposeWithFullAiBundle(lead, e.currentTarget), '', 13),
     btnWithIcon('copy', 'Copy Research Links & Proof', async () => {
       try {
         await navigator.clipboard.writeText(buildResearchEvidenceText(lead));
@@ -1373,10 +1354,10 @@ function renderResearchEvidenceSection(lead) {
       addQuote(`Reddit Post (r/${lead.redditMeta.subreddit})`, `${lead.redditMeta.postTitle}${lead.redditMeta.budgetHint ? ` · ${lead.redditMeta.budgetHint}` : ''}`);
     }
     addQuote('Website <title>', lead.siteTitle);
-    addQuote('Meta Description', lead.metaDescription || (lead.website ? 'Missing on homepage (flagged by AI)' : ''));
+    addQuote('Meta Description', lead.metaDescription || (lead.website ? (lead.signals?.hasMetaDescription === false ? 'Not detected in captured scan' : 'Not checked') : ''));
     if (lead.headings?.length) addQuote('H1 / H2 Headings', lead.headings.slice(0, 4).join(' · '));
     if (lead.ctaButtons?.length) addQuote('CTA Buttons Found', lead.ctaButtons.join(' · '));
-    if (lead.website) addQuote('Schema.org JSON-LD', lead.schemaTypes?.length ? lead.schemaTypes.join(', ') : 'No JSON-LD structured schema detected');
+    if (lead.website) addQuote('Schema.org JSON-LD', lead.schemaTypes?.length ? lead.schemaTypes.join(', ') : (lead.crawledPages?.length ? 'Not detected in captured scan' : 'Not checked'));
     if (lead.platform || lead.techStack?.length) {
       addQuote('Platform & Tech Stack', [lead.platform, ...(lead.techStack || [])].filter(Boolean).join(' · '));
     }
@@ -1385,7 +1366,7 @@ function renderResearchEvidenceSection(lead) {
       const secFlags = [sm.hasHsts && 'HSTS', sm.hasCsp && 'CSP', sm.hasXFrameOptions && 'X-Frame'].filter(Boolean);
       addQuote(
         'HTTP & Security Telemetry',
-        `${lead.auditReport?.overallScore !== undefined ? `${lead.auditReport.overallScore}/100 Health · ` : ''}${sm.ttfbMs || lead.auditReport?.ttfbMs ? `${sm.ttfbMs || lead.auditReport?.ttfbMs}ms TTFB · ` : ''}${secFlags.length ? `Headers: ${secFlags.join(', ')}` : 'Missing HSTS/CSP headers'}`
+        `${lead.auditReport?.overallScore !== undefined ? `${lead.auditReport.overallScore}/100 Health · ` : ''}${sm.ttfbMs || lead.auditReport?.ttfbMs ? `${sm.ttfbMs || lead.auditReport?.ttfbMs}ms TTFB · ` : ''}${secFlags.length ? `Headers: ${secFlags.join(', ')}` : 'Security header presence not fully verified'}`
       );
     }
     if (lead.blockingScriptUrls?.length) {
@@ -1455,14 +1436,14 @@ function renderResearchEvidenceSection(lead) {
     }
     picBlock.append(mGrid);
   } else {
-    picBlock.append(create('p', lead.website ? 'Click "Scan Website for Pictures & Links" or "Regenerate AI" to extract visual assets from their site.' : 'No official website linked — no website images available.', 'small'));
+    picBlock.append(create('p', lead.website ? 'No pictures captured yet. Scan the website in Research to look for assets.' : 'No official website linked — no website images available.', 'small'));
   }
   wrap.append(picBlock);
 
   // 3. Selectable Highlighted Verified Links & Crawled Pages Block
   const linkBlock = create('div', '', 'evidence-block');
   const linkH4 = create('h4');
-  linkH4.append(iconEl('globe', 14), document.createTextNode(`Verified Links, Crawled Pages & Contact Proof (${links.length} — check to include in email)`));
+  linkH4.append(iconEl('globe', 14), document.createTextNode(`Captured links, crawled pages & contact sources (${links.length} — check to include in email)`));
   linkBlock.append(linkH4);
   if (links.length) {
     const lGrid = create('div', '', 'evidence-links-list');
@@ -1877,6 +1858,11 @@ async function api(path, payload) {
     parseErr.status = response.status;
     throw parseErr;
   }
+  if (path === '/api/enrich' && response.ok && data?.websiteScanStatus === 'unavailable') {
+    const scanError = new Error(data.websiteScanError || 'Could not reach the business website.');
+    scanError.code = 'EXTERNAL_SITE_UNREACHABLE';
+    throw scanError;
+  }
   if (!response.ok) {
     const rawErrMsg = data.error || 'Request failed.';
     if (response.status >= 500 || /SESSION_SECRET|CRON_SECRET|QStash|Supabase/i.test(rawErrMsg)) {
@@ -1996,24 +1982,31 @@ function syncWorkspaceToServer() {
   const userId = currentUser.id;
   const snapshot = JSON.parse(JSON.stringify({ userId, leads, settings }));
   const request = workspaceWrite.then(() => {
-    if (currentUser?.id !== userId) throw new Error('Workspace changed before saving.');
+    const assertOwner = () => {
+      if (currentUser?.id !== userId) throw new Error('Workspace changed before saving.');
+    };
+    assertOwner();
     if (workspaceSyncBaseline.userId !== userId) setWorkspaceSyncBaseline(userId, []);
+    const baseline = workspaceSyncBaseline.leads;
     return api('/api/workspace', { userId, settings: snapshot.settings }).then(async () => {
+      assertOwner();
       const currentById = new Map(snapshot.leads.filter(lead => lead?.id).map(lead => [String(lead.id), lead]));
       const updates = [...currentById.entries()]
-        .filter(([id, lead]) => workspaceSyncBaseline.leads.get(id) !== snapshotLead(lead))
+        .filter(([id, lead]) => baseline.get(id) !== snapshotLead(lead))
         .map(([, lead]) => lead);
-      const removedIds = [...workspaceSyncBaseline.leads.keys()].filter(id => !currentById.has(id));
+      const removedIds = [...baseline.keys()].filter(id => !currentById.has(id));
       for (const batch of chunkLeadSyncItems(updates)) {
-        const result = await api('/api/leads/sync', { leads: batch });
+        assertOwner();
+        const result = await api('/api/leads/sync', { userId, leads: batch });
         if (Number(result.updated) !== batch.length) throw new Error(`Supabase saved ${Number(result.updated) || 0} of ${batch.length} changed businesses.`);
-        for (const lead of batch) workspaceSyncBaseline.leads.set(String(lead.id), snapshotLead(lead));
+        for (const lead of batch) baseline.set(String(lead.id), snapshotLead(lead));
       }
       for (let index = 0; index < removedIds.length; index += 40) {
+        assertOwner();
         const batch = removedIds.slice(index, index + 40);
-        const result = await api('/api/leads/sync', { removedIds: batch });
+        const result = await api('/api/leads/sync', { userId, removedIds: batch });
         if (Number(result.removed) !== batch.length) throw new Error(`Supabase removed ${Number(result.removed) || 0} of ${batch.length} deleted businesses.`);
-        for (const id of batch) workspaceSyncBaseline.leads.delete(id);
+        for (const id of batch) baseline.delete(id);
       }
       return { ok: true };
     });
@@ -2055,6 +2048,8 @@ const leadEnrichmentSyncFields = [
 ];
 
 async function persistLeadEnrichment(items = []) {
+  const userId = currentUser?.id;
+  if (!userId) return 0;
   const updates = items.filter(item => item?.id && leads.includes(item)).map(item => ({
     id: String(item.id),
     lead: {
@@ -2071,8 +2066,10 @@ async function persistLeadEnrichment(items = []) {
       .map(key => [key, item[key]]))
   })).filter(item => Object.keys(item.enrichment).length);
   for (let index = 0; index < updates.length; index += 5) {
+    if (currentUser?.id !== userId) throw new Error('Workspace changed before saving.');
     const batch = updates.slice(index, index + 5);
-    const result = await api('/api/leads/enrichment', { leads: batch });
+    const result = await api('/api/leads/enrichment', { userId, leads: batch });
+    if (currentUser?.id !== userId) throw new Error('Workspace changed before saving.');
     if (Number(result.updated) !== batch.length) {
       throw new Error(`Supabase saved ${Number(result.updated) || 0} of ${batch.length} enriched businesses. Please retry the remaining leads.`);
     }
@@ -2312,6 +2309,7 @@ function updateHeaderBadges() {
 
 function applyEnrichmentToItem(item, found) {
   if (found.email && !item.email) item.email = found.email;
+  if (found.phone && !item.phone) item.phone = found.phone;
   if (Array.isArray(found.emails) && found.emails.length) {
     item.emails = [...new Set([...(item.emails || []), ...found.emails])];
   }
@@ -2328,7 +2326,9 @@ function applyEnrichmentToItem(item, found) {
   if (Array.isArray(found.ctaButtons) && found.ctaButtons.length) item.ctaButtons = found.ctaButtons;
   if (Array.isArray(found.blockingScriptUrls) && found.blockingScriptUrls.length) item.blockingScriptUrls = found.blockingScriptUrls;
   if (found.serverMeta && typeof found.serverMeta === 'object') item.serverMeta = found.serverMeta;
-  if (Array.isArray(found.crawledPages) && found.crawledPages.length) item.crawledPages = found.crawledPages;
+  if (Array.isArray(found.crawledPages) && found.crawledPages.length) {
+    item.crawledPages = [...new Set([...(item.crawledPages || []), ...found.crawledPages])];
+  }
   if (typeof found.robotsTxtOk === 'boolean') item.robotsTxtOk = found.robotsTxtOk;
   if (typeof found.sitemapXmlOk === 'boolean') item.sitemapXmlOk = found.sitemapXmlOk;
   if (Array.isArray(found.brokenLinks)) item.brokenLinks = found.brokenLinks;
@@ -2403,7 +2403,7 @@ function updateScrapeBanner() {
   if (!banner || !statusEl || !metricsEl) return;
 
   const scanningWebsites = results.filter(item => item.scanning).length;
-  const pendingWebsites = results.filter(item => item.website && !item.email && !item.scanned && !item.scanning).length;
+  const pendingWebsites = results.filter(canAutoCombItem).length;
   const activeEnrichment = scanningWebsites > 0 || (isAutoCombActive() && (streamActive || activeWorkers > 0) && pendingWebsites > 0);
   const isWorking = streamActive || activeEnrichment;
 
@@ -2433,12 +2433,18 @@ function updateScrapeBanner() {
 
 async function enrichItemEmail(item, triggerButton) {
   if (!item.website) return;
+  const ownerId = currentUser?.id;
+  const website = item.website;
+  if (!ownerId) return;
+  item.scanning = true;
   if (triggerButton) {
     triggerButton.disabled = true;
-    triggerButton.textContent = 'Combing…';
+    triggerButton.textContent = 'Deep scanning…';
   }
   try {
-    const found = await api('/api/enrich', emailEnrichmentPayload(item));
+    const found = await api('/api/enrich', { ...emailEnrichmentPayload(item), deepCrawl: true });
+    if (currentUser?.id !== ownerId || item.website !== website) return;
+    delete item.websiteScanError;
     item.scanned = true;
     applyEnrichmentToItem(item, found);
     const savedMatch = duplicate(item);
@@ -2450,24 +2456,27 @@ async function enrichItemEmail(item, triggerButton) {
     } else {
       await persist();
     }
-    if (results.length) {
-      renderResults();
-      scheduleDiscoveryPersist(true);
-    }
-    if (found.email || found.aboutSummary) {
-      report(`Combed ${item.name}'s website: ${found.email ? 'found ' + found.email : 'extracted website insights'}.`);
+    if (found.email) {
+      report(`Found ${found.email} on ${item.name}'s website and saved the source with the business.`);
     } else {
       report(found.emailResearchError
         ? `Scanned ${item.name}'s website; Python email research could not finish: ${found.emailResearchError}`
-        : `Scanned ${item.name}'s website; no public email address listed.`, true);
-      if (triggerButton) triggerButton.textContent = 'Scanned';
+        : `No public email found on the ${found.crawledPages?.length || 0} pages scanned for ${item.name}.`, true);
     }
   } catch (error) {
-    item.scanned = true;
+    if (currentUser?.id !== ownerId || item.website !== website) return;
+    item.scanned = false;
+    item.websiteScanError = error.message;
     report(error.message, true);
+  } finally {
+    item.scanning = false;
+    if (currentUser?.id === ownerId && results.includes(item)) {
+      renderResults();
+      scheduleDiscoveryPersist(true);
+    }
     if (triggerButton) {
       triggerButton.disabled = false;
-      triggerButton.textContent = 'Comb site';
+      triggerButton.textContent = item.websiteScanError ? 'Retry scan' : 'Deep scan';
     }
   }
 }
@@ -2485,11 +2494,12 @@ function emailEnrichmentPayload(item = {}) {
 }
 
 let activeWorkers = 0;
+const canAutoCombItem = item => item.website && !item.email && !item.scanned && !item.scanning && !item.websiteScanError;
 function triggerEnrichmentWorkers(generation) {
   if (!isAutoCombActive()) return;
   const maxWorkers = 5;
   while (activeWorkers < maxWorkers && generation === searchGeneration) {
-    const nextItem = results.find(item => item.website && !item.email && !item.scanned && !item.scanning);
+    const nextItem = results.find(canAutoCombItem);
     if (!nextItem) break;
     activeWorkers++;
     nextItem.scanning = true;
@@ -2500,18 +2510,18 @@ function triggerEnrichmentWorkers(generation) {
         const found = await api('/api/enrich', emailEnrichmentPayload(nextItem));
         if (generation !== searchGeneration) return;
         applyEnrichmentToItem(nextItem, found);
+        nextItem.scanned = true;
         const savedLead = duplicate(nextItem);
         if (savedLead) {
           if (savedLead !== nextItem) applyEnrichmentToItem(savedLead, found);
           scheduleAutoPersist(false);
         }
-      } catch {
-        // Ignore individual timeouts
+      } catch (error) {
+        if (generation === searchGeneration) nextItem.websiteScanError = error.message;
       } finally {
         nextItem.scanning = false;
-        nextItem.scanned = true;
-        activeWorkers--;
         if (generation === searchGeneration) {
+          activeWorkers--;
           renderResults();
           updateScrapeBanner();
           scheduleDiscoveryPersist(false);
@@ -6710,24 +6720,8 @@ async function renderAgentStudio() {
 
       // Resolve recipient & draft info early so we can show Ready-to-Send banner & action button clearly
       const draftRow = draft ? (draft.outreach_drafts || draft) : null;
-      const researchOut = tasks.find(t => t.task_key === 'business_research')?.output || {};
-      const auditOut = tasks.find(t => t.task_key === 'website_audit')?.output || {};
       const matchedLead = leads.find(item => item.id === run.business?.id);
-      const autoRecipient = String(
-        draftRow?.recipient ||
-        info.resolvedRecipient ||
-        dossier?.outreach?.to ||
-        dossier?.research?.contact?.email ||
-        researchOut.contact?.email ||
-        researchOut.candidateContacts?.find(c => isValidOutreachEmail(c?.email))?.email ||
-        auditOut.lead?.email ||
-        (Array.isArray(auditOut.lead?.emails) ? auditOut.lead.emails.find(isValidOutreachEmail) : '') ||
-        dossier?.audit?.email ||
-        (Array.isArray(dossier?.audit?.emails) ? dossier.audit.emails.find(isValidOutreachEmail) : '') ||
-        run.business?.email ||
-        matchedLead?.email ||
-        ''
-      ).trim().toLowerCase();
+      const autoRecipient = String(info.resolvedRecipient || '').trim().toLowerCase();
 
       // Tab bar inside Business Process & Results view
       const validTabs = ['process', 'results', ...(draftRow ? ['email'] : []), 'activity'];
@@ -7493,7 +7487,7 @@ async function renderAgentStudio() {
             }
             sendStatus.textContent = `Sending email to ${targetTo}…`;
             await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, {
-              action: 'save_draft', to: targetTo, subject: targetSubj, body: targetBody
+              action: 'save_draft', to: targetTo, subject: targetSubj, body: targetBody, manualReview: true
             });
             await workspaceWrite;
             const researchFingerprint = info.tasks.find(task => task.task_key === 'business_research')?.output?.fingerprint;
@@ -7667,7 +7661,7 @@ async function renderAgentStudio() {
         (Array.isArray(matchedLead.suppressed) && matchedLead.suppressed.some(addr => norm(addr) === recipient))
       )
     );
-    const blockedByGate = qa.status !== 'passed'
+    const blockedByGate = qa.status !== 'passed' || qa.recipientValid !== true
       ? 'QA did not pass — draft held for manual review.'
       : !isValidOutreachEmail(recipient)
         ? 'Valid recipient email is missing — draft held for manual review.'
@@ -8333,7 +8327,7 @@ function restoreDiscoverySession(userId) {
   }
 }
 
-function clearSearchResults() {
+function cancelSearchWork() {
   searchGeneration++;
   if (searchController) {
     searchController.abort();
@@ -8345,6 +8339,10 @@ function clearSearchResults() {
   }
   streamActive = false;
   activeWorkers = 0;
+}
+
+function clearSearchResults() {
+  cancelSearchWork();
   results = [];
   resultsPage = 1;
   activeSearchFolder = '';
@@ -8575,7 +8573,7 @@ function renderResults() {
     const agentBtn = button('Agent Studio', event => sendToAgentStudio(item, event.currentTarget), true);
     actGroup.append(viewBtn, agentBtn);
     if (!item.email && item.website && !item.scanning && !item.scanned) {
-      actGroup.append(button('Comb', event => enrichItemEmail(item, event.currentTarget), true));
+      actGroup.append(button(item.websiteScanError ? 'Retry scan' : 'Comb', event => enrichItemEmail(item, event.currentTarget), true));
     }
     tdAct.append(actGroup);
 
@@ -8645,7 +8643,7 @@ function renderResults() {
       button('Agent Studio', event => sendToAgentStudio(item, event.currentTarget), true)
     );
     if (!item.email && item.website && !item.scanning && !item.scanned) {
-      rActs.append(button('Comb', event => enrichItemEmail(item, event.currentTarget), 'mob-result-comb'));
+      rActs.append(button(item.websiteScanError ? 'Retry scan' : 'Comb', event => enrichItemEmail(item, event.currentTarget), 'mob-result-comb'));
     }
 
     rCard.append(rHead, rPills, rDetails, rActs);
@@ -10373,14 +10371,7 @@ function renderBusinessPage() {
     quickContactStrip.append(mapLink);
   }
 
-  // Sub-Navigation Tabs (Horizontally scrollable left/right with real Lucide SVG icons)
-  const tabsShell = create('div', '', 'dossier-tabs-shell');
-  const scrollLeftBtn = create('button', '', 'tabs-scroll-btn');
-  scrollLeftBtn.type = 'button';
-  scrollLeftBtn.setAttribute('aria-label', 'Scroll tabs left');
-  scrollLeftBtn.append(iconEl('chevronLeft', 15));
-
-  const tabsBar = create('div', '', 'dossier-tabs');
+  // Dossier section navigation: persistent desktop rail, native selector on compact screens.
   const leadThreadMessagesForTimeline = (lead.threads || []).map(conv => ({
     thread: conv,
     messages: messages.get(threadKey(conv)) || []
@@ -10388,8 +10379,8 @@ function renderBusinessPage() {
   const timelineCount = buildLeadTimeline(lead, { threadMessages: leadThreadMessagesForTimeline, sort: dossierTimelineSort }).length;
   const tabDefs = [
     ['overview', 'building', 'Overview'],
-    ['timeline', 'clock', `Timeline${timelineCount ? ` (${timelineCount})` : ''}`],
-    ['audit', 'shieldCheck', `Website Audit${lead.auditReport ? ` (${lead.auditReport.overallScore}/100)` : ''}`],
+    ['timeline', 'clock', 'Timeline', timelineCount ? String(timelineCount) : ''],
+    ['audit', 'shieldCheck', 'Website Audit', lead.auditReport ? `${lead.auditReport.overallScore}/100` : ''],
     ['solution', 'layers', 'Solution Pack & Phases'],
     ['tech', 'code', 'Tech Stack'],
     ['socials', 'share2', 'Social Links'],
@@ -10397,29 +10388,56 @@ function renderBusinessPage() {
     ['activity', 'list', 'Activity'],
     ['ai', 'sparkles', 'AI Analysis']
   ];
-  let activeTabEl = null;
-  for (const [key, icoName, label] of tabDefs) {
-    const t = create('button', '', 'dossier-tab' + (dossierTab === key ? ' active' : ''));
-    t.type = 'button';
-    t.append(iconEl(icoName, 15), document.createTextNode(label));
-    t.onclick = () => { dossierTab = key; renderBusinessPage(); };
-    if (dossierTab === key) activeTabEl = t;
-    tabsBar.append(t);
+  const activeSection = tabDefs.find(([key]) => key === dossierTab) || tabDefs[0];
+  dossierTab = activeSection[0];
+  const dossierWorkspace = create('div', '', 'dossier-workspace');
+  const dossierNav = create('nav', '', 'dossier-nav');
+  dossierNav.setAttribute('aria-label', 'Business Dossier sections');
+  const dossierNavHeading = create('h2', 'Business Dossier', 'dossier-nav-heading');
+  const dossierNavList = create('div', '', 'dossier-nav-list');
+  const compactNav = create('div', '', 'dossier-compact-nav');
+  const compactLabel = create('label', 'Dossier section', 'dossier-compact-label');
+  compactLabel.htmlFor = 'dossier-section-select';
+  const compactSelect = create('select', '', 'dossier-section-select');
+  compactSelect.id = 'dossier-section-select';
+  compactSelect.setAttribute('aria-controls', 'dossier-section-content');
+  compactNav.append(compactLabel, compactSelect);
+
+  function selectDossierSection(key, source) {
+    if (key === dossierTab || !tabDefs.some(([section]) => section === key)) return;
+    const previousScroll = dossierNav.scrollTop;
+    dossierTab = key;
+    renderBusinessPage();
+    const nextControl = source === 'compact'
+      ? document.getElementById('dossier-section-select')
+      : document.getElementById(`dossier-nav-${key}`);
+    nextControl?.focus({ preventScroll: true });
+    const nextNav = container.querySelector('.dossier-nav');
+    if (nextNav) nextNav.scrollTop = previousScroll;
+    document.getElementById('dossier-section-content')?.scrollIntoView({ block: 'start', behavior: 'instant' });
   }
 
-  const scrollRightBtn = create('button', '', 'tabs-scroll-btn');
-  scrollRightBtn.type = 'button';
-  scrollRightBtn.setAttribute('aria-label', 'Scroll tabs right');
-  scrollRightBtn.append(iconEl('chevronRight', 15));
-
-  scrollLeftBtn.onclick = () => { tabsBar.scrollBy({ left: -180, behavior: 'smooth' }); };
-  scrollRightBtn.onclick = () => { tabsBar.scrollBy({ left: 180, behavior: 'smooth' }); };
-  tabsShell.append(scrollLeftBtn, tabsBar, scrollRightBtn);
-  requestAnimationFrame(() => {
-    if (activeTabEl) activeTabEl.scrollIntoView({ behavior: 'instant', inline: 'center', block: 'nearest' });
-  });
-
-  const contentWrap = create('div');
+  for (const [key, icoName, label, badge] of tabDefs) {
+    const selected = dossierTab === key;
+    const item = create('button', '', 'dossier-nav-item' + (selected ? ' active' : ''));
+    item.type = 'button';
+    item.id = `dossier-nav-${key}`;
+    item.setAttribute('aria-controls', 'dossier-section-content');
+    if (selected) item.setAttribute('aria-current', 'true');
+    item.append(iconEl(icoName, 16), create('span', label, 'dossier-nav-label'));
+    if (badge) item.append(create('span', badge, 'dossier-nav-count'));
+    item.onclick = () => selectDossierSection(key, 'rail');
+    dossierNavList.append(item);
+    compactSelect.add(new Option(badge ? `${label} (${badge})` : label, key, selected, selected));
+  }
+  compactSelect.onchange = () => selectDossierSection(compactSelect.value, 'compact');
+  dossierNav.append(dossierNavHeading, dossierNavList);
+  const dossierRail = create('div', '', 'dossier-rail');
+  dossierRail.append(dossierNav, compactNav);
+  const dossierMain = create('div', '', 'dossier-main');
+  const contentWrap = create('section', '', 'dossier-section-content');
+  contentWrap.id = 'dossier-section-content';
+  contentWrap.setAttribute('aria-label', activeSection[2]);
 
   if (dossierTab === 'overview') {
     const makeCardHead = (icoName, titleText, tone = '', rightNode = null) => {
@@ -11102,7 +11120,7 @@ function renderBusinessPage() {
       webCard.append(create('h2', 'Website & Social Media Combing'));
       const webUrlForm = create('form', '', 'inline-bar');
       const webInput = field('Business Website URL', 'websiteUrl', lead.website, { type: 'url', placeholder: 'https://example.com' });
-      const combBtn = create('button', lead.website ? 'Comb Website' : 'Save & Comb');
+      const combBtn = create('button', lead.website ? 'Deep Scan Website' : 'Save & Deep Scan');
       webUrlForm.append(webInput, combBtn);
       webUrlForm.onsubmit = async event => {
         event.preventDefault();
@@ -11139,7 +11157,16 @@ function renderBusinessPage() {
           socialsGrid.append(div);
         }
       }
-      webCard.append(webUrlForm, create('small', 'SOCIAL MEDIA PROFILES (LINKED VS. MISSING)', 'small'), socialsGrid);
+      webCard.append(webUrlForm);
+      const emailSource = lead.emailSources?.[lead.email];
+      if (lead.email && /^https?:\/\//i.test(emailSource || '')) {
+        const proof = create('a', `Source for ${lead.email}`, 'small');
+        proof.href = emailSource;
+        proof.target = '_blank';
+        proof.rel = 'noopener noreferrer';
+        webCard.append(proof);
+      }
+      webCard.append(create('small', 'SOCIAL MEDIA PROFILES (LINKED VS. MISSING)', 'small'), socialsGrid);
 
       const sigCard = create('article', '', 'surface dossier-card');
       sigCard.append(create('h2', 'Digital Presence Signals & Missing Gaps'));
@@ -11287,214 +11314,205 @@ function renderBusinessPage() {
       );
       tabBody.append(activityCard);
     } else if (dossierTab === 'ai') {
-      const aiCard = create('article', '', 'surface dossier-card full ai-panel');
-      const aiHeader = create('div', '', 'heading ai-header-stack');
-      aiHeader.style.margin = '0';
-
-      const issuesBox = create('div', '', 'issues-prompt-box');
-      const issuesField = field(
-        'Issues You Spotted on Their Site / Listing (Optional — included in AI email)',
-        'userSpottedIssues',
-        lead.userSpottedIssues || '',
-        {
-          type: 'textarea',
-          maxLength: 2000,
-          placeholder: 'e.g. Slow mobile checkout, broken contact form, outdated homepage banner, no Google review replies… (one per line)'
-        }
-      );
-      issuesField.lastChild.onchange = e => {
-        lead.userSpottedIssues = e.target.value.trim();
-        persist();
-      };
-      const extraField = field(
-        'Additional Information / Instructions for AI (Optional — add extra offer, proof, or tone)',
-        'aiExtraContext',
-        lead.aiExtraContext || '',
-        {
-          type: 'textarea',
-          maxLength: 1500,
-          placeholder: 'e.g. Mention our free 2-minute video audit, add that we helped 3 other stores in Lagos grow leads by 40%, or offer a free homepage mockup…'
-        }
-      );
-      extraField.lastChild.style.minHeight = '66px';
-      extraField.lastChild.onchange = e => {
-        lead.aiExtraContext = e.target.value.trim();
-        persist();
-      };
-
-      const quickPrompts = create('div', '', 'preset-pills');
-      [
-        'We recorded a free 2-minute video audit for your site',
-        'We recently helped a similar business in your area double their online inquiries',
-        'Happy to build a free homepage / checkout mockup for you first'
-      ].forEach(snippet => {
-        const chip = create('button', '+ ' + snippet.slice(0, 38) + '…', 'preset-pill');
-        chip.type = 'button';
-        chip.onclick = () => {
-          const cur = extraField.lastChild.value.trim();
-          extraField.lastChild.value = cur ? `${cur}\n${snippet}` : snippet;
-          lead.aiExtraContext = extraField.lastChild.value.trim();
-          persist();
-        };
-        quickPrompts.append(chip);
+      const ownerId = currentUser?.id;
+      const workflowKey = `${ownerId || ''}:${lead.id}`;
+      if (!dossierAiWorkflows.has(workflowKey)) dossierAiWorkflows.set(workflowKey, {
+        stage: lead.aiBrief?.pitchBody ? 'draft' : 'research', format: lead.aiBrief?.format || (lead.aiBrief?.pitchBody ? 'audit' : 'short'), busy: '', error: '', saveState: ''
       });
-
-      const runAiAnalysis = async btn => {
-        const userIssues = issuesField.lastChild.value.trim();
-        const extraContext = extraField.lastChild.value.trim();
-        if (extraContext && !requireTier(3, 'Custom AI Instructions & Prompt Refinement', 'Add custom offers, case studies, and tone instructions to your AI outreach pitches on Gold (Pro) and above.')) {
-          return;
-        }
-        lead.userSpottedIssues = userIssues;
-        lead.aiExtraContext = extraContext;
-        btn.disabled = true;
-        btn.textContent = 'Generating with AI…';
-        try {
-          if (lead.website && (!lead.aboutSummary || !lead.auditReport || !Array.isArray(lead.crawledPages))) {
-            try {
-              const enriched = await api('/api/enrich', emailEnrichmentPayload(lead));
-              lead.scanned = true;
-              applyEnrichmentToItem(lead, enriched);
-            } catch {}
-          }
-          const aiRes = await api('/api/analyze', { lead, userIssues, extraContext, senderSettings: getPersonaSettingsPayload() });
-          if (aiRes.enrichedData) applyEnrichmentToItem(lead, aiRes.enrichedData);
-          if (aiRes.auditReport && !lead.auditReport) lead.auditReport = aiRes.auditReport;
-          lead.aiBrief = aiRes;
-          persist();
-          report(`Generated detailed AI lead brief & email for ${lead.name}.`);
-        } catch (error) {
-          report(error.message, true);
-          btn.disabled = false;
-          btn.replaceChildren(iconEl('sparkles', 15), document.createTextNode('Regenerate AI Email'));
-        }
+      const flow = dossierAiWorkflows.get(workflowKey);
+      const stillOwned = () => currentUser?.id === ownerId && leads.includes(lead);
+      const visible = () => stillOwned() && activeBusinessId === lead.id && location.hash === '#business' && dossierTab === 'ai';
+      const hasDraft = Boolean(lead.aiBrief?.pitchBody?.trim());
+      if (['draft', 'review'].includes(flow.stage) && !hasDraft) flow.stage = 'research';
+      const aiCard = create('article', '', 'surface ai-workflow');
+      const stages = [['research','Research','Check available evidence'],['analyze','Analyze','Choose your approach'],['draft','Draft','Edit and refine'],['review','Review & send','Prepare the email']];
+      const top = create('div', '', 'ai-workflow-intro');
+      top.append(create('h2', 'AI Analysis'), create('p', 'Turn business research into a personalized outreach email. You stay in control of every claim and every send.', 'small'));
+      const steps = create('nav', '', 'ai-workflow-steps');
+      steps.setAttribute('aria-label', 'AI Analysis progress');
+      const go = stage => {
+        if (flow.busy || (['draft','review'].includes(stage) && !lead.aiBrief?.pitchBody)) return;
+        flow.stage = stage;
+        flow.error = '';
+        renderBusinessPage();
+        document.getElementById('ai-workflow-stage-heading')?.focus({ preventScroll: true });
       };
-
-      const issuesHint = create('small', 'Tip: Add any issues you spotted and any extra offer/instructions above — the AI will weave both into your outreach email.', 'small');
-      issuesBox.append(issuesField, extraField, quickPrompts, issuesHint);
-
-      const genBtn = btnWithIcon('sparkles', lead.aiBrief ? 'Regenerate AI Analysis & Email' : 'Generate AI Lead Brief & Email', event => runAiAnalysis(event.currentTarget));
-      const aiTitleWrap = create('div', '', 'actions');
-      aiTitleWrap.append(create('h2', 'AI Lead Intelligence & Professional Pitch'));
-      if (lead.aiBrief?.aiSource) {
-        const isGemini = lead.aiBrief.aiSource === 'gemini-2.5-flash';
-        const srcPill = create('span', '', isGemini ? 'pill' : 'pill neutral');
-        srcPill.append(iconEl('sparkles', 12), document.createTextNode(isGemini ? 'Gemini 2.5 Flash AI' : 'Smart Engine'));
-        aiTitleWrap.append(srcPill);
+      for (const [i, [key, label, desc]] of stages.entries()) {
+        const selected = flow.stage === key;
+        const step = create('button', '', 'ai-workflow-step' + (selected ? ' active' : ''));
+        step.type = 'button';
+        step.disabled = Boolean(flow.busy) || (['draft','review'].includes(key) && !hasDraft);
+        if (selected) step.setAttribute('aria-current', 'step');
+        const number = create('span', String(i + 1), 'ai-step-number');
+        const labelWrap = create('span', '', 'ai-step-label');
+        labelWrap.append(create('strong', label), create('small', desc));
+        step.append(number,labelWrap);
+        step.onclick = () => go(key);
+        steps.append(step);
       }
-      if (lead.aiBrief) {
-        const briefMods = Array.isArray(lead.aiBrief.activeModuleKeys) ? [...lead.aiBrief.activeModuleKeys].sort().join(',') : '';
-        const curMods = [...activeModuleKeys].sort().join(',');
-        if (lead.aiBrief.personaId !== activePersona.id || (briefMods && briefMods !== curMods)) {
-          aiTitleWrap.append(create('span', 'Persona / Added Tools updated — click Regenerate', 'pill wait'));
+      const notice = create('div', '', 'ai-workflow-notice');
+      notice.setAttribute('role', 'status'); notice.setAttribute('aria-live','polite');
+      if (flow.busy) notice.append(iconEl('refresh', 16), create('span', { scan: 'Scanning available website pages', generate: 'Preparing your analysis and draft', refine: 'Refining your edited email' }[flow.busy] + '…'));
+      else if (flow.error) { notice.classList.add('error'); notice.setAttribute('role','alert'); notice.append(iconEl('alertCircle',16),create('span',flow.error)); }
+      else if (lead.aiBrief?.analysisState === 'fallback') { notice.classList.add('warning'); notice.append(iconEl('alertCircle',16),create('span',lead.aiBrief.analysisNote || 'Rule-based draft. Review the evidence and claims before sending.')); }
+      else if (hasDraft) notice.append(iconEl('checkCircle',16),create('span',lead.aiBrief?.analysisNote || 'Draft ready for your review.'));
+      else notice.hidden = true;
+      const saveStatus = create('small', flow.saveState, 'ai-save-status');
+      saveStatus.id = 'ai-draft-save-status'; saveStatus.setAttribute('role', 'status'); saveStatus.setAttribute('aria-live','polite');
+      const heading = create('h3', '', 'ai-stage-heading'); heading.id = 'ai-workflow-stage-heading'; heading.tabIndex = -1;
+      const pane = create('section', '', 'ai-workflow-pane'); pane.setAttribute('aria-labelledby',heading.id);
+      function refreshVisible() { if (visible()) renderBusinessPage(); }
+      async function saveAi() {
+        if (!stillOwned()) return false;
+        const cache = writeLocalLeadCache(ownerId, leads); notifyLocalLeadCacheFallback(cache);
+        flow.saveState = 'Saving…';
+        const statusNode = () => visible() ? document.getElementById('ai-draft-save-status') : null;
+        if (statusNode()) statusNode().textContent = flow.saveState;
+        try { await syncWorkspaceToServer(); flow.saveState = 'Saved to workspace'; }
+        catch { flow.saveState = cache.saved ? 'Saved locally; server sync failed. Retry save.' : 'Not synced; keep this page open and retry save.'; }
+        if (statusNode()) statusNode().textContent = flow.saveState;
+        return flow.saveState === 'Saved to workspace';
+      }
+      async function runJob(type, job) {
+        if (flow.busy || !stillOwned()) return;
+        flow.busy = type; flow.error = ''; refreshVisible();
+        try { await job(); }
+        catch (error) { flow.error = error?.message || 'Something went wrong. Try again.'; }
+        finally { flow.busy = ''; refreshVisible(); }
+      }
+      const scanCompleted = Boolean(lead.website && lead.crawledPages?.length && lead.websiteScanStatus !== 'unavailable');
+      const evidence = lead.aiBrief?.evidence;
+      const manualEvidence = create('div', '', 'ai-research-grid');
+      function metric(label, value, detail) {
+        const card = create('div', '', 'ai-research-metric'); card.append(create('small',label),create('strong',value),create('p',detail,'small')); return card;
+      }
+      function proofDetails() {
+        const details = create('details', '', 'ai-workflow-details');
+        details.append(create('summary', 'View captured evidence and optional attachments'),renderResearchEvidenceSection(lead));
+        return details;
+      }
+      function stepActions(previous, next, primaryLabel, callback) {
+        const actions = create('div', '', 'ai-workflow-actions');
+        if (previous) actions.append(button('Back', () => go(previous), true));
+        if (next) actions.append(btnWithIcon('arrowRight',primaryLabel || 'Continue',callback || (() => go(next))));
+        return actions;
+      }
+      if (flow.stage === 'research') {
+        heading.textContent = '1. Check your research';
+        pane.append(heading, create('p', 'Start with what Jobhunta actually knows. Scan the website if you want more evidence, or continue using the saved lead.', 'small'));
+        manualEvidence.append(metric('Website', lead.website ? (scanCompleted ? 'Scanned' : 'Not checked') : 'Not captured', scanCompleted ? `${lead.crawledPages.length} captured page(s)` : 'Do not treat missing data as a confirmed problem.'), metric('Website audit', lead.auditReport?.overallScore != null ? `${lead.auditReport.overallScore}/100` : 'Not available', 'Audit findings are included when present.'), metric('Email contact', lead.email ? (lead.mxValid ? 'Domain verified' : 'Captured') : 'Not captured', 'A verified mail domain does not guarantee delivery.'));
+        pane.append(manualEvidence);
+        const scan = btnWithIcon('refresh',scanCompleted ? 'Refresh website research' : 'Scan website', () => runJob('scan',async () => {
+          const found = await api('/api/enrich', emailEnrichmentPayload(lead));
+          if (!stillOwned()) return;
+          lead.scanned = true; delete lead.websiteScanError; applyEnrichmentToItem(lead, found); await saveAi();
+        }),'btn-soft');
+        scan.disabled = !lead.website || Boolean(flow.busy);
+        const actions = stepActions(null,'analyze','Continue to analysis'); actions.prepend(scan);
+        if (flow.busy) for (const btn of actions.querySelectorAll('button')) btn.disabled = true;
+        pane.append(actions,proofDetails());
+      } else if (flow.stage === 'analyze') {
+        heading.textContent = '2. Generate your analysis';
+        pane.append(heading,create('p', 'Choose the email style. Additional context is optional; use only evidence and offers you can stand behind.', 'small'));
+        const personaLine = create('div', '', 'ai-persona-summary');
+        personaLine.append(iconEl(activePersona.icon || 'sparkles',18),create('div',`Active persona: ${activePersona.title}`),create('span',activeModuleKeys.map(key=>PERSONA_TOOL_MODULES[key]?.shortLabel).filter(Boolean).join(' · '),'small'));
+        pane.append(personaLine);
+        const formatField = selectField('Outreach email style','aiPitchFormat',{short:'Short cold email — recommended',audit:'Detailed audit report'},flow.format);
+        formatField.lastChild.onchange = () => { flow.format = formatField.lastChild.value; };
+        pane.append(formatField);
+        const advanced = create('details', '', 'ai-workflow-details');
+        advanced.open = Boolean(lead.userSpottedIssues || lead.aiExtraContext);
+        const issuesField = field('Issues you personally noticed (optional)','userSpottedIssues',lead.userSpottedIssues || '',{type:'textarea',maxLength:2000,placeholder:'e.g. The contact button is difficult to find.'});
+        const extraField = field('Offer, proof or tone instructions (optional)','aiExtraContext',lead.aiExtraContext || '',{type:'textarea',maxLength:1500,placeholder:'e.g. Use a friendly tone and offer a short walkthrough.'});
+        issuesField.lastChild.onchange = () => { lead.userSpottedIssues = issuesField.lastChild.value.trim(); void saveAi(); };
+        extraField.lastChild.onchange = () => { lead.aiExtraContext = extraField.lastChild.value.trim(); void saveAi(); };
+        const presets = create('div', '', 'preset-pills');
+        for (const snippet of ['Use a concise, consultative tone','Offer a short walkthrough','Suggest a homepage mockup only if appropriate']) {
+          const chip = button(snippet, () => { const value = extraField.lastChild.value.trim(); extraField.lastChild.value = value ? `${value}\n${snippet}` : snippet; lead.aiExtraContext = extraField.lastChild.value.trim(); void saveAi(); }, 'btn-soft');
+          presets.append(chip);
         }
+        advanced.append(create('summary','Optional personalization'),issuesField,extraField,presets);
+        pane.append(advanced);
+        const generate = btnWithIcon('sparkles',hasDraft ? 'Generate new analysis' : 'Generate analysis & draft', () => {
+          lead.userSpottedIssues = issuesField.lastChild.value.trim(); lead.aiExtraContext = extraField.lastChild.value.trim(); flow.format = formatField.lastChild.value;
+          if (lead.aiExtraContext && !requireTier(3,'Custom AI Instructions & Prompt Refinement','Custom instructions are available on Gold (Pro) and above.')) return;
+          const payload = { ...lead }; delete payload.aiBrief; delete payload.solutionPack;
+          const previous = hasDraft ? { subject:lead.aiBrief.pitchSubject, body:lead.aiBrief.pitchBody } : null;
+          void runJob('generate',async () => {
+            const result = await api('/api/analyze',{lead:payload,userIssues:lead.userSpottedIssues,extraContext:lead.aiExtraContext,senderSettings:getPersonaSettingsPayload(),format:flow.format});
+            if (!stillOwned()) return;
+            if (!result?.pitchBody || !result?.pitchSubject) throw new Error('Analysis returned no usable email draft. Try again.');
+            if (result.enrichedData && result.enrichedData.websiteScanStatus !== 'unavailable') applyEnrichmentToItem(lead,result.enrichedData);
+            if (result.auditReport && !lead.auditReport) lead.auditReport=result.auditReport;
+            lead.aiBrief={...result,...(previous ? {previousDraft:previous}: {})};
+            flow.stage='draft'; await saveAi();
+          });
+        });
+        generate.disabled=Boolean(flow.busy);
+        if (flow.busy) for (const input of advanced.querySelectorAll('input,textarea,button')) input.disabled=true;
+        formatField.lastChild.disabled=Boolean(flow.busy);
+        if (hasDraft) pane.append(create('small','Generating a new analysis keeps the previous email draft available for undo.','small'));
+        const actions=stepActions('research',null); actions.append(generate); pane.append(actions);
+      } else if (flow.stage === 'draft') {
+        heading.textContent = '3. Edit your outreach draft';
+        pane.append(heading,create('p','Review the suggestions, edit the email directly, or ask AI to refine your current edited text. Nothing sends from this screen.','small'));
+        const cols=create('div','','ai-draft-grid');
+        const editor=create('div','','ai-workflow-block');
+        const editorHead=create('div','','ai-editor-head');
+        const count=create('small','','small');
+        editorHead.append(create('h4',lead.aiBrief.format === 'short' ? 'Short cold email' : 'Outreach email'),count);
+        const subj=field('Subject','aiPitchSubj',lead.aiBrief.pitchSubject,{maxLength:160});
+        const body=field('Email body','aiPitchBody',lead.aiBrief.pitchBody,{type:'textarea',maxLength:16000});
+        body.lastChild.classList.add('ai-email-editor');
+        const captureEdits=()=> {lead.aiBrief.pitchSubject=subj.lastChild.value.trim();lead.aiBrief.pitchBody=body.lastChild.value;count.textContent=`${body.lastChild.value.trim().split(/\s+/).filter(Boolean).length} words`;};
+        captureEdits();
+        subj.lastChild.oninput=captureEdits;body.lastChild.oninput=captureEdits;
+        subj.lastChild.onchange=()=>void saveAi();body.lastChild.onchange=()=>void saveAi();
+        subj.lastChild.disabled=body.lastChild.disabled=Boolean(flow.busy);
+        const refineField=field('Refine this email (optional)','quickRefine','',{placeholder:'e.g. Make this shorter and warmer.',maxLength:1500});
+        const refine=btnWithIcon('sparkles','Refine email',()=>{
+          captureEdits();const instruction=refineField.lastChild.value.trim();
+          if (!instruction) {refineField.lastChild.focus();return;}
+          if(!requireTier(3,'AI Draft Refinement','Refine the current email on Gold (Pro) and above.')) return;
+          const original={subject:lead.aiBrief.pitchSubject,body:lead.aiBrief.pitchBody};
+          void runJob('refine',async()=>{
+            const result=await api('/api/analyze',{action:'refine',draft:original,instruction,lead:{website:lead.website,signals:lead.signals,crawledPages:lead.crawledPages,searchRank:lead.searchRank,rating:lead.rating,openHours:lead.openHours,auditReport:lead.auditReport}});
+            if(!stillOwned())return;
+            if(!result?.pitchSubject || !result?.pitchBody)throw new Error('Refinement returned an incomplete draft. Your edits are unchanged.');
+            lead.aiBrief.previousDraft=original;lead.aiBrief.pitchSubject=result.pitchSubject;lead.aiBrief.pitchBody=result.pitchBody;lead.aiBrief.refinedAt=result.refinedAt;await saveAi();
+          });
+        },'btn-soft');
+        refine.disabled=Boolean(flow.busy);refineField.lastChild.disabled=Boolean(flow.busy);
+        const refineRow=create('div','','ai-refine-row');refineRow.append(refineField,refine);
+        const editorActs=create('div','','actions');
+        if(lead.aiBrief.previousDraft){const undo=button('Undo last draft change',async()=>{const previous=lead.aiBrief.previousDraft;lead.aiBrief.pitchSubject=previous.subject;lead.aiBrief.pitchBody=previous.body;delete lead.aiBrief.previousDraft;await saveAi();refreshVisible();},true);undo.disabled=Boolean(flow.busy);editorActs.append(undo);}
+        const saveButton=button('Save edits',async()=>{captureEdits(); await saveAi();},true);saveButton.disabled=Boolean(flow.busy);editorActs.append(saveButton,saveStatus);
+        editor.append(editorHead,subj,body,refineRow,editorActs);
+        const findings=create('div','','ai-workflow-block ai-findings'); findings.append(create('h4','Analysis & suggested opportunities'),create('p',lead.aiBrief.overview || 'No overview returned.','small'));
+        const gapList=create('ul','','ai-findings-list');for(const gap of lead.aiBrief.gaps || [])gapList.append(create('li',gap));findings.append(gapList);
+        if(lead.aiBrief.angle)findings.append(create('h4','Recommended strategy'),create('p',lead.aiBrief.angle,'small'));
+        if(evidence?.observed?.length){const observed=create('details','','ai-workflow-details');const list=create('ul','','ai-findings-list');for(const item of evidence.observed)list.append(create('li',`${item.label}: ${item.value} (${item.source})`));observed.append(create('summary','Recorded evidence'),list);findings.append(observed);}
+        if(evidence?.unknown?.length){const unknown=create('details','','ai-workflow-details');const list=create('ul','','ai-findings-list');for(const item of evidence.unknown)list.append(create('li',item));unknown.append(create('summary','Not checked or unverified'),list);findings.append(unknown);}
+        if(lead.aiBrief.userIssues?.length){const list=create('ul','','ai-findings-list');for(const issue of lead.aiBrief.userIssues)list.append(create('li',issue));findings.append(create('h4','Your reported observations'),list);}
+        cols.append(editor,findings);pane.append(cols);
+        const actions=stepActions('analyze','review','Review email',()=>{captureEdits();if(!lead.aiBrief.pitchSubject.trim()||!lead.aiBrief.pitchBody.trim()){report('Add a subject and email body first.',true);return;}void saveAi();go('review');});
+        if(flow.busy)for(const btn of actions.querySelectorAll('button'))btn.disabled=true;pane.append(actions);
+      } else if (flow.stage === 'review') {
+        heading.textContent='4. Review before sending';
+        pane.append(heading,create('p','Confirm the recipient and every claim. Attach proof only when it supports the message. The next step opens your existing email composer, where you can review again before sending.','small'));
+        const summary=create('div','','ai-workflow-block ai-review-summary');
+        summary.append(create('small','TO'),create('strong',lead.email || 'No email captured — add a verified recipient in the composer'),create('small','SUBJECT'),create('strong',lead.aiBrief.pitchSubject || 'No subject'),create('div',lead.aiBrief.pitchBody,'pitch-preview'));
+        pane.append(summary,proofDetails());
+        const follow=lead.aiBrief.followUpMessage;
+        if(follow){const details=create('details','','ai-workflow-details');details.append(create('summary','Optional follow-up email'),create('div',follow,'pitch-preview'),btnWithIcon('copy','Copy follow-up',async()=>{try{await navigator.clipboard.writeText(follow);report('Follow-up copied.');}catch{}},'btn-soft'));pane.append(details);}
+        const valid=Boolean(lead.aiBrief.pitchSubject?.trim()&&lead.aiBrief.pitchBody?.trim());
+        const composer=btnWithIcon('mail','Open email composer',()=>compose(lead,null,null,{subject:lead.aiBrief.pitchSubject,body:lead.aiBrief.pitchBody}));composer.disabled=!valid;
+        const bundle=btnWithIcon('fileText','Open composer with evidence',e=>launchComposeWithFullAiBundle(lead,e.currentTarget,{subject:lead.aiBrief.pitchSubject,body:lead.aiBrief.pitchBody}),'btn-soft');bundle.disabled=!valid;
+        const copy=btnWithIcon('copy','Copy draft',async()=>{try{await navigator.clipboard.writeText(`${lead.aiBrief.pitchSubject}\n\n${lead.aiBrief.pitchBody}`);report('Draft copied.');}catch{}},true);
+        const pack=btnWithIcon('folder','Build solution pack',()=>{lead.solutionPack=generateLeadSolutionPack(lead,settings,getUserTierLevel());dossierTab='solution';persist();},true);
+        const actions=stepActions('draft',null);actions.append(composer,bundle,copy,pack);pane.append(actions);
       }
-      aiHeader.append(aiTitleWrap, genBtn);
-      aiCard.append(aiHeader, issuesBox, renderResearchEvidenceSection(lead));
-
-      if (lead.aiBrief) {
-        const ovSec = create('div', '', 'ai-section');
-        ovSec.append(create('h3', 'Business Positioning & Overview'), create('p', lead.aiBrief.overview));
-        const gapsSec = create('div', '', 'ai-section');
-        gapsSec.append(create('h3', 'Issues Found & Growth Opportunities'));
-        const ul = create('ul');
-        for (const g of lead.aiBrief.gaps || []) ul.append(create('li', g));
-        gapsSec.append(ul);
-        const angSec = create('div', '', 'ai-section');
-        angSec.append(create('h3', 'Recommended Strategy'), create('p', lead.aiBrief.angle));
-
-        const pitchSec = create('div', '', 'ai-section stack');
-        const pitchHead = create('div', '', 'heading');
-        pitchHead.style.margin = '0';
-        const autoPill = create('span', '', 'pill');
-        autoPill.append(iconEl('check', 12), document.createTextNode('Editable · Auto-saves'));
-        pitchHead.append(create('h3', 'Editable AI Outreach Email'), autoPill);
-
-        const editSubj = field('Email Subject (Editable)', 'aiPitchSubj', lead.aiBrief.pitchSubject, { maxLength: 160 });
-        const editBody = field('Email Message Body (Editable — tweak any line before sending)', 'aiPitchBody', lead.aiBrief.pitchBody, { type: 'textarea', maxLength: 16000 });
-        editBody.lastChild.style.minHeight = '240px';
-        editBody.lastChild.style.lineHeight = '1.6';
-
-        const savePitchEdits = () => {
-          lead.aiBrief.pitchSubject = editSubj.lastChild.value.trim();
-          lead.aiBrief.pitchBody = editBody.lastChild.value;
-          if (currentUser?.id) {
-            notifyLocalLeadCacheFallback(writeLocalLeadCache(currentUser.id, leads));
-            syncWorkspaceToServer();
-          }
-          autoPill.replaceChildren(iconEl('check', 12), document.createTextNode('Saved edits'));
-        };
-        editSubj.lastChild.onchange = savePitchEdits;
-        editBody.lastChild.onchange = savePitchEdits;
-
-        // Inline AI Refinement Bar right below the editable email
-        const refineBar = create('div', '', 'inline-bar');
-        const refineInput = field(
-          'Want AI to add something else to this email?',
-          'quickRefine',
-          '',
-          { placeholder: 'Type extra info to add (e.g. Mention our 10% discount this week or add a PS about mobile speed)…' }
-        );
-        const refineBtn = btnWithIcon('sparkles', 'Add & Regenerate Email', async e => {
-          const extra = refineInput.lastChild.value.trim();
-          if (extra) {
-            const existing = extraField.lastChild.value.trim();
-            extraField.lastChild.value = existing ? `${existing}\n${extra}` : extra;
-          }
-          await runAiAnalysis(e.currentTarget);
-        }, 'btn-soft');
-        refineBar.append(refineInput, refineBtn);
-
-        const pitchActions = create('div', '', 'dossier-action-grid');
-        pitchActions.append(
-          btnWithIcon('mail', 'Send Email + Attach Docs, Pictures & Links', e => {
-            savePitchEdits();
-            launchComposeWithFullAiBundle(lead, e.currentTarget, {
-              subject: lead.aiBrief.pitchSubject,
-              body: lead.aiBrief.pitchBody
-            });
-          }),
-          btnWithIcon('send', 'Send Plain Email Only', () => {
-            savePitchEdits();
-            compose(lead, null, null, { subject: lead.aiBrief.pitchSubject, body: lead.aiBrief.pitchBody });
-          }, 'btn-soft'),
-          btnWithIcon('copy', 'Copy Edited Email', async () => {
-            savePitchEdits();
-            try {
-              await navigator.clipboard.writeText(`${lead.aiBrief.pitchSubject}\n\n${lead.aiBrief.pitchBody}`);
-              report('Copied edited AI email to clipboard.');
-            } catch {}
-          }, 'btn-soft'),
-          btnWithIcon('folder', 'Build 4-Phase Solution Pack', () => {
-            lead.solutionPack = generateLeadSolutionPack(lead, settings, getUserTierLevel());
-            dossierTab = 'solution';
-            persist();
-          }, 'btn-soft'),
-          btnWithIcon('refresh', 'Regenerate', e => runAiAnalysis(e.currentTarget), true)
-        );
-
-        pitchSec.append(pitchHead, editSubj, editBody, refineBar, pitchActions);
-        aiCard.append(ovSec, gapsSec, angSec, pitchSec);
-        if (lead.aiBrief.followUpMessage) {
-          const fuSec = create('div', '', 'ai-section stack');
-          const fuHead = create('div', '', 'heading');
-          fuHead.style.margin = '0';
-          fuHead.append(
-            create('h3', '3-Day Follow-Up Nudge'),
-            btnWithIcon('copy', 'Copy Follow-Up', async () => {
-              try {
-                await navigator.clipboard.writeText(lead.aiBrief.followUpMessage);
-                report('Copied 3-day follow-up message to clipboard.');
-              } catch {}
-            }, 'btn-soft', 13)
-          );
-          fuSec.append(fuHead, create('div', lead.aiBrief.followUpMessage, 'pitch-preview'));
-          aiCard.append(fuSec);
-        }
-      } else {
-        aiCard.append(empty('sparkles', 'Ready to analyze ' + lead.name, 'Optionally list any issues you spotted or extra instructions above, then click "Generate AI Lead Brief & Email".'));
-      }
-      tabBody.append(aiCard);
+      aiCard.append(top,steps,notice,pane);tabBody.append(aiCard);
     } else if (dossierTab === 'timeline') {
       // Auto-hydrate any uncached Gmail threads for this lead so replies appear in the timeline
       const uncachedConvs = account.mailbox
@@ -11656,12 +11674,14 @@ function renderBusinessPage() {
     }, '', 14)
   );
 
-  const nodes = [mobDossierBar, navBar, headerGrid, dossierDomainTrail, personaBar].filter(Boolean);
+  const nodes = [navBar, headerGrid, dossierDomainTrail, personaBar].filter(Boolean);
   const originBanner = renderChannelOriginBanner(lead);
   if (originBanner) nodes.push(originBanner);
   if (quickContactStrip.childNodes.length) nodes.push(quickContactStrip);
-  nodes.push(tabsShell, contentWrap, mobDossierCta);
-  container.replaceChildren(...nodes);
+  nodes.push(contentWrap);
+  dossierMain.append(...nodes);
+  dossierWorkspace.append(dossierRail, dossierMain);
+  container.replaceChildren(mobDossierBar, dossierWorkspace, mobDossierCta);
 }
 
 /* ---------------- EMAIL BROADCAST (Figma Email Broadcast) ---------------- */
@@ -14713,6 +14733,7 @@ async function enrichMissingEmails() {
   renderLeads();
   let foundCount = 0;
   let pythonFailures = 0;
+  let scanFailures = 0;
   let processed = 0;
   let cursor = 0;
   const concurrency = Math.min(4, targets.length);
@@ -14723,14 +14744,17 @@ async function enrichMissingEmails() {
         const lead = targets[cursor++];
         if (!lead) break;
         try {
-        const res = await api('/api/enrich', emailEnrichmentPayload(lead));
+          const res = await api('/api/enrich', emailEnrichmentPayload(lead));
+          delete lead.websiteScanError;
+          lead.scanned = true;
           applyEnrichmentToItem(lead, res);
           if (res.email) foundCount++;
           if (res.emailResearchError) pythonFailures++;
-        } catch {
-          pythonFailures++;
+        } catch (error) {
+          lead.scanned = false;
+          lead.websiteScanError = error.message;
+          scanFailures++;
         }
-        lead.scanned = true;
         processed++;
         if (enrichBtn) {
           enrichBtn.textContent = `Combing ${processed}/${targets.length} (${foundCount} found)…`;
@@ -14743,10 +14767,12 @@ async function enrichMissingEmails() {
     try {
       await persist({ syncWorkspace: false });
       await persistLeadEnrichment(targets);
-      const summary = foundCount
-        ? `Found emails for ${foundCount} of ${targets.length} business(es) and saved them.`
-        : `Scanned ${targets.length} website(s); no new public emails found. Results saved.`;
-      report(pythonFailures ? `${summary} Python research failed for ${pythonFailures} business(es); check the worker and API key.` : summary, pythonFailures > 0);
+      const summary = [
+        `Scanned ${targets.length - scanFailures} of ${targets.length} websites and found ${foundCount} email addresses.`,
+        scanFailures ? `${scanFailures} scans failed and can be retried.` : '',
+        pythonFailures ? `Python contact research could not finish for ${pythonFailures} businesses.` : ''
+      ].filter(Boolean).join(' ');
+      report(summary, scanFailures > 0 || pythonFailures > 0);
     } catch (error) {
       report(`Enrichment finished, but saved leads could not sync to Supabase: ${error.message}. Results remain in this browser.`, true);
     }
@@ -15737,6 +15763,7 @@ $('#search').onsubmit = async event => {
         }),
         signal: searchController.signal
       });
+      if (generation !== searchGeneration) break;
       if (!response.ok) {
         const errData = await response.json().catch(() => ({}));
         throw new Error(errData.error || 'Search failed.');
@@ -15824,6 +15851,10 @@ $('#search').onsubmit = async event => {
 
       while (generation === searchGeneration) {
         const { value, done } = await reader.read();
+        if (generation !== searchGeneration) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
         if (done) {
           if (buffer.trim()) processNdjsonLine(buffer);
           break;
@@ -15878,7 +15909,7 @@ $('#search').onsubmit = async event => {
       report(`Saved ${results.length} business${results.length === 1 ? '' : 'es'} into folder "${activeSearchFolder}" in Saved Leads.`);
     }
   } catch (error) {
-    if (error.name !== 'AbortError') {
+    if (generation === searchGeneration && error.name !== 'AbortError') {
       if (/limit|quota/i.test(error.message)) {
         pushNotification({
           icon: 'barChart',
@@ -16970,6 +17001,7 @@ function applyUserSession(user, serverLeads = [], serverSettings = {}, serverMai
     location.replace('/admin');
     return;
   }
+  if (currentUser?.id !== user.id) cancelSearchWork();
   setWorkspaceSyncBaseline(user.id, serverLeads);
   currentUser = user;
   account.user = user;
@@ -17060,6 +17092,7 @@ function applyUserSession(user, serverLeads = [], serverSettings = {}, serverMai
 }
 
 function showAuthScreen() {
+  cancelSearchWork();
   stopAgentBackgroundWorker();
   clearGmailToken();
   if (account) account.mailbox = null;
