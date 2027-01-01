@@ -3552,7 +3552,8 @@ test('aiRouting defaults to zero-credit local embeddings + Gemini chat, honors o
   assert.ok(adminJs.includes('Copy Render Checklist'));
   assert.ok(adminJs.includes('Per-User AI Usage & Cost Tracking'));
   assert.ok(adminJs.includes('Resolve Warning Noise'));
-  assert.ok(adminJs.includes('Send Daily Health Digest'));
+  assert.ok(adminJs.includes('Open Notifications'));
+  assert.ok(adminJs.includes('Test Daily Summary'));
 
   assert.ok(appJs.includes('Local AI · 0 Credits'));
   assert.ok(appJs.includes('Strong match'));

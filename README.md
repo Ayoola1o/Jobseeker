@@ -141,6 +141,10 @@ worker drains multiple independent tasks within each invocation, uses shorter re
 and limits per-invocation work to the available serverless time budget. A provider circuit breaker
 pauses further cron work for three minutes after repeated Gemini quota or overload errors.
 
+### Admin notifications
+
+Open **Admin → Notifications** to configure destinations, send labeled provider tests, or review recent deliveries. On Vercel, `/api/cron/notifications` checks Telegram digests and Slack activity every minute and sends only batches due under the channel settings. Set `CRON_SECRET` and the provider credentials on the deployment, and apply `20261231140000_notification_scheduler.sql` to enable the shared scheduler lease. The bundled one-minute schedule requires Vercel Pro or Enterprise. On Hobby, remove that cron entry and use the external scheduler described above to call the same protected route once per minute.
+
 The recurring scheduler remains required. For automatic continuation between scheduler ticks, set
 `QSTASH_TOKEN`, `AGENT_WORKER_URL` (the public app origin), and `CRON_SECRET`; the worker will enqueue
 a follow-up tick when its time budget is nearly exhausted. Without QStash, the next configured

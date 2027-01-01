@@ -1,4 +1,5 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { DEFAULT_SLACK_CONFIG, normalizeSlackConfig } from './slack-alerts.mjs';
 
 export const LOG_WINDOWS = Object.freeze(['7d', 'weekly', 'monthly', 'yearly']);
 
@@ -57,6 +58,7 @@ export const DEFAULT_TELEGRAM_CONFIG = Object.freeze({
   webhookSecret: '',
   webhookUrlOverride: '',
   errorAlertsEnabled: true,
+  apiAlertsEnabled: true,
   immediateThreatsEnabled: true,
   threatCooldownSec: 60,
   errorDigestInterval: '30m',
@@ -104,7 +106,8 @@ export function createDefaultOpsState() {
       unusualUsage: { ...DEFAULT_UNUSUAL_USAGE, allowlist: [] },
       autoRestart: { ...DEFAULT_AUTO_RESTART },
       aiRouting: { ...DEFAULT_AI_ROUTING },
-      telegram: { ...DEFAULT_TELEGRAM_CONFIG, extraChatIds: [] }
+      telegram: { ...DEFAULT_TELEGRAM_CONFIG, extraChatIds: [] },
+      slack: { ...DEFAULT_SLACK_CONFIG }
     },
     weeklyRollups: {},
     monthlyRollups: {},
@@ -214,6 +217,7 @@ export function normalizeOpsState(adminState) {
     webhookSecret: String(tg.webhookSecret || '').trim().slice(0, 128),
     webhookUrlOverride: String(tg.webhookUrlOverride || '').trim().slice(0, 300),
     errorAlertsEnabled: tg.errorAlertsEnabled !== false,
+    apiAlertsEnabled: tg.apiAlertsEnabled !== false,
     immediateThreatsEnabled: tg.immediateThreatsEnabled !== false,
     threatCooldownSec: clampNum(tg.threatCooldownSec, DEFAULT_TELEGRAM_CONFIG.threatCooldownSec, 15, 600),
     errorDigestInterval: TELEGRAM_ERROR_DIGEST_INTERVALS.includes(tg.errorDigestInterval)
@@ -242,6 +246,8 @@ export function normalizeOpsState(adminState) {
     lastDeliveryAt: tg.lastDeliveryAt || null,
     lastDeliveryError: String(tg.lastDeliveryError || '').slice(0, 240)
   };
+
+  cfg.slack = normalizeSlackConfig(cfg.slack);
 
   if (!adminState.weeklyRollups || typeof adminState.weeklyRollups !== 'object') adminState.weeklyRollups = {};
   if (!adminState.monthlyRollups || typeof adminState.monthlyRollups !== 'object') adminState.monthlyRollups = {};

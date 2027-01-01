@@ -80,6 +80,7 @@ import {
 import { resolveSenderIdentity, applySenderIdentityToText, applySenderIdentityToDraft } from './public/sender-identity.mjs';
 import { normalizeCustomTags, DEFAULT_STARTER_TAGS } from './public/tags.mjs';
 import { readFile, writeFile } from 'node:fs/promises';
+import { safeTelegramDigestItems, recordNotificationDelivery, notificationDeliveryHistory, publicSlackConfig, claimSlackAlert, normalizeSlackSeverity, recordSlackActivity, claimSlackActivity, acknowledgeSlackActivity, buildSlackActivityPayload, buildSlackErrorPayload, buildSlackOutagePayload, buildSlackTestPayload, sendSlackWebhook, withSlackAlertScope, trackSlackAlert, flushSlackAlerts } from './slack-alerts.mjs';
 import { lookup, resolveMx, resolveCname } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -103,6 +104,7 @@ import {
   formatTelegramSignupAlert,
   formatTelegramOutageAlert,
   formatTelegramAnomalyAlert,
+  evaluateAndRecordAnomaly,
   formatTelegramSummaryAlert,
   formatTelegramReport,
   sendTelegramMessage,
@@ -930,6 +932,14 @@ export function trackApiUsage({
     };
     s.apiUsageLogs.unshift(entry);
     if (s.apiUsageLogs.length > 1500) s.apiUsageLogs.length = 1500;
+    if (derivedSeverity !== 'info') {
+      const alertEvent = {
+        ...entry, source: 'api', route: entry.endpoint, severity: normalizeSlackSeverity(derivedSeverity),
+        dedupeKey: ['api', safeService, entry.endpoint, safeStatus, derivedSeverity].join('|')
+      };
+      trackSlackAlert(notifySlackOnError(alertEvent));
+      trackSlackAlert(notifyTelegramOnError(alertEvent));
+    }
     addToMetricRollups(s, 'apiCalls', 1);
     if (safeStatus >= 400 || safeStatus === 0) addToMetricRollups(s, 'apiErrors', 1);
     if (safeService === 'gemini' || safeService === 'ai') {
@@ -1922,9 +1932,15 @@ async function consumeQuota(userId, kind, refundDate = null, requested = 1) {
     };
     changes[field] = Math.max(0, used + (refundDate ? -1 : granted));
     const result = kind === 'result' ? granted : quota.usageDate;
+    const recordUsage = () => {
+      if (!refundDate && ['result', 'search'].includes(kind)) {
+        queueSlackActivity(kind === 'result' ? 'results' : 'searches', granted);
+      }
+    };
     if (!supabaseConfigured) {
       Object.assign(record, changes);
       await saveStore(userId);
+      recordUsage();
       return result;
     }
     const match = new URLSearchParams({
@@ -1939,7 +1955,7 @@ async function consumeQuota(userId, kind, refundDate = null, requested = 1) {
       signal: AbortSignal.timeout(6000)
     }).catch(() => fail(503, 'Usage is temporarily unavailable.'));
     if (!response.ok) fail(503, 'Usage is temporarily unavailable.');
-    if ((await response.json()).length) return result;
+    if ((await response.json()).length) { recordUsage(); return result; }
   }
   fail(503, 'Usage changed during the request. Try again.');
 }
@@ -2162,7 +2178,7 @@ function saveStore(userId = 'default', leadChanges = null) {
   return writeQueue;
 }
 
-async function loadAdminState() {
+async function loadAdminState({ strict = false } = {}) {
   const state = getAdminState();
   if (!supabaseConfigured) return state;
   try {
@@ -2170,6 +2186,7 @@ async function loadAdminState() {
       headers: supabaseHeaders(),
       signal: AbortSignal.timeout(6000)
     });
+    if (!res.ok && strict) throw new Error('Billing history unavailable');
     if (res.ok) {
       const rows = await res.json();
       if (Array.isArray(rows) && rows[0]?.settings && typeof rows[0].settings === 'object' && Object.keys(rows[0].settings).length) {
@@ -2177,7 +2194,7 @@ async function loadAdminState() {
         return getAdminState();
       }
     }
-  } catch {}
+  } catch (error) { if (strict) throw error; }
   return state;
 }
 
@@ -2223,7 +2240,13 @@ async function saveAdminState(immediate = true) {
   }
 }
 
+let slackActivityDirty = false;
+function queueSlackActivity(kind, amount) {
+  if (recordSlackActivity(getAdminState(), kind, amount)) slackActivityDirty = true;
+}
+
 function recordPlatformTelemetry(kind, amount = 1, extra = {}) {
+  if (['signups', 'emails', 'audits', 'aiBriefs'].includes(kind)) queueSlackActivity(kind, amount);
   const s = getAdminState();
   const day = todayUsageDate();
   if (!s.dailyStats[day]) {
@@ -2333,8 +2356,9 @@ export function logAppError({
     const safeSource = ALLOWED_ERROR_SOURCES.has(String(source || '').toLowerCase())
       ? String(source).toLowerCase()
       : 'server';
-    const safeSeverity = ALLOWED_ERROR_SEVERITIES.has(String(severity || '').toLowerCase())
-      ? String(severity).toLowerCase()
+    const severityName = normalizeSlackSeverity(severity);
+    const safeSeverity = ALLOWED_ERROR_SEVERITIES.has(severityName)
+      ? severityName
       : 'error';
     const safeRoute = redactSensitiveErrorText(route, 180);
     const safePage = redactSensitiveErrorText(page, 180);
@@ -2357,8 +2381,12 @@ export function logAppError({
     if (existing) {
       existing.count = Math.min(9999, (Number(existing.count) || 1) + 1);
       existing.lastSeenAt = nowIso;
+      const order = { warn: 1, error: 2, critical: 3 };
+      if (order[safeSeverity] > (order[existing.severity] || 0)) existing.severity = safeSeverity;
       if (safeStack && !existing.stack) existing.stack = safeStack;
       if (safeUserEmail && !existing.userEmail) existing.userEmail = safeUserEmail;
+      trackSlackAlert(notifySlackOnError(existing));
+      trackSlackAlert(notifyTelegramOnError(existing));
       saveAdminState(false).catch(() => {});
       return existing;
     }
@@ -2401,7 +2429,8 @@ export function logAppError({
         message: safeMessage
       });
     }
-    notifyTelegramOnError(entry).catch(() => {});
+    trackSlackAlert(notifyTelegramOnError(entry));
+    trackSlackAlert(notifySlackOnError(entry));
     saveAdminState(false).catch(() => {});
     return entry;
   } catch {
@@ -2976,6 +3005,7 @@ async function checkPythonWorkerStatus({ force = false, logProbe = false } = {})
     }
     if (prevStatus && prevStatus !== 'outage') {
       notifyTelegramOnOutage({ service: 'Python Research Worker', status: 'outage', detail: out.detail, latencyMs, checkedAt }).catch(() => {});
+      trackSlackAlert(notifySlackOnOutage({ service: 'Python Research Worker', status: 'outage' }));
     }
     healthProbeCache.python = { value: out, at: Date.now() };
     return out;
@@ -3295,6 +3325,7 @@ async function checkHuggingFaceHealth({ force = false, logProbe = false } = {}) 
 
   if (out.status === 'outage' && prevStatus && prevStatus !== 'outage') {
     notifyTelegramOnOutage({ service: 'Hugging Face AI Worker', status: out.status, detail: out.detail, latencyMs: out.latencyMs, checkedAt: out.checkedAt }).catch(() => {});
+    trackSlackAlert(notifySlackOnOutage({ service: 'Hugging Face AI Worker', status: out.status }));
   }
 
   healthProbeCache.huggingface = { value: out, at: Date.now() };
@@ -3390,7 +3421,57 @@ async function checkLocalEmbeddingsHealth({ force = false, logProbe = false } = 
   return probed;
 }
 
-async function dispatchTelegramToAdmins(text = '', { kind = 'manual' } = {}) {
+async function dispatchSlackAlert(payload, metadata = {}) {
+  const s = getAdminState();
+  const result = await sendSlackWebhook({ webhookUrl: process.env.SLACK_WEBHOOK_URL, payload });
+  const cfg = s.opsConfig.slack;
+  cfg.lastDeliveryOk = result.ok;
+  cfg.lastDeliveryAt = new Date().toISOString();
+  cfg.lastDeliveryError = result.error || '';
+  recordNotificationDelivery(s, { channel: 'slack-errors', kind: 'error', ...metadata, result });
+  // Persist delivery/cooldown state before the serverless invocation can end.
+  await saveAdminState(true).catch(() => {});
+  return result;
+}
+async function dispatchSlackActivity(payload, metadata = {}) {
+  const s = getAdminState();
+  const result = await sendSlackWebhook({ webhookUrl: process.env.SLACK_ACTIVITY_WEBHOOK_URL, payload, envName: 'SLACK_ACTIVITY_WEBHOOK_URL' });
+  const cfg = s.opsConfig.slack;
+  cfg.activityLastDeliveryOk = result.ok;
+  cfg.activityLastDeliveryAt = new Date().toISOString();
+  cfg.activityLastDeliveryError = result.error || '';
+  recordNotificationDelivery(s, { channel: 'slack-activity', kind: 'activity', ...metadata, result });
+  return result;
+}
+async function flushSlackActivity({ scheduled = false } = {}) {
+  const s = getAdminState();
+  const snapshot = !isServerless || scheduled ? claimSlackActivity(s) : null;
+  if (!snapshot && !slackActivityDirty) return;
+  let delivery;
+  if (snapshot) {
+    delivery = await dispatchSlackActivity(buildSlackActivityPayload(snapshot));
+    if (delivery.ok) acknowledgeSlackActivity(s, snapshot);
+  }
+  slackActivityDirty = false;
+  try { await saveAdminState(true); } catch (error) {
+    slackActivityDirty = true;
+    if (scheduled) throw error;
+  }
+  return delivery && { ok: delivery.ok };
+}
+async function notifySlackOnError(event) {
+  const s = getAdminState();
+  const threat = classifyTelegramErrorThreat(event);
+  if (!claimSlackAlert(s, { event, threat })) return { skipped: true };
+  return dispatchSlackAlert(buildSlackErrorPayload(event, threat), { severity: event.severity, category: threat.category });
+}
+async function notifySlackOnOutage(event) {
+  const s = getAdminState();
+  if (!claimSlackAlert(s, { kind: 'outage', event })) return { skipped: true };
+  return dispatchSlackAlert(buildSlackOutagePayload(event), { kind: 'outage', severity: 'critical' });
+}
+
+async function dispatchTelegramToAdmins(text = '', { kind = 'manual', severity, category, test = false } = {}) {
   const s = getAdminState();
   const rt = resolveTelegramRuntimeConfig(s);
   if (!rt.ready) {
@@ -3408,24 +3489,25 @@ async function dispatchTelegramToAdmins(text = '', { kind = 'manual' } = {}) {
   s.opsConfig.telegram.lastDeliveryAt = nowIso;
   s.opsConfig.telegram.lastDeliveryError = anyOk ? '' : firstErr;
   if (anyOk) {
-    if (kind === 'error') s.opsConfig.telegram.lastErrorSentAt = nowIso;
-    if (kind === 'error_digest') s.opsConfig.telegram.lastErrorDigestSentAt = nowIso;
-    if (kind === 'threat') s.opsConfig.telegram.lastThreatSentAt = nowIso;
-    if (kind === 'payment') s.opsConfig.telegram.lastPaymentSentAt = nowIso;
-    if (kind === 'signup') s.opsConfig.telegram.lastSignupSentAt = nowIso;
-    if (kind === 'outage') s.opsConfig.telegram.lastOutageSentAt = nowIso;
-    if (kind === 'anomaly') s.opsConfig.telegram.lastAnomalySentAt = nowIso;
-    if (kind === 'summary') s.opsConfig.telegram.lastSummarySentAt = nowIso;
-    if (kind === 'report') s.opsConfig.telegram.lastReportSentAt = nowIso;
+    if (!test && kind === 'error') s.opsConfig.telegram.lastErrorSentAt = nowIso;
+    if (!test && kind === 'error_digest') s.opsConfig.telegram.lastErrorDigestSentAt = nowIso;
+    if (!test && kind === 'threat') s.opsConfig.telegram.lastThreatSentAt = nowIso;
+    if (!test && kind === 'payment') s.opsConfig.telegram.lastPaymentSentAt = nowIso;
+    if (!test && kind === 'signup') s.opsConfig.telegram.lastSignupSentAt = nowIso;
+    if (!test && kind === 'outage') s.opsConfig.telegram.lastOutageSentAt = nowIso;
+    if (!test && kind === 'anomaly') s.opsConfig.telegram.lastAnomalySentAt = nowIso;
+    if (!test && kind === 'summary') s.opsConfig.telegram.lastSummarySentAt = nowIso;
+    if (!test && kind === 'report') s.opsConfig.telegram.lastReportSentAt = nowIso;
   }
-  saveAdminState(false).catch(() => {});
+  recordNotificationDelivery(s, { channel: 'telegram', kind, severity, category, test, result: { ok: anyOk && results.every(r => r.ok) } });
+  if (!['error_digest', 'summary', 'report', 'anomaly'].includes(kind) || test) await saveAdminState(true).catch(() => {});
   return { ok: anyOk, results, error: anyOk ? '' : firstErr };
 }
 
 async function notifyTelegramOnError(ev = {}) {
   const s = getAdminState();
   const rt = resolveTelegramRuntimeConfig(s);
-  if (!rt.enabled || !rt.ready || !rt.errorAlertsEnabled) return { skipped: true };
+  if (!rt.enabled || !rt.ready || !rt.errorAlertsEnabled || (ev.source === 'api' && !rt.apiAlertsEnabled)) return { skipped: true };
   const threat = classifyTelegramErrorThreat(ev);
   const sevOrder = { info: 0, warn: 1, warning: 1, error: 2, critical: 3 };
   const evSev = sevOrder[String(ev.severity || 'error').toLowerCase()] ?? 2;
@@ -3448,7 +3530,7 @@ async function notifyTelegramOnError(ev = {}) {
     if (keys.length > 100) {
       for (const oldKey of keys.slice(0, keys.length - 100)) delete s.opsMeta.threatLastSentByKey[oldKey];
     }
-    return dispatchTelegramToAdmins(formatTelegramErrorAlert({ ...ev, threat }), { kind: 'threat' });
+    return dispatchTelegramToAdmins(buildSlackErrorPayload(ev, threat).text, { kind: 'threat', severity: ev.severity, category: threat.category });
   }
 
   if (evSev < minSev) return { skipped: true };
@@ -3459,7 +3541,7 @@ async function notifyTelegramOnError(ev = {}) {
     if (lastMs && (Date.now() - lastMs) < (Number(rt.errorCooldownSec) || 60) * 1000) {
       return { skipped: true, reason: 'cooldown' };
     }
-    return dispatchTelegramToAdmins(formatTelegramErrorAlert({ ...ev, threat }), { kind: 'error' });
+    return dispatchTelegramToAdmins(buildSlackErrorPayload(ev, threat).text, { kind: 'error', severity: ev.severity, category: threat.category });
   }
 
   // Batched digest mode: deduplicate & buffer until errorDigestInterval elapses
@@ -3486,7 +3568,7 @@ async function notifyTelegramOnError(ev = {}) {
       s.opsMeta.pendingTelegramErrors.shift();
     }
   }
-  saveAdminState(false).catch(() => {});
+  await saveAdminState(true);
   return { queued: true, tier: 'routine', category: threat.category, pendingCount: s.opsMeta.pendingTelegramErrors.length };
 }
 
@@ -3502,6 +3584,33 @@ async function notifyTelegramOnSignup(user = {}) {
   const rt = resolveTelegramRuntimeConfig(s);
   if (!rt.enabled || !rt.ready || !rt.signupAlertsEnabled) return { skipped: true };
   return dispatchTelegramToAdmins(formatTelegramSignupAlert(user), { kind: 'signup' });
+}
+
+const anomalyActivity = new Map();
+const anomalyApiCategories = new Map([
+  ['/api/search/run', 'search'], ['/api/search/background', 'search'],
+  ['/api/enrich', 'ai'], ['/api/analyze', 'ai'], ['/api/research/jobs', 'ai']
+]);
+
+function checkNotificationAnomaly(activity) {
+  const state = getAdminState();
+  if (anomalyActivity.size >= 5000 && !anomalyActivity.has(activity.actorKey)) {
+    anomalyActivity.delete(anomalyActivity.keys().next().value);
+  }
+  const result = evaluateAndRecordAnomaly(state, anomalyActivity, activity);
+  if (result.newIncident) {
+    const incident = result.newIncident;
+    trackSlackAlert((async () => {
+      await saveAdminState(true);
+      const config = resolveTelegramRuntimeConfig(state);
+      if (!config.enabled || !config.ready || !config.anomalyAlertsEnabled) return;
+      await dispatchTelegramToAdmins(formatTelegramAnomalyAlert({
+        category: incident.category, reason: incident.reason, route: incident.route, time: incident.time
+      }), { kind: 'anomaly', severity: 'warn' });
+      await saveAdminState(true);
+    })());
+  }
+  return result;
 }
 
 async function notifyTelegramOnOutage(info = {}) {
@@ -3553,17 +3662,16 @@ async function checkScheduledTelegramDigests(nowMs = Date.now()) {
     if (errorDigestDue) {
       const snapshot = pendingErrors.map(item => ({ ...item }));
       const res = await dispatchTelegramToAdmins(
-        formatTelegramErrorDigest(snapshot, rt.errorDigestInterval || '30m'),
+        formatTelegramErrorDigest(safeTelegramDigestItems(snapshot), rt.errorDigestInterval || '30m'),
         { kind: 'error_digest' }
       );
       if (res.ok) {
         removeFlushedPendingTelegramErrors(s, snapshot);
-        saveAdminState(false).catch(() => {});
       }
       sent.push({ kind: 'error_digest', ok: res.ok, count: snapshot.length });
     }
     if (summaryDue || reportDue) {
-      const overview = await computeAdminOverview();
+      const overview = await computeAdminOverview({ reloadState: false });
       if (summaryDue) {
         const label = rt.summaryInterval === 'hourly'
           ? 'Hourly Ops Summary'
@@ -3583,6 +3691,43 @@ async function checkScheduledTelegramDigests(nowMs = Date.now()) {
   } finally {
     telegramDigestTickRunning = false;
   }
+}
+
+let notificationTickRunning = false;
+async function runScheduledNotifications() {
+  if (notificationTickRunning) return { skipped: true };
+  notificationTickRunning = true;
+  try {
+    if (supabaseConfigured && isServerless) {
+      // The lease lasts longer than the Vercel function timeout and recovers automatically.
+      const [lease] = await discoveryRows('notification_scheduler', {
+        id: 'eq.global', lease_until: 'lt.' + new Date().toISOString()
+      }, 'PATCH', { lease_until: new Date(Date.now() + 70_000).toISOString() });
+      if (!lease) return { skipped: true };
+      try {
+        return await deliverScheduledNotifications();
+      } finally {
+        await discoveryRows('notification_scheduler', {
+          id: 'eq.global', lease_until: 'eq.' + lease.lease_until
+        }, 'PATCH', { lease_until: new Date().toISOString() }).catch(() => {});
+      }
+    }
+    return await deliverScheduledNotifications();
+  } finally {
+    notificationTickRunning = false;
+  }
+}
+
+async function deliverScheduledNotifications() {
+  await loadAdminState({ strict: true });
+  const [slack, telegram] = await Promise.allSettled([
+    flushSlackActivity({ scheduled: true }), checkScheduledTelegramDigests()
+  ]);
+  const ok = slack.status === 'fulfilled' && slack.value?.ok !== false &&
+    telegram.status === 'fulfilled' && !telegram.value?.sent?.some(item => !item.ok);
+  getAdminState().opsMeta.notificationSchedule = { time: new Date().toISOString(), ok };
+  await saveAdminState(true);
+  return { ok, slack: slack.value || null, telegram: telegram.value?.sent || [] };
 }
 
 async function runSelfHealingCycle({ reason = 'manual_probe', forceResetCircuit = false } = {}) {
@@ -3789,14 +3934,15 @@ async function buildLiveSystemStatus({ runProbes = false, windowKey = '7d' } = {
       uptimeSeconds
     },
     telegram: tgPublic,
+    slack: publicSlackConfig(s.opsConfig.slack),
     timeframe: tf,
     incidents: (s.statusIncidents || []).slice(0, 40)
   };
 }
 
-export async function computeAdminOverview() {
+export async function computeAdminOverview({ reloadState = true } = {}) {
   const dbStart = Date.now();
-  await loadAdminState();
+  if (reloadState) await loadAdminState();
   const s = getAdminState();
   const catalog = getEffectiveTierCatalog();
   const today = todayUsageDate();
@@ -4122,9 +4268,12 @@ export async function computeAdminOverview() {
     perUserAiUsage: buildPerUserAiUsage(s),
     opsConfig: {
       ...s.opsConfig,
-      telegram: sanitizeTelegramPublicConfig(s)
+      telegram: sanitizeTelegramPublicConfig(s),
+      slack: publicSlackConfig(s.opsConfig.slack)
     },
     opsMeta: s.opsMeta,
+    notificationDeliveries: notificationDeliveryHistory(s),
+    notificationSchedule: s.opsMeta.notificationSchedule || null,
     aiSpending,
     unusualUsageEvents: (s.unusualUsageEvents || []).slice(0, 50),
     activeThrottles: s.activeThrottles || {},
@@ -10224,8 +10373,11 @@ async function runDiscoverySchedule(schedule, deadline = Date.now() + CRON_SAFE_
     if (candidates.length) {
       const granted = await consumeQuota(schedule.user_id, 'result', null, candidates.length);
       if (!granted) status = 'quota';
-      else await discoveryRows('matches', { on_conflict: 'user_id,fingerprint' }, 'POST', candidates.slice(0, granted),
-        'resolution=ignore-duplicates,return=minimal');
+      else {
+        const saved = await discoveryRows('matches', { on_conflict: 'user_id,fingerprint' }, 'POST', candidates.slice(0, granted),
+          'resolution=ignore-duplicates,return=representation');
+        if (Array.isArray(saved)) queueSlackActivity('discoveryMatches', saved.length);
+      }
     }
   } catch (error) {
     if (charged && !completedSearch) await consumeQuota(schedule.user_id, 'search', charged).catch(() => {});
@@ -12667,6 +12819,12 @@ function hydrateSession(session, rawAuthCookie, rawUserCookie) {
 }
 
 export async function handleRequest(req, res) {
+  return withSlackAlertScope(async () => {
+    try { return await handleRequestInternal(req, res); } finally { await flushSlackActivity().catch(() => {}); }
+  });
+}
+
+async function handleRequestInternal(req, res) {
   const devSourceMapOrigin = !isServerless && process.env.NODE_ENV !== 'production'
     ? ' https://www.gstatic.com'
     : '';
@@ -12677,7 +12835,7 @@ export async function handleRequest(req, res) {
   const buildCspHeader = (includeNonce = false) =>
     `default-src 'self'; script-src 'self'${includeNonce ? ` 'nonce-${cspScriptNonce}'` : ''} https://www.gstatic.com https://apis.google.com; worker-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://apis.google.com https://*.firebaseapp.com https://*.firebaseio.com${devSourceMapOrigin}; frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; base-uri 'none'; form-action 'self'`;
   res.setHeader('Content-Security-Policy', buildCspHeader(false));
-  const json = (value, status = 200) => { res.writeHead(status, jsonHeaders); res.end(JSON.stringify(value)); };
+  const json = async (value, status = 200) => { await flushSlackActivity().catch(() => {}); await flushSlackAlerts(); res.writeHead(status, jsonHeaders); res.end(JSON.stringify(value)); };
   const redirect = location => { res.writeHead(303, { Location: location }); res.end(); };
   try {
     const reqOrigin = getRequestOrigin(req);
@@ -12836,6 +12994,20 @@ export async function handleRequest(req, res) {
       res.setHeader('Set-Cookie', cookiesToSet);
     };
     if (cookiesToSet.length) res.setHeader('Set-Cookie', cookiesToSet);
+
+    const anomalyCategory = anomalyApiCategories.get(path);
+    const enforceNotificationAnomaly = category => {
+      const activity = { actorKey: 'user:' + session.userId, userId: session.userId, userEmail: session.user?.email, route: path };
+      const burst = checkNotificationAnomaly({ ...activity, category: 'request' });
+      const result = burst.throttled ? burst : checkNotificationAnomaly({ ...activity, category });
+      if (result.throttled) {
+        res.setHeader('Retry-After', result.retryAfterSec);
+        fail(429, 'Usage temporarily throttled. Try again after the indicated wait.');
+      }
+    };
+    if (session.userId && anomalyCategory && (req.method === 'POST' || (req.method === 'GET' && path === '/api/search/run'))) {
+      enforceNotificationAnomaly(anomalyCategory);
+    }
 
     if (req.method === 'POST' && path === '/api/auth/signup') {
       const { name, email, password, senderService, acceptedPolicies } = await readJson(req);
@@ -13145,6 +13317,7 @@ export async function handleRequest(req, res) {
         const removed = new Set(removedIds);
         workspace.leads = workspace.leads.filter(lead => !removed.has(String(lead.id)));
       }
+      queueSlackActivity('leadsSaved', updates.length);
       return json({ ok: true, updated: updates.length, removed: removedIds.length });
     }
     if (req.method === 'POST' && path === '/api/leads/enrichment') {
@@ -13211,6 +13384,7 @@ export async function handleRequest(req, res) {
         }
         if (persistedRows.length) await saveStore(session.userId, { upsertIds: persistedRows.map(lead => lead.id) });
       }
+      queueSlackActivity('leadsSaved', persistedRows.length);
       return json({ ok: true, updated: persistedRows.length });
     }
     if (req.method === 'POST' && path === '/api/workspace') {
@@ -13304,6 +13478,11 @@ export async function handleRequest(req, res) {
       writeAuthCookie(null);
       await saveStore(targetUserId);
       return json({ ok: true });
+    }
+    if (req.method === 'GET' && path === '/api/cron/notifications') {
+      requireCronAuthorization(req);
+      const result = await runScheduledNotifications();
+      return json(result, result.ok === false ? 502 : 200);
     }
     if (req.method === 'GET' && path === '/api/cron/discovery') {
       requireCronAuthorization(req);
@@ -14801,6 +14980,8 @@ export async function handleRequest(req, res) {
       const param = key => (bodyPayload[key] !== undefined && bodyPayload[key] !== null)
         ? String(bodyPayload[key])
         : (url.searchParams.get(key) || '');
+
+      if (!param('relayToken')) enforceNotificationAnomaly('search');
 
       const quotaStatus = getUserQuotaStatus(userRecord);
       const tierLevel = quotaStatus.level || 1;
@@ -16548,7 +16729,7 @@ export async function handleRequest(req, res) {
       const clientSource = String(body?.source || '').toLowerCase();
       const recorded = logAppError({
         source: (clientSource === 'worker' || clientSource === 'api') ? clientSource : 'client',
-        severity: ALLOWED_ERROR_SEVERITIES.has(String(body?.severity || '').toLowerCase()) ? body.severity : 'error',
+        severity: ALLOWED_ERROR_SEVERITIES.has(normalizeSlackSeverity(body?.severity)) ? normalizeSlackSeverity(body.severity) : 'error',
         code: body?.code || '',
         status: body?.status ?? null,
         route: body?.route || '',
@@ -16678,6 +16859,7 @@ export async function handleRequest(req, res) {
         if (body.telegram.chatId !== undefined) nextTg.chatId = String(body.telegram.chatId || '').trim();
         if (Array.isArray(body.telegram.extraChatIds)) nextTg.extraChatIds = body.telegram.extraChatIds;
         if (body.telegram.errorAlertsEnabled !== undefined) nextTg.errorAlertsEnabled = Boolean(body.telegram.errorAlertsEnabled);
+        if (body.telegram.apiAlertsEnabled !== undefined) nextTg.apiAlertsEnabled = Boolean(body.telegram.apiAlertsEnabled);
         if (body.telegram.immediateThreatsEnabled !== undefined) nextTg.immediateThreatsEnabled = Boolean(body.telegram.immediateThreatsEnabled);
         if (body.telegram.threatCooldownSec !== undefined) nextTg.threatCooldownSec = body.telegram.threatCooldownSec;
         if (body.telegram.errorDigestInterval !== undefined) nextTg.errorDigestInterval = String(body.telegram.errorDigestInterval);
@@ -16713,6 +16895,24 @@ export async function handleRequest(req, res) {
         cfg.telegram = nextTg;
         updatedSections.push('telegram');
       }
+      if (body?.slack && typeof body.slack === 'object') {
+        const p = body.slack;
+        const next = { ...cfg.slack };
+        for (const key of ['enabled', 'errorAlertsEnabled', 'outageAlertsEnabled', 'activityEnabled']) {
+          if (typeof p[key] === 'boolean') next[key] = p[key];
+        }
+        if (['warn', 'error', 'critical'].includes(p.minErrorSeverity)) next.minErrorSeverity = p.minErrorSeverity;
+        if (typeof p.errorCooldownSec === 'number' && Number.isFinite(p.errorCooldownSec)) next.errorCooldownSec = p.errorCooldownSec;
+        if (Array.isArray(p.activityEvents)) {
+          next.activityEvents = p.activityEvents.filter(k => ['signups', 'searches', 'results', 'leadsSaved', 'discoveryMatches', 'emails', 'audits', 'aiBriefs'].includes(k));
+          if (s.opsMeta.slackActivityPending) {
+            for (const key of Object.keys(s.opsMeta.slackActivityPending)) if (!next.activityEvents.includes(key)) delete s.opsMeta.slackActivityPending[key];
+          }
+        }
+        if ([60, 300, 900, 1800, 3600].includes(p.activityIntervalSec)) next.activityIntervalSec = p.activityIntervalSec;
+        cfg.slack = next;
+        updatedSections.push('slack');
+      }
       normalizeOpsState(s);
       logAdminAudit(adminRecord.email, 'update_ops_config', '', `Updated ops guardrails: ${updatedSections.join(', ') || 'none'}`);
       await saveAdminState(true);
@@ -16720,7 +16920,8 @@ export async function handleRequest(req, res) {
         ok: true,
         opsConfig: {
           ...s.opsConfig,
-          telegram: sanitizeTelegramPublicConfig(s)
+          telegram: sanitizeTelegramPublicConfig(s),
+          slack: publicSlackConfig(s.opsConfig.slack)
         }
       });
     }
@@ -16802,6 +17003,38 @@ export async function handleRequest(req, res) {
       const status = await buildLiveSystemStatus({ runProbes: true, windowKey: LOG_WINDOWS.includes(body?.window) ? body.window : '7d' });
       return json({ ok: true, heal, status });
     }
+    if (req.method === 'GET' && path === '/api/admin/notifications/history') {
+      await requireAdmin(session);
+      const state = getAdminState();
+      return json({ notificationDeliveries: notificationDeliveryHistory(state), schedule: state.opsMeta.notificationSchedule || null });
+    }
+    if (req.method === 'POST' && path === '/api/admin/notifications/run') {
+      await requireAdmin(session);
+      const result = await runScheduledNotifications();
+      return json({ ...result, schedule: getAdminState().opsMeta.notificationSchedule || null,
+        notificationDeliveries: notificationDeliveryHistory(getAdminState()) });
+    }
+    if (req.method === 'POST' && path === '/api/admin/slack/test') {
+      const adminRecord = await requireAdmin(session);
+      const s = getAdminState();
+      const body = await readJson(req);
+      const activity = body?.kind === 'activity';
+      const cfg = publicSlackConfig(s.opsConfig.slack);
+      if (activity ? !cfg.activityReady : !cfg.ready) return json({ ok: false, error: activity ? 'Configure a separate SLACK_ACTIVITY_WEBHOOK_URL first.' : 'Configure SLACK_WEBHOOK_URL first.' }, 400);
+      const last = Date.parse((activity ? cfg.activityLastDeliveryAt : cfg.lastDeliveryAt) || '');
+      if (Number.isFinite(last) && Date.now() - last < 3000) return json({ ok: false, error: 'Please wait a few seconds before testing again.' }, 429);
+      const testSeverity = ['warn', 'error', 'critical'].includes(body?.severity) ? body.severity : '';
+      const testPayload = testSeverity ? buildSlackErrorPayload({ severity: testSeverity, source: 'server', route: '/api/admin/slack/test', method: 'POST' }, { category: 'application_error' }) : buildSlackTestPayload();
+      if (testSeverity) {
+        testPayload.text = 'SIMULATED TEST - no actual failure\n' + testPayload.text;
+        testPayload.blocks[0].text.text = 'Jobhunta | TEST ' + testSeverity.toUpperCase();
+        testPayload.blocks[1].text.text = 'Simulated notification; no real failure.\n' + testPayload.blocks[1].text.text;
+      }
+      const result = activity ? await dispatchSlackActivity(buildSlackActivityPayload({ signups: 1, results: 12 }, { test: true }), { test: true }) : await dispatchSlackAlert(testPayload, { kind: 'test', severity: testSeverity, test: true });
+      logAdminAudit(adminRecord.email, 'test_slack_alert', '', (activity ? 'Slack activity' : 'Slack error') + (result.ok ? ' test delivered' : ' test failed'));
+      await saveAdminState(true);
+      return json({ ...result, slack: publicSlackConfig(s.opsConfig.slack), notificationDeliveries: notificationDeliveryHistory(s) }, result.ok ? 200 : 502);
+    }
     if (req.method === 'POST' && path === '/api/admin/telegram/test') {
       const adminRecord = await requireAdmin(session);
       const body = await readJson(req, 8192).catch(() => ({}));
@@ -16829,7 +17062,7 @@ export async function handleRequest(req, res) {
           { category: 'external_scrape', label: 'External Website Scrape Error', route: '/api/enrich', message: 'Remote site timed out after 7s (simulated)', count: 4 },
           { category: 'provider_transient', label: 'Search/External Provider Transient Error', route: '/api/search', message: 'Tavily returned HTTP 429; fell back to Bing (simulated)', count: 2 }
         ];
-        text = formatTelegramErrorDigest(itemsToSend, flushedErrorSnapshot ? (rt.errorDigestInterval || '30m') : 'test sample');
+        text = formatTelegramErrorDigest(safeTelegramDigestItems(itemsToSend), flushedErrorSnapshot ? (rt.errorDigestInterval || '30m') : 'test sample');
       } else if (kind === 'error') {
         text = formatTelegramErrorAlert({
           severity: 'error',
@@ -16882,7 +17115,8 @@ export async function handleRequest(req, res) {
       } else {
         text = formatTelegramSummaryAlert(overview, 'Test Summary Alert');
       }
-      const delivery = await dispatchTelegramToAdmins(text, { kind });
+      if (!flushedErrorSnapshot?.length) text = 'SIMULATED TEST - no real incident:\n' + text;
+      const delivery = await dispatchTelegramToAdmins(text, { kind: ['threat','error_digest','error','payment','signup','outage','anomaly','report'].includes(kind) ? kind : 'summary', test: !flushedErrorSnapshot?.length });
       if (!delivery.ok) {
         return json({
           error: delivery.error || 'Telegram test alert failed.',
@@ -16899,6 +17133,7 @@ export async function handleRequest(req, res) {
         ok: true,
         kind,
         delivered: delivery.results.filter(r => r.ok).length,
+        notificationDeliveries: notificationDeliveryHistory(getAdminState()),
         telegram: sanitizeTelegramPublicConfig(getAdminState())
       });
     }
@@ -17366,7 +17601,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   server.listen(port, '0.0.0.0', () => console.log('Job Hunta is running at ' + localOrigin));
   if (!isServerless) {
     setInterval(() => {
-      checkScheduledTelegramDigests().catch(() => {});
+      runScheduledNotifications().catch(() => {});
     }, 5 * 60_000).unref?.();
   }
 }
