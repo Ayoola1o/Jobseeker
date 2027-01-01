@@ -5,7 +5,7 @@ const scope = new AsyncLocalStorage();
 export const DEFAULT_SLACK_CONFIG = Object.freeze({
   enabled: false, errorAlertsEnabled: true, outageAlertsEnabled: true,
   minErrorSeverity: 'warn', errorCooldownSec: 120,
-  activityEnabled: false, activityLastDeliveryOk: null, activityLastDeliveryAt: null, activityLastDeliveryError: '',
+  activityEnabled: false, activityEvents: ['signups', 'searches', 'results', 'leadsSaved', 'discoveryMatches', 'emails', 'audits', 'aiBriefs'], activityIntervalSec: 60, activityLastDeliveryOk: null, activityLastDeliveryAt: null, activityLastDeliveryError: '',
   lastDeliveryOk: null, lastDeliveryAt: null, lastDeliveryError: ''
 });
 
@@ -17,6 +17,8 @@ export function normalizeSlackConfig(saved = {}) {
     outageAlertsEnabled: saved.outageAlertsEnabled !== false,
     minErrorSeverity: ['warn', 'error', 'critical'].includes(saved.minErrorSeverity) ? saved.minErrorSeverity : 'warn',
     activityEnabled: saved.activityEnabled === true,
+    activityEvents: Array.isArray(saved.activityEvents) ? [...new Set(saved.activityEvents.filter(k => Object.hasOwn(activityLabels, k)))] : Object.keys(activityLabels),
+    activityIntervalSec: [60, 300, 900, 1800, 3600].includes(Number(saved.activityIntervalSec)) ? Number(saved.activityIntervalSec) : 60,
     activityLastDeliveryOk: typeof saved.activityLastDeliveryOk === 'boolean' ? saved.activityLastDeliveryOk : null,
     activityLastDeliveryAt: saved.activityLastDeliveryAt || null,
     activityLastDeliveryError: String(saved.activityLastDeliveryError || '').slice(0, 160),
@@ -44,6 +46,7 @@ export function normalizeSlackSeverity(value) {
   const sev = String(value || '').toLowerCase();
   return sev === 'warning' ? 'warn' : ['fatal', 'emergency', 'alert'].includes(sev) ? 'critical' : sev;
 }
+const knownServices = new Set(['python_worker','huggingface','gemini','ai','local_transformers','supabase','paystack','gmail','google','tavily','search','apify','bing','serper']);
 const knownSources = new Set(['server', 'client', 'worker', 'api', 'cron', 'huggingface', 'enrich']);
 const knownAreas = new Set(['admin', 'agents', 'agent', 'auth', 'analyze', 'search', 'enrich', 'cron', 'gmail', 'email', 'billing', 'webhooks', 'status', 'research', 'oauth', 'leads', 'workspace', 'copilot', 'client-error', 'errors']);
 const categoryLabels = {
@@ -55,6 +58,40 @@ const categoryLabels = {
   application_error: 'Application error'
 };
 
+const actionLabels = {
+  security_attack: 'Inspect security events and verify credentials.',
+  billing_critical: 'Inspect billing webhook and reconciliation logs.',
+  database_outage: 'Check database health and connection logs.',
+  credential_failure: 'Check the provider or worker authentication configuration.',
+  process_crash: 'Inspect process health and restart history.',
+  ai_cap_breach: 'Review AI usage and spending limits.',
+  critical_system: 'Check system health and unresolved errors.',
+  external_scrape: 'Inspect website research availability; avoid repetitive retries.',
+  provider_transient: 'Check provider health, rate limits and timeouts.',
+  validation_warning: 'Review the failed request validation.'
+};
+const deliveryChannels = new Set(['slack-errors', 'slack-activity', 'telegram']);
+const deliveryKinds = new Set(['error', 'outage', 'activity', 'test', 'threat', 'error_digest', 'payment', 'signup', 'anomaly', 'summary', 'report', 'manual']);
+export function recordNotificationDelivery(state, { channel, kind, result, severity, category, now = Date.now(), test = false } = {}) {
+  if (!deliveryChannels.has(channel) || !deliveryKinds.has(kind)) return;
+  const meta = state.opsMeta ||= {};
+  const list = Array.isArray(meta.notificationDeliveries) ? meta.notificationDeliveries : [];
+  const level = normalizeSlackSeverity(severity);
+  list.unshift({ time: new Date(now).toISOString(), channel, kind, ok: result?.ok === true,
+    severity: Object.hasOwn(severityOrder, level) ? level : '',
+    category: Object.hasOwn(categoryLabels, category) ? category : '',
+    test: Boolean(test),
+    failure: result?.ok === true ? '' : 'Delivery unsuccessful; check integration status.' });
+  meta.notificationDeliveries = list.slice(0, 100);
+}
+export function notificationDeliveryHistory(state) {
+  return (Array.isArray(state?.opsMeta?.notificationDeliveries) ? state.opsMeta.notificationDeliveries : []).slice(0, 100).filter(r =>
+    r && deliveryChannels.has(r.channel) && deliveryKinds.has(r.kind) && Number.isFinite(Date.parse(r.time))
+  ).map(r => ({ time: r.time, channel: r.channel, kind: r.kind, ok: r.ok === true,
+    severity: Object.hasOwn(severityOrder, r.severity) ? r.severity : '',
+    category: Object.hasOwn(categoryLabels, r.category) ? r.category : '', test: r.test === true,
+    failure: r.ok === true ? '' : 'Delivery unsuccessful; check integration status.' }));
+}
 function safeArea(route) {
   const m = /^\/api\/([a-z-]+)(?:\/|$|\?)/.exec(String(route || ''));
   return m && knownAreas.has(m[1]) ? '/api/' + m[1] : 'See Admin error log';
@@ -82,14 +119,25 @@ export function buildSlackErrorPayload(event = {}, threat = {}) {
   return plainTextPayload('Jobhunta | ' + severity.toUpperCase() + ' alert', [
     'Type: ' + (categoryLabels[threat.category] || 'Application error'),
     'Source: ' + source,
+    ...(knownServices.has(event.service) ? ['Service: ' + event.service] : []),
     'Area: ' + [method, safeArea(event.route)].filter(Boolean).join(' '),
     ...(Number.isInteger(status) && status >= 100 && status < 600 ? ['HTTP status: ' + status] : []),
     ...(id ? ['Error ID: ' + id] : []),
     'Time (UTC): ' + new Date().toISOString(),
-    'Open Jobhunta Admin > System Status & Errors for full details.'
+    ...(Number.isFinite(Number(event.latencyMs)) && Number(event.latencyMs) >= 0 ? ['Latency: ' + Math.round(Number(event.latencyMs)) + ' ms'] : []),
+    ...(Number(event.count) > 1 ? ['Occurrences: ' + Math.min(1000000000, Math.floor(Number(event.count)))] : []),
+    'Action: ' + (actionLabels[threat.category] || 'Inspect the matching event and service logs.'),
+    'Open Jobhunta Admin > Events & Errors for full details.'
   ]);
 }
 
+export function safeTelegramDigestItems(items = []) {
+  return (Array.isArray(items) ? items : []).map(item => {
+    const category = Object.hasOwn(categoryLabels,item.category) ? item.category : 'application_error';
+    return { category, label: categoryLabels[category], count: Math.max(1,Math.min(1000000000,Number(item.count)||1)),
+      route: safeArea(item.route), message: actionLabels[category] || 'Inspect the matching event and service logs.' };
+  });
+}
 export function buildSlackOutagePayload(info = {}) {
   const service = ['Python Research Worker', 'Hugging Face AI Worker'].includes(info.service) ? info.service : 'System service';
   return plainTextPayload('Jobhunta | Worker outage', [
@@ -126,7 +174,7 @@ export function buildSlackActivityPayload(counts = {}, { test = false } = {}) {
 export function recordSlackActivity(state, kind, amount, env = process.env) {
   const cfg = publicSlackConfig(state.opsConfig.slack, env);
   const n = Math.min(1000000000, Math.floor(Number(amount) || 0));
-  if (!cfg.activityEnabled || !cfg.activityReady || !Object.hasOwn(activityLabels, kind) || n <= 0) return false;
+  if (!cfg.activityEnabled || !cfg.activityReady || !cfg.activityEvents.includes(kind) || n <= 0) return false;
   const meta = state.opsMeta ||= {};
   const pending = meta.slackActivityPending ||= {};
   pending[kind] = Math.min(1000000000, (Number(pending[kind]) || 0) + n);
@@ -135,9 +183,9 @@ export function recordSlackActivity(state, kind, amount, env = process.env) {
 export function claimSlackActivity(state, now = Date.now(), env = process.env) {
   const cfg = publicSlackConfig(state.opsConfig.slack, env);
   const meta = state.opsMeta ||= {};
-  if (!cfg.activityEnabled || !cfg.activityReady || (Number.isFinite(meta.slackActivityAttemptAt) && now - meta.slackActivityAttemptAt < 60000)) return null;
+  if (!cfg.activityEnabled || !cfg.activityReady || (Number.isFinite(meta.slackActivityAttemptAt) && now - meta.slackActivityAttemptAt < cfg.activityIntervalSec * 1000)) return null;
   const pending = meta.slackActivityPending || {};
-  const snapshot = Object.fromEntries(Object.keys(activityLabels).filter(key => Number(pending[key]) > 0).map(key => [key, Number(pending[key])]));
+  const snapshot = Object.fromEntries(cfg.activityEvents.filter(key => Number(pending[key]) > 0).map(key => [key, Number(pending[key])]));
   if (!Object.keys(snapshot).length) return null;
   meta.slackActivityAttemptAt = now;
   return snapshot;

@@ -1974,3 +1974,15 @@ table.crm-table tr.row-click:hover, table.crm-table tbody tr:hover { background:
 }
 
 
+
+/* Dedicated notification settings and scrollable mobile navigation. */
+.notification-overview { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; }
+.notification-overview > * { min-width:0; overflow-wrap:anywhere; }
+#notification-delivery-feed { max-height:440px; overflow:auto; }
+#notification-delivery-feed .feed-row { gap:12px; }
+#notification-delivery-feed .feed-row span { min-width:0; overflow-wrap:anywhere; }
+@media (max-width: 860px) {
+  .notification-overview {grid-template-columns:1fr;}
+  .admin-mobile-nav {display:flex; overflow-x:auto; overflow-y:hidden; scrollbar-width:thin;}
+  .admin-mobile-nav a {flex:0 0 76px; min-width:76px;}
+}

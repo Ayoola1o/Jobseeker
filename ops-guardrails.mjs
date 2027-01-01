@@ -58,6 +58,7 @@ export const DEFAULT_TELEGRAM_CONFIG = Object.freeze({
   webhookSecret: '',
   webhookUrlOverride: '',
   errorAlertsEnabled: true,
+  apiAlertsEnabled: true,
   immediateThreatsEnabled: true,
   threatCooldownSec: 60,
   errorDigestInterval: '30m',
@@ -216,6 +217,7 @@ export function normalizeOpsState(adminState) {
     webhookSecret: String(tg.webhookSecret || '').trim().slice(0, 128),
     webhookUrlOverride: String(tg.webhookUrlOverride || '').trim().slice(0, 300),
     errorAlertsEnabled: tg.errorAlertsEnabled !== false,
+    apiAlertsEnabled: tg.apiAlertsEnabled !== false,
     immediateThreatsEnabled: tg.immediateThreatsEnabled !== false,
     threatCooldownSec: clampNum(tg.threatCooldownSec, DEFAULT_TELEGRAM_CONFIG.threatCooldownSec, 15, 600),
     errorDigestInterval: TELEGRAM_ERROR_DIGEST_INTERVALS.includes(tg.errorDigestInterval)
