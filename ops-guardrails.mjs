@@ -58,6 +58,7 @@ export const DEFAULT_TELEGRAM_CONFIG = Object.freeze({
   webhookSecret: '',
   webhookUrlOverride: '',
   errorAlertsEnabled: true,
+  apiAlertsEnabled: true,
   immediateThreatsEnabled: true,
   threatCooldownSec: 60,
   errorDigestInterval: '30m',
@@ -92,6 +93,7 @@ export const DEFAULT_AI_ROUTING = Object.freeze({
   embeddingProvider: 'local',
   chatProvider: 'gemini',
   localEmbeddingModel: 'Xenova/all-MiniLM-L6-v2',
+  hfEmbeddingModel: '',
   hfChatModel: '',
   hfFastModel: '',
   fallbackToGemini: true
@@ -200,6 +202,7 @@ export function normalizeOpsState(adminState) {
     embeddingProvider: ALLOWED_EMBEDDING_PROVIDERS.includes(embProv) ? embProv : DEFAULT_AI_ROUTING.embeddingProvider,
     chatProvider: ALLOWED_CHAT_PROVIDERS.includes(chatProv) ? chatProv : DEFAULT_AI_ROUTING.chatProvider,
     localEmbeddingModel: cleanModelId(rt.localEmbeddingModel, DEFAULT_AI_ROUTING.localEmbeddingModel),
+    hfEmbeddingModel: cleanModelId(rt.hfEmbeddingModel),
     hfChatModel: cleanModelId(rt.hfChatModel, ''),
     hfFastModel: cleanModelId(rt.hfFastModel, ''),
     fallbackToGemini: rt.fallbackToGemini !== undefined ? Boolean(rt.fallbackToGemini) : DEFAULT_AI_ROUTING.fallbackToGemini
@@ -216,6 +219,7 @@ export function normalizeOpsState(adminState) {
     webhookSecret: String(tg.webhookSecret || '').trim().slice(0, 128),
     webhookUrlOverride: String(tg.webhookUrlOverride || '').trim().slice(0, 300),
     errorAlertsEnabled: tg.errorAlertsEnabled !== false,
+    apiAlertsEnabled: tg.apiAlertsEnabled !== false,
     immediateThreatsEnabled: tg.immediateThreatsEnabled !== false,
     threatCooldownSec: clampNum(tg.threatCooldownSec, DEFAULT_TELEGRAM_CONFIG.threatCooldownSec, 15, 600),
     errorDigestInterval: TELEGRAM_ERROR_DIGEST_INTERVALS.includes(tg.errorDigestInterval)

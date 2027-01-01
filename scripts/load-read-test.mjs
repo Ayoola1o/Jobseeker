@@ -1,8 +1,8 @@
 import { performance } from 'node:perf_hooks';
 
-const baseUrl = process.env.JOBHUNTA_LOAD_BASE_URL || 'http://127.0.0.1:4173';
+const baseUrl = process.env.JOBHUNTA_LOAD_BASE_URL || 'http://127.0.0.1:3000';
 const cookie = process.env.JOBHUNTA_LOAD_COOKIE || '';
-const paths = (process.env.JOBHUNTA_LOAD_PATHS || '/api/stats')
+const paths = (process.env.JOBHUNTA_LOAD_PATHS || '/api/status')
   .split(',').map(value => value.trim()).filter(Boolean);
 const requests = Math.max(1, Math.min(5000, Number(process.env.JOBHUNTA_LOAD_REQUESTS) || 100));
 const concurrency = Math.max(1, Math.min(100, Number(process.env.JOBHUNTA_LOAD_CONCURRENCY) || 10));

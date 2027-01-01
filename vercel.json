@@ -8,7 +8,9 @@
   },
   "crons": [
     { "path": "/api/cron/discovery", "schedule": "0 7 * * *" },
-    { "path": "/api/cron/agents", "schedule": "0 8 * * *" }
+    { "path": "/api/cron/agents", "schedule": "0 8 * * *" },
+    { "path": "/api/cron/background-discovery", "schedule": "0 9 * * *" },
+    { "path": "/api/cron/notifications", "schedule": "* * * * *" }
   ],
   "rewrites": [
     { "source": "/landing", "destination": "/index.html" },

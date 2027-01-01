@@ -1,0 +1,38 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtemp,rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+test('unified studio API starts an investigation and scheduled batch, excluding active overlap',async t=>{
+  const scratch=await mkdtemp(join(tmpdir(),'jobhunta-agent-intake-'));
+  t.after(()=>rm(scratch,{recursive:true,force:true}));
+  Object.assign(process.env,{VERCEL:'1',TMP:scratch,TEMP:scratch,TMPDIR:scratch,SUPABASE_URL:'http://unused.invalid',SESSION_SECRET:'unified-agent-studio-fixture-secret-long',CUSTOM_GEMINI_API_KEY:'fixture-not-a-real-provider-key',QSTASH_TOKEN:'',CRON_SECRET:'fixture',SLACK_WEBHOOK_URL:'',SLACK_ACTIVITY_WEBHOOK_URL:'',TELEGRAM_BOT_TOKEN:''});
+  const localFetch=globalThis.fetch;
+  t.mock.method(globalThis,'fetch',async()=>new Response(null,{status:503}));
+  const {server}=await import('../server.mjs');
+  server.listen(0,'127.0.0.1');await once(server,'listening');
+  t.after(()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve)}));
+  const base='http://127.0.0.1:'+server.address().port;
+  const post=(url,body,cookie='')=>localFetch(base+url,{method:'POST',headers:{'Content-Type':'application/json',Cookie:cookie},body:JSON.stringify(body)});
+  const get=(url,cookie='')=>localFetch(base+url,{headers:{Cookie:cookie}});
+  const signup=await post('/api/auth/signup',{name:'Pipeline QA',email:'pipeline-qa@example.test',password:'synthetic-fixture-password'});
+  assert.equal(signup.status,200);const user=(await signup.json()).user;const cookie=signup.headers.getSetCookie().map(x=>x.split(';')[0]).join('; ');
+  const lead1={id:crypto.randomUUID(),name:'Fixture Plumbing',city:'Ohio',website:'https://fixture-plumbing.example.test/',folder:'Immediate',savedAt:Date.now()};
+  const lead2={id:crypto.randomUUID(),name:'Fixture Dental',city:'Ohio',website:'https://fixture-dental.example.test/',folder:'Planned',savedAt:Date.now()};
+  assert.equal((await post('/api/workspace',{userId:user.id,leads:[lead1,lead2]},cookie)).status,200);
+  const limited=await post('/api/agents/runs',{action:'set_concurrency',maxConcurrentRuns:1},cookie);
+  assert.equal(limited.status,200);
+  assert.equal((await limited.json()).maxConcurrentRuns,1);
+  const started=await post('/api/agents/runs',{action:'start_bulk',folder:'Immediate',limit:1},cookie);
+  const start=await started.json();assert.equal(started.status,201,JSON.stringify(start));assert.equal(start.started,1);
+  const preview=await post('/api/research/jobs',{action:'preview_folder',folderName:'__all__',mode:'standard'},cookie);
+  const result=await preview.json();assert.equal(preview.status,200,JSON.stringify(result));assert.equal(result.preview.willQueueCount,1);assert.equal(result.preview.breakdown.activeInvestigation,1);
+  const scheduled=await post('/api/research/jobs',{action:'start_folder',folderName:'Planned',mode:'standard'},cookie);
+  const scheduledResult=await scheduled.json();assert.equal(scheduled.status,200,JSON.stringify(scheduledResult));assert.equal(scheduledResult.queuedCount,1);
+  const conflict=await post('/api/agents/runs',{action:'start_bulk',folder:'Planned',limit:1},cookie);
+  const conflictResult=await conflict.json();assert.equal(conflict.status,201,JSON.stringify(conflictResult));assert.equal(conflictResult.started,0);assert.equal(conflictResult.skippedScheduled,1);
+  const jobs=await (await get('/api/research/jobs',cookie)).json();assert.equal(jobs.jobs.length,1);assert.equal(jobs.jobs[0].stage,'queued');
+  const agentRuns=await (await get('/api/agents/runs',cookie)).json();assert.equal(agentRuns.runs.length,1);
+});

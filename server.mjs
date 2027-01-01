@@ -9,6 +9,9 @@ import {
   isLandingPageBuilderHost,
   isHostedFunnelOrNewsletterUrl,
   rankMainWebsiteCandidates,
+  credibleBusinessHomepage,
+  confirmedAuditWebsite,
+  selectAuditWebsite,
   searchList,
   googleQueries,
   platformFootprintQueries,
@@ -60,7 +63,7 @@ import { randomBytes, randomUUID, createHash, createHmac, createCipheriv, create
 import { AGENT_REGISTRY } from './agents/agent-registry.mjs';
 import { planBusinessInvestigation } from './agents/task-planner.mjs';
 import { advanceAgentRun, cancelAgentRun, pauseAgentRun } from './agents/orchestrator.mjs';
-import { createSpecialistRegistry, createEvidenceQaAgent, runAgentAnalysis } from './agents/specialist-agents.mjs';
+import { createSpecialistRegistry, createEvidenceQaAgent, runAgentAnalysis, unavailableWebsiteAudit, shouldFinalizeUnavailableAudit } from './agents/specialist-agents.mjs';
 import { verifyAgentRecipient, isVerifiedAgentRecipient } from './agents/agent-recipient.mjs';
 import { createModelAdapter, runGroundedSearchBrief, validateGeminiConnection, resolveGeminiApiKey } from './agents/model-adapter.mjs';
 import { createAgentRepository } from './agents/repository.mjs';
@@ -68,7 +71,7 @@ import { mergePythonEmailResearch } from './agents/email-enrichment.mjs';
 import { computeAgentStudioMetrics } from './agents/metrics.mjs';
 import { fetchAllLeadRows } from './supabase/read-leads.mjs';
 import { evaluateSendClaim } from './supabase/send-operation.mjs';
-import { createAgentQueueWaker, createQstashAgentContinuation, shouldContinueAgentQueue } from './agents/queue-scheduler.mjs';
+import { createAgentQueueWaker, createQstashAgentContinuation, resolveAgentWorkerDestination, resolveQstashBaseUrl, shouldContinueAgentQueue, normalizeAgentConcurrency, createAgentAdmissionGate } from './agents/queue-scheduler.mjs';
 import { dossierEvidence, normalizeDossierFormat, shortDossierDraft, generateDossierAnalysis, refineDossierDraft } from './agents/dossier-analysis.mjs';
 import { SIMULATION_SCENARIOS, runPipelineSimulation, runAllPipelineSimulations } from './agents/simulation.mjs';
 import { crawlBusinessWebsite, detectEcommerceStorefront } from './agents/crawlee-site-crawler.mjs';
@@ -81,8 +84,9 @@ import {
 } from './agents/discovery-semantics.mjs';
 import { resolveSenderIdentity, applySenderIdentityToText, applySenderIdentityToDraft } from './public/sender-identity.mjs';
 import { normalizeCustomTags, DEFAULT_STARTER_TAGS } from './public/tags.mjs';
+import { CALL_OUTCOMES, campaignEmailEligible, canonicalCampaignEmail, internationalCallPhone, validCallPhone, callContactAllowed } from './public/campaign-safety.mjs';
 import { readFile, writeFile } from 'node:fs/promises';
-import { publicSlackConfig, claimSlackAlert, normalizeSlackSeverity, recordSlackActivity, claimSlackActivity, acknowledgeSlackActivity, buildSlackActivityPayload, buildSlackErrorPayload, buildSlackOutagePayload, buildSlackTestPayload, sendSlackWebhook, withSlackAlertScope, trackSlackAlert, flushSlackAlerts } from './slack-alerts.mjs';
+import { claimSlackTelemetry, acknowledgeSlackTelemetry, collectSlackTelemetry, buildSlackTelemetryPayload, safeTelegramDigestItems, recordNotificationDelivery, notificationDeliveryHistory, publicSlackConfig, claimSlackAlert, normalizeSlackSeverity, recordSlackActivity, claimSlackActivity, acknowledgeSlackActivity, buildSlackActivityPayload, buildSlackErrorPayload, buildSlackOutagePayload, buildSlackTestPayload, sendSlackWebhook, withSlackAlertScope, trackSlackAlert, flushSlackAlerts } from './slack-alerts.mjs';
 import { lookup, resolveMx, resolveCname } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -106,6 +110,7 @@ import {
   formatTelegramSignupAlert,
   formatTelegramOutageAlert,
   formatTelegramAnomalyAlert,
+  evaluateAndRecordAnomaly,
   formatTelegramSummaryAlert,
   formatTelegramReport,
   sendTelegramMessage,
@@ -317,7 +322,7 @@ export function normalizeResearchConfig(raw = {}) {
 }
 
 export function createDefaultAgentConfig() {
-  return { defaultMode: 'deep', includeCompetitors: true, dailyRunLimit: 10, bulkInvestigationLimit: 100, bulkMailLimit: 1000, bulkMailLimitVersion: 2, maxRetries: 3, pauseNewRuns: false, autoSendAfterQa: false, autoSendDelayMinutes: 2 };
+  return { defaultMode: 'deep', includeCompetitors: true, dailyRunLimit: 10, maxConcurrentRuns: 2, bulkInvestigationLimit: 100, bulkMailLimit: 1000, bulkMailLimitVersion: 2, maxRetries: 3, pauseNewRuns: false, autoSendAfterQa: false, autoSendDelayMinutes: 2 };
 }
 
 export function normalizeAgentConfig(raw = {}) {
@@ -333,6 +338,7 @@ export function normalizeAgentConfig(raw = {}) {
     defaultMode: raw?.defaultMode === 'standard' ? 'standard' : 'deep',
     includeCompetitors: raw?.includeCompetitors !== undefined ? Boolean(raw.includeCompetitors) : base.includeCompetitors,
     dailyRunLimit: Math.max(1, Math.min(100, Math.round(Number(raw?.dailyRunLimit) || base.dailyRunLimit))),
+    maxConcurrentRuns: normalizeAgentConcurrency(raw?.maxConcurrentRuns),
     bulkInvestigationLimit: Math.max(1, Math.min(100, Math.round(Number(raw?.bulkInvestigationLimit) || base.bulkInvestigationLimit))),
     bulkMailLimit,
     bulkMailLimitVersion: 2,
@@ -444,6 +450,7 @@ try {
     if (saved.b2bIndex && typeof saved.b2bIndex === 'object') store.b2bIndex = saved.b2bIndex;
     if (saved.localDiscovery && typeof saved.localDiscovery === 'object') {
       store.localDiscovery = {
+        runs: Array.isArray(saved.localDiscovery.runs) ? saved.localDiscovery.runs : [],
         schedules: Array.isArray(saved.localDiscovery.schedules) ? saved.localDiscovery.schedules : [],
         matches: Array.isArray(saved.localDiscovery.matches) ? saved.localDiscovery.matches : [],
         research_jobs: Array.isArray(saved.localDiscovery.research_jobs) ? saved.localDiscovery.research_jobs : [],
@@ -497,6 +504,15 @@ const supabaseKey = (
 ).trim();
 const supabaseConfigured = Boolean(supabaseUrl.startsWith('https://') && supabaseKey);
 let supabaseStatus = { configured: supabaseConfigured, connected: false, error: null };
+let nextAccountLookupLogAt = 0;
+
+function describeSupabaseFailure(error) {
+  if (['AbortError', 'TimeoutError'].includes(error?.name)) return 'request timed out';
+  const code = error?.cause?.code;
+  return typeof code === 'string' && /^[A-Z0-9_]{1,40}$/.test(code)
+    ? `connection failed (${code})`
+    : String(error?.message || 'database request failed').slice(0, 180);
+}
 
 function supabaseHeaders(extra = {}) {
   return {
@@ -572,7 +588,7 @@ const LEAD_ENRICHMENT_FIELDS = new Set([
   'platformEvidence', 'platformConfidence', 'detectedPlatforms', 'platformsByCategory', 'ecommercePlatform',
   'emailMarketingCrm', 'newsletterPlatform', 'landingPagePlatform', 'detectedLandingPages', 'detectedNewsletterPages',
   'pageTypes', 'forms', 'verificationStatus', 'isEcommerceSite', 'ecommerceRootAction', 'rootWebsiteCombed',
-  'rootFooterCombed', 'rootContactCombed'
+  'rootFooterCombed', 'rootContactCombed', 'discoveredUrl', 'mainWebpage', 'rootDomain', 'pageRelation', 'websiteHierarchy', 'parentHomepageInspected', 'hostedLandingPageUrl', 'mainWebsiteResolved', 'mainWebsiteResolution', 'suggestedMainWebsite', 'platformLinkEvidence', 'canonicalUrl', 'emailVerification', 'emailVerificationCheckedAt'
 ]);
 
 function cleanLeadEnrichmentPatch(raw = {}) {
@@ -934,10 +950,12 @@ export function trackApiUsage({
     s.apiUsageLogs.unshift(entry);
     if (s.apiUsageLogs.length > 1500) s.apiUsageLogs.length = 1500;
     if (derivedSeverity !== 'info') {
-      trackSlackAlert(notifySlackOnError({
+      const alertEvent = {
         ...entry, source: 'api', route: entry.endpoint, severity: normalizeSlackSeverity(derivedSeverity),
         dedupeKey: ['api', safeService, entry.endpoint, safeStatus, derivedSeverity].join('|')
-      }));
+      };
+      trackSlackAlert(notifySlackOnError(alertEvent));
+      trackSlackAlert(notifyTelegramOnError(alertEvent));
     }
     addToMetricRollups(s, 'apiCalls', 1);
     if (safeStatus >= 400 || safeStatus === 0) addToMetricRollups(s, 'apiErrors', 1);
@@ -1778,6 +1796,25 @@ export function getMaxSearchPagesForTier(tierLevel = 1) {
   return 25;
 }
 
+// Customer billing history is scoped by authenticated owner ID, never a supplied email.
+export function buildCustomerBillingHistory(state, userId, meta = {}) {
+  const own = (Array.isArray(state?.transactions) ? state.transactions : [])
+    .filter(tx => userId && String(tx?.userId ?? '') === String(userId) && ['payment', 'refund'].includes(tx.kind))
+    .sort((a,b) => (Date.parse(b.time) || 0) - (Date.parse(a.time) || 0));
+  return {
+    subscription: { billingType: meta.billingType || 'free', status: meta.subscriptionStatus || null },
+    transactions: own.slice(0, 100).map(tx => ({
+      kind: tx.kind,
+      time: tx.time || null,
+      tier: normalizeTierKey(tx.tier),
+      provider: String(tx.provider || ''),
+      amountUsd: tx.amountUsd != null && Number.isFinite(Number(tx.amountUsd)) ? Number(tx.amountUsd) : null,
+      currency: String(tx.currency || 'USD').toUpperCase()
+    })),
+    truncated: own.length > 100
+  };
+}
+
 export function getUserAdminMeta(userId, email = '') {
   const meta = (userId && getAdminState().userMeta?.[userId]) || {};
   const normEmail = String(email || '').trim().toLowerCase();
@@ -1896,8 +1933,11 @@ async function findUserById(userId) {
       if (!Array.isArray(rows)) throw new Error('Unexpected Supabase user response.');
       return rows[0] || null;
     } catch (error) {
-      console.error('Supabase account lookup failed:', error.name || 'Error', error.message || 'Unknown error');
-      fail(503, 'Could not verify your account with Supabase. Check the database connection and try again.');
+      if (Date.now() >= nextAccountLookupLogAt) {
+        nextAccountLookupLogAt = Date.now() + 30_000;
+        console.error('Supabase account lookup failed:', describeSupabaseFailure(error));
+      }
+      fail(503, 'Account verification is temporarily unavailable. Try again shortly.', 'SUPABASE_ACCOUNT_UNAVAILABLE');
     }
   }
   return store.users.find(u => u.id === userId) || null;
@@ -2177,7 +2217,7 @@ function saveStore(userId = 'default', leadChanges = null) {
   return writeQueue;
 }
 
-async function loadAdminState() {
+async function loadAdminState({ strict = false } = {}) {
   const state = getAdminState();
   if (!supabaseConfigured) return state;
   try {
@@ -2185,6 +2225,7 @@ async function loadAdminState() {
       headers: supabaseHeaders(),
       signal: AbortSignal.timeout(6000)
     });
+    if (!res.ok && strict) throw new Error('Billing history unavailable');
     if (res.ok) {
       const rows = await res.json();
       if (Array.isArray(rows) && rows[0]?.settings && typeof rows[0].settings === 'object' && Object.keys(rows[0].settings).length) {
@@ -2192,14 +2233,17 @@ async function loadAdminState() {
         return getAdminState();
       }
     }
-  } catch {}
+  } catch (error) { if (strict) throw error; }
   return state;
 }
 
 let adminSaveTimer = null;
+let adminSaveRetryAt = 0;
+let adminSaveBackoffMs = 0;
+let adminSaveQueue = Promise.resolve();
 async function saveAdminState(immediate = true) {
-  const state = getAdminState();
   const persistNow = async () => {
+    const state = getAdminState();
     if (supabaseConfigured) {
       try {
         const response = await fetch(supabaseUrl + '/rest/v1/rpc/jobhunta_save_workspace', {
@@ -2215,9 +2259,13 @@ async function saveAdminState(immediate = true) {
         if (!response.ok) {
           throw new Error(`Supabase rejected the Admin State save (HTTP ${response.status}). Check the jobhunta_save_workspace RPC and server credentials.`);
         }
+        adminSaveRetryAt = 0;
+        adminSaveBackoffMs = 0;
       } catch (error) {
+        adminSaveBackoffMs = Math.min(60_000, adminSaveBackoffMs ? adminSaveBackoffMs * 2 : 5_000);
+        adminSaveRetryAt = Date.now() + adminSaveBackoffMs;
         if (isServerless) throw error;
-        console.error('Supabase Admin State save failed:', error?.name === 'AbortError' ? 'request timed out' : String(error?.message || 'database request failed').slice(0, 180));
+        console.error('Supabase Admin State save failed:', describeSupabaseFailure(error));
         throw new Error('Supabase could not save Admin Settings. Check the database connection and retry.');
       }
     }
@@ -2227,14 +2275,22 @@ async function saveAdminState(immediate = true) {
       } catch {}
     }
   };
+  const enqueueSave = () => {
+    const task = adminSaveQueue.then(() => {
+      if (!immediate && Date.now() < adminSaveRetryAt) return;
+      return persistNow();
+    });
+    adminSaveQueue = task.catch(() => {});
+    return task;
+  };
   if (immediate) {
     if (adminSaveTimer) { clearTimeout(adminSaveTimer); adminSaveTimer = null; }
-    await persistNow();
+    await enqueueSave();
   } else if (!adminSaveTimer) {
     adminSaveTimer = setTimeout(() => {
       adminSaveTimer = null;
-      persistNow().catch(() => {});
-    }, 2500);
+      enqueueSave().catch(() => {});
+    }, Math.max(2500, adminSaveRetryAt - Date.now()));
   }
 }
 
@@ -2384,6 +2440,7 @@ export function logAppError({
       if (safeStack && !existing.stack) existing.stack = safeStack;
       if (safeUserEmail && !existing.userEmail) existing.userEmail = safeUserEmail;
       trackSlackAlert(notifySlackOnError(existing));
+      trackSlackAlert(notifyTelegramOnError(existing));
       saveAdminState(false).catch(() => {});
       return existing;
     }
@@ -2426,7 +2483,7 @@ export function logAppError({
         message: safeMessage
       });
     }
-    notifyTelegramOnError(entry).catch(() => {});
+    trackSlackAlert(notifyTelegramOnError(entry));
     trackSlackAlert(notifySlackOnError(entry));
     saveAdminState(false).catch(() => {});
     return entry;
@@ -2533,29 +2590,58 @@ const SYSTEM_B2B_INDEX_ID = '__b2b_index__';
 const mxCache = new Map();
 const ipOrgCache = new Map();
 
-export async function verifyEmailDomainMx(email = '') {
-  const clean = String(email || '').trim().toLowerCase();
-  if (!validEmail(clean)) return { validSyntax: false, mxValid: false, mxHost: '' };
-  const domain = clean.split('@')[1] || '';
-  if (!domain) return { validSyntax: false, mxValid: false, mxHost: '' };
-  const cached = mxCache.get(domain);
-  if (cached && cached.expiresAt > Date.now()) {
-    return { validSyntax: true, mxValid: cached.mxValid, mxHost: cached.mxHost };
-  }
+export async function verifyEmailDomainMx(email = '', {resolveMxFn=resolveMx}={}) {
+  const clean=String(email||'').trim().toLowerCase();
+  if(!validEmail(clean))return {validSyntax:false,mxValid:false,mxHost:'',status:'invalid_syntax'};
+  const domain=clean.split('@')[1]||'';
+  const cached=resolveMxFn===resolveMx?mxCache.get(domain):null;
+  if(cached&&cached.expiresAt>Date.now())return {validSyntax:true,mxValid:cached.mxValid,mxHost:cached.mxHost,status:cached.status||'unknown'};
+  let value;
+  let timer;
   try {
-    const records = await Promise.race([
-      resolveMx(domain),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('mx_timeout')), 2800))
-    ]);
-    const sorted = Array.isArray(records) ? [...records].sort((a, b) => (a.priority || 0) - (b.priority || 0)) : [];
-    const mxValid = sorted.length > 0 && Boolean(sorted[0]?.exchange);
-    const mxHost = sorted[0]?.exchange || '';
-    mxCache.set(domain, { mxValid, mxHost, expiresAt: Date.now() + 6 * 3600 * 1000 });
-    return { validSyntax: true, mxValid, mxHost };
-  } catch {
-    mxCache.set(domain, { mxValid: false, mxHost: '', expiresAt: Date.now() + 1800 * 1000 });
-    return { validSyntax: true, mxValid: false, mxHost: '' };
+    const records=await Promise.race([resolveMxFn(domain),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('mx_timeout')),2800);timer.unref?.();})]);
+    const sorted=Array.isArray(records)?[...records].sort((a,b)=>(a.priority||0)-(b.priority||0)):[];
+    const valid=sorted.find(r=>r.exchange&&r.exchange!=='.');
+    const nullMx=sorted.some(r=>r.exchange==='.'||r.exchange==='');
+    value={mxValid:Boolean(valid)&&!nullMx,mxHost:valid&&!nullMx?valid.exchange:'',status:nullMx?'null_mx':valid?'mx_valid':'no_mx'};
+  }catch(err){
+    value={mxValid:false,mxHost:'',status:['ENODATA','ENOTFOUND','NXDOMAIN'].includes(err?.code)?'no_mx':'unknown'};
+  }finally{clearTimeout(timer);}
+  if(resolveMxFn===resolveMx)mxCache.set(domain,{...value,expiresAt:Date.now()+(value.mxValid?6*3600000:1800000)});
+  return {validSyntax:true,...value};
+}
+
+// Prefer business-owned/public contact-page evidence; never infer addresses or claim mailbox delivery.
+export async function verifyDiscoveredBusinessEmails(emails=[],sources={},website='',verifyMx=verifyEmailDomainMx) {
+  const site=publicWebsite(website);
+  const root=site?resolveMainWebpage(site.href)?.rootDomain:'';
+  const preferred=rankDiscoveredEmails(emails,site?.hostname||'');
+  const candidates=[];
+  for(const email of preferred){
+    const clean=String(email||'').trim().toLowerCase();
+    if(!validEmail(clean)||/^(?:no[._-]?reply|do[._-]?not[._-]?reply|bounce|mailer-daemon|abuse|postmaster|privacy|legal|dmca)@/i.test(clean))continue;
+    const raw=sources[clean]||sources[email]||'';
+    const source=publicWebsite(String(raw).replace(/\s+\(Footer\)$/i,''));
+    if(!source)continue;
+    const sourceRoot=resolveMainWebpage(source.href)?.rootDomain;
+    const emailDomain=clean.split('@')[1];
+    const ownDomain=root&&(emailDomain===root||emailDomain.endsWith('.'+root));
+    const publicContact=/contact|get-in-touch|reach-us|find-us|where-to-find-us|about|our-story|who-we-are|team|impressum|support|(?:^|\/)locations?(?:\/|$)|(?:^|\/)branches?(?:\/|$)/i.test(source.pathname);
+    const listing=/^(?:www\.)?(?:maps\.google\.[a-z.]+|google\.[a-z.]+|yelp\.[a-z.]+|facebook\.com|linkedin\.com)$/i.test(source.hostname);
+    if(root&&sourceRoot!==root&&!listing)continue;
+    if(!ownDomain&&!publicContact&&!listing&&!/\(Footer\)$/i.test(raw))continue;
+    candidates.push({email:clean,source:source.href,rank: (ownDomain?40:0)+(publicContact?50:0)+(listing?10:0)});
   }
+  candidates.sort((a,b)=>b.rank-a.rank);
+  const checked=await Promise.all(candidates.slice(0,6).map(async c=>{
+    let result={mxValid:false,mxHost:'',status:'unknown'};
+    try{result=await verifyMx(c.email)||result;}catch{}
+    const status=result.status||(result.mxValid?'mx_valid':'unknown');
+    return {...c,mxValid:Boolean(result.mxValid),mxHost:result.mxHost||'',status,mailboxVerified:false,checkedAt:new Date().toISOString()};
+  }));
+  checked.sort((a,b)=>Number(b.mxValid)-Number(a.mxValid)||b.rank-a.rank);
+  const usable=checked.filter(c=>c.status!=='invalid_syntax'&&c.status!=='null_mx');
+  return {email:usable[0]?.email||'',emails:usable.map(c=>c.email),emailVerification:Object.fromEntries(checked.map(c=>[c.email,c])),mxValid:Boolean(usable[0]?.mxValid),mxHost:usable[0]?.mxHost||'',emailStatus:usable[0]?.status||'',emailVerificationCheckedAt:new Date().toISOString()};
 }
 
 function getB2bIndexMap() {
@@ -2781,7 +2867,7 @@ async function updateUserRecordById(userId, patch = {}) {
 const healthProbeCache = {
   python: { value: null, at: 0 },
   gemini: { value: null, at: 0 },
-  huggingface: { value: null, at: 0 },
+  huggingface: { value: null, key: '' },
   localEmbeddings: { value: null, at: 0 }
 };
 const HEALTH_PROBE_CACHE_MS = 30_000;
@@ -3092,6 +3178,7 @@ function getEffectiveAiRouting() {
     embeddingProvider: stored.embeddingProvider || DEFAULT_AI_ROUTING.embeddingProvider,
     chatProvider: stored.chatProvider || DEFAULT_AI_ROUTING.chatProvider,
     localEmbeddingModel: stored.localEmbeddingModel || String(process.env.LOCAL_EMBEDDING_MODEL || '').trim() || DEFAULT_AI_ROUTING.localEmbeddingModel,
+    hfEmbeddingModel: stored.hfEmbeddingModel || String(process.env.HF_EMBEDDING_MODEL || '').trim() || '',
     hfChatModel: stored.hfChatModel || String(process.env.HF_CHAT_MODEL || '').trim() || '',
     hfFastModel: stored.hfFastModel || String(process.env.HF_FAST_MODEL || '').trim() || '',
     fallbackToGemini: stored.fallbackToGemini !== undefined ? Boolean(stored.fallbackToGemini) : DEFAULT_AI_ROUTING.fallbackToGemini
@@ -3178,11 +3265,12 @@ function recordHuggingFaceTelemetry(info = {}, source = 'agent_studio', userMeta
 
 function createTrackedModelAdapter({ role = 'chat', source = 'agent_studio', userId = '', userEmail = '' } = {}) {
   const routing = getEffectiveAiRouting();
+  const hf = resolveHuggingFaceConfig(process.env, routing);
   const provider = routing.chatProvider === 'gemini' ? 'gemini' : routing.chatProvider;
   // Never pass Hugging Face model IDs (e.g. Qwen/Qwen2.5-72B-Instruct) when routing to Gemini.
   const modelOverride = provider === 'gemini'
     ? ''
-    : (role === 'fast' ? routing.hfFastModel : routing.hfChatModel);
+    : (role === 'fast' ? hf.fastModel : hf.chatModel);
   return createModelAdapter({
     provider,
     role,
@@ -3193,11 +3281,12 @@ function createTrackedModelAdapter({ role = 'chat', source = 'agent_studio', use
 }
 
 async function checkHuggingFaceHealth({ force = false, logProbe = false } = {}) {
-  const nowMs = Date.now();
-  if (!force && healthProbeCache.huggingface.value && (nowMs - healthProbeCache.huggingface.at) < HEALTH_PROBE_CACHE_MS) {
-    return healthProbeCache.huggingface.value;
-  }
-  const cfg = resolveHuggingFaceConfig();
+  const cfg = resolveHuggingFaceConfig(process.env, getEffectiveAiRouting());
+  const cacheKey = createHash('sha256').update(JSON.stringify([
+    cfg.token, cfg.embeddingModel, cfg.chatModel, cfg.explicitFastModel, cfg.fallbackToGemini
+  ])).digest('hex');
+  const previous = healthProbeCache.huggingface.key === cacheKey ? healthProbeCache.huggingface.value : null;
+  if (!force && previous) return previous;
   const checkedAt = new Date().toISOString();
   const modelMetaFromResults = (results = []) => {
     const byKey = new Map();
@@ -3213,7 +3302,7 @@ async function checkHuggingFaceHealth({ force = false, logProbe = false } = {}) 
         latencyMs: hit?.latencyMs ?? null,
         hint: hit?.hint || '',
         detail: !m.configured
-          ? (cfg.tokenConfigured ? `Not set — ${m.role === 'embeddings' ? 'local lexical matching' : (cfg.fallbackToGemini ? 'falls back to Gemini' : 'disabled')}` : 'HF_TOKEN not configured')
+          ? (cfg.tokenConfigured ? 'Model ID not set' : 'HF_TOKEN not configured')
           : (hit?.detail || `Configured (${m.model}) · run probe for live latency`)
       };
     });
@@ -3251,11 +3340,11 @@ async function checkHuggingFaceHealth({ force = false, logProbe = false } = {}) 
         message: missing
       });
     }
-    healthProbeCache.huggingface = { value: out, at: nowMs };
+    healthProbeCache.huggingface = { key: cacheKey, value: out };
     return out;
   }
 
-  if (!force && !healthProbeCache.huggingface.value) {
+  if (!force) {
     const activeCount = cfg.models.filter(m => m.configured).length;
     const out = {
       configured: true,
@@ -3267,16 +3356,16 @@ async function checkHuggingFaceHealth({ force = false, logProbe = false } = {}) 
       fallbackToGemini: cfg.fallbackToGemini,
       models: modelMetaFromResults([]),
       probeResults: [],
-      status: 'operational',
+      status: 'configured',
       latencyMs: null,
-      detail: `${activeCount} role(s) configured · run probe for live latency`,
-      checkedAt
+      detail: `${activeCount} role(s) configured · run a probe to check availability`,
+      checkedAt: null
     };
-    healthProbeCache.huggingface = { value: out, at: nowMs };
+    healthProbeCache.huggingface = { key: cacheKey, value: out };
     return out;
   }
 
-  const prevStatus = healthProbeCache.huggingface.value?.status || '';
+  const prevStatus = previous?.probeResults?.length ? previous.status : '';
   const probe = await probeHuggingFaceModels({
     token: cfg.token,
     embeddingModel: cfg.embeddingModel,
@@ -3325,12 +3414,12 @@ async function checkHuggingFaceHealth({ force = false, logProbe = false } = {}) 
     trackSlackAlert(notifySlackOnOutage({ service: 'Hugging Face AI Worker', status: out.status }));
   }
 
-  healthProbeCache.huggingface = { value: out, at: Date.now() };
+  healthProbeCache.huggingface = { key: cacheKey, value: out };
   return out;
 }
 
 function buildHuggingFaceDiagnostics(adminState, probeResult = {}) {
-  const cfg = resolveHuggingFaceConfig();
+  const cfg = resolveHuggingFaceConfig(process.env, getEffectiveAiRouting());
   const nowMs = Date.now();
   const oneDayMs = 86_400_000;
   const allLogs = Array.isArray(adminState?.apiUsageLogs) ? adminState.apiUsageLogs : [];
@@ -3418,50 +3507,74 @@ async function checkLocalEmbeddingsHealth({ force = false, logProbe = false } = 
   return probed;
 }
 
-async function dispatchSlackAlert(payload) {
+async function dispatchSlackAlert(payload, metadata = {}) {
   const s = getAdminState();
   const result = await sendSlackWebhook({ webhookUrl: process.env.SLACK_WEBHOOK_URL, payload });
   const cfg = s.opsConfig.slack;
   cfg.lastDeliveryOk = result.ok;
   cfg.lastDeliveryAt = new Date().toISOString();
   cfg.lastDeliveryError = result.error || '';
+  recordNotificationDelivery(s, { channel: 'slack-errors', kind: 'error', ...metadata, result });
   // Persist delivery/cooldown state before the serverless invocation can end.
   await saveAdminState(true).catch(() => {});
   return result;
 }
-async function dispatchSlackActivity(payload) {
+async function dispatchSlackActivity(payload, metadata = {}) {
   const s = getAdminState();
   const result = await sendSlackWebhook({ webhookUrl: process.env.SLACK_ACTIVITY_WEBHOOK_URL, payload, envName: 'SLACK_ACTIVITY_WEBHOOK_URL' });
   const cfg = s.opsConfig.slack;
   cfg.activityLastDeliveryOk = result.ok;
   cfg.activityLastDeliveryAt = new Date().toISOString();
   cfg.activityLastDeliveryError = result.error || '';
+  recordNotificationDelivery(s, { channel: 'slack-activity', kind: 'activity', ...metadata, result });
   return result;
 }
-async function flushSlackActivity() {
+async function flushSlackActivity({ scheduled = false } = {}) {
   const s = getAdminState();
-  const snapshot = claimSlackActivity(s);
+  const snapshot = !isServerless || scheduled ? claimSlackActivity(s) : null;
   if (!snapshot && !slackActivityDirty) return;
+  let delivery;
   if (snapshot) {
-    const result = await dispatchSlackActivity(buildSlackActivityPayload(snapshot));
-    if (result.ok) acknowledgeSlackActivity(s, snapshot);
+    delivery = await dispatchSlackActivity(buildSlackActivityPayload(snapshot));
+    if (delivery.ok) acknowledgeSlackActivity(s, snapshot);
   }
   slackActivityDirty = false;
-  try { await saveAdminState(true); } catch { slackActivityDirty = true; }
+  try { await saveAdminState(true); } catch (error) {
+    slackActivityDirty = true;
+    if (scheduled) throw error;
+  }
+  return delivery && { ok: delivery.ok };
+}
+async function dispatchSlackTelemetry(payload,metadata={}) {
+  const s=getAdminState();
+  const delivery=await sendSlackWebhook({webhookUrl:process.env.SLACK_ADMIN_LOGS_WEBHOOK_URL,payload,envName:'SLACK_ADMIN_LOGS_WEBHOOK_URL'});
+  s.opsConfig.slack.telemetryLastDeliveryAt=new Date().toISOString();
+  s.opsConfig.slack.telemetryLastDeliveryOk=delivery.ok;
+  recordNotificationDelivery(s,{channel:'slack-telemetry',kind:'telemetry',...metadata,result:delivery});
+  return delivery;
+}
+async function flushSlackTelemetry() {
+  const s=getAdminState();
+  const snapshot=claimSlackTelemetry(s);
+  if(!snapshot)return null;
+  const delivery=await dispatchSlackTelemetry(buildSlackTelemetryPayload(snapshot));
+  if(delivery.ok)acknowledgeSlackTelemetry(s,snapshot);
+  await saveAdminState(true);
+  return {ok:delivery.ok};
 }
 async function notifySlackOnError(event) {
   const s = getAdminState();
   const threat = classifyTelegramErrorThreat(event);
   if (!claimSlackAlert(s, { event, threat })) return { skipped: true };
-  return dispatchSlackAlert(buildSlackErrorPayload(event, threat));
+  return dispatchSlackAlert(buildSlackErrorPayload(event, threat), { severity: event.severity, category: threat.category });
 }
 async function notifySlackOnOutage(event) {
   const s = getAdminState();
   if (!claimSlackAlert(s, { kind: 'outage', event })) return { skipped: true };
-  return dispatchSlackAlert(buildSlackOutagePayload(event));
+  return dispatchSlackAlert(buildSlackOutagePayload(event), { kind: 'outage', severity: 'critical' });
 }
 
-async function dispatchTelegramToAdmins(text = '', { kind = 'manual' } = {}) {
+async function dispatchTelegramToAdmins(text = '', { kind = 'manual', severity, category, test = false } = {}) {
   const s = getAdminState();
   const rt = resolveTelegramRuntimeConfig(s);
   if (!rt.ready) {
@@ -3479,24 +3592,25 @@ async function dispatchTelegramToAdmins(text = '', { kind = 'manual' } = {}) {
   s.opsConfig.telegram.lastDeliveryAt = nowIso;
   s.opsConfig.telegram.lastDeliveryError = anyOk ? '' : firstErr;
   if (anyOk) {
-    if (kind === 'error') s.opsConfig.telegram.lastErrorSentAt = nowIso;
-    if (kind === 'error_digest') s.opsConfig.telegram.lastErrorDigestSentAt = nowIso;
-    if (kind === 'threat') s.opsConfig.telegram.lastThreatSentAt = nowIso;
-    if (kind === 'payment') s.opsConfig.telegram.lastPaymentSentAt = nowIso;
-    if (kind === 'signup') s.opsConfig.telegram.lastSignupSentAt = nowIso;
-    if (kind === 'outage') s.opsConfig.telegram.lastOutageSentAt = nowIso;
-    if (kind === 'anomaly') s.opsConfig.telegram.lastAnomalySentAt = nowIso;
-    if (kind === 'summary') s.opsConfig.telegram.lastSummarySentAt = nowIso;
-    if (kind === 'report') s.opsConfig.telegram.lastReportSentAt = nowIso;
+    if (!test && kind === 'error') s.opsConfig.telegram.lastErrorSentAt = nowIso;
+    if (!test && kind === 'error_digest') s.opsConfig.telegram.lastErrorDigestSentAt = nowIso;
+    if (!test && kind === 'threat') s.opsConfig.telegram.lastThreatSentAt = nowIso;
+    if (!test && kind === 'payment') s.opsConfig.telegram.lastPaymentSentAt = nowIso;
+    if (!test && kind === 'signup') s.opsConfig.telegram.lastSignupSentAt = nowIso;
+    if (!test && kind === 'outage') s.opsConfig.telegram.lastOutageSentAt = nowIso;
+    if (!test && kind === 'anomaly') s.opsConfig.telegram.lastAnomalySentAt = nowIso;
+    if (!test && kind === 'summary') s.opsConfig.telegram.lastSummarySentAt = nowIso;
+    if (!test && kind === 'report') s.opsConfig.telegram.lastReportSentAt = nowIso;
   }
-  saveAdminState(false).catch(() => {});
+  recordNotificationDelivery(s, { channel: 'telegram', kind, severity, category, test, result: { ok: anyOk && results.every(r => r.ok) } });
+  if (!['error_digest', 'summary', 'report', 'anomaly'].includes(kind) || test) await saveAdminState(true).catch(() => {});
   return { ok: anyOk, results, error: anyOk ? '' : firstErr };
 }
 
 async function notifyTelegramOnError(ev = {}) {
   const s = getAdminState();
   const rt = resolveTelegramRuntimeConfig(s);
-  if (!rt.enabled || !rt.ready || !rt.errorAlertsEnabled) return { skipped: true };
+  if (!rt.enabled || !rt.ready || !rt.errorAlertsEnabled || (ev.source === 'api' && !rt.apiAlertsEnabled)) return { skipped: true };
   const threat = classifyTelegramErrorThreat(ev);
   const sevOrder = { info: 0, warn: 1, warning: 1, error: 2, critical: 3 };
   const evSev = sevOrder[String(ev.severity || 'error').toLowerCase()] ?? 2;
@@ -3519,7 +3633,7 @@ async function notifyTelegramOnError(ev = {}) {
     if (keys.length > 100) {
       for (const oldKey of keys.slice(0, keys.length - 100)) delete s.opsMeta.threatLastSentByKey[oldKey];
     }
-    return dispatchTelegramToAdmins(formatTelegramErrorAlert({ ...ev, threat }), { kind: 'threat' });
+    return dispatchTelegramToAdmins(buildSlackErrorPayload(ev, threat).text, { kind: 'threat', severity: ev.severity, category: threat.category });
   }
 
   if (evSev < minSev) return { skipped: true };
@@ -3530,7 +3644,7 @@ async function notifyTelegramOnError(ev = {}) {
     if (lastMs && (Date.now() - lastMs) < (Number(rt.errorCooldownSec) || 60) * 1000) {
       return { skipped: true, reason: 'cooldown' };
     }
-    return dispatchTelegramToAdmins(formatTelegramErrorAlert({ ...ev, threat }), { kind: 'error' });
+    return dispatchTelegramToAdmins(buildSlackErrorPayload(ev, threat).text, { kind: 'error', severity: ev.severity, category: threat.category });
   }
 
   // Batched digest mode: deduplicate & buffer until errorDigestInterval elapses
@@ -3557,7 +3671,7 @@ async function notifyTelegramOnError(ev = {}) {
       s.opsMeta.pendingTelegramErrors.shift();
     }
   }
-  saveAdminState(false).catch(() => {});
+  await saveAdminState(true);
   return { queued: true, tier: 'routine', category: threat.category, pendingCount: s.opsMeta.pendingTelegramErrors.length };
 }
 
@@ -3573,6 +3687,33 @@ async function notifyTelegramOnSignup(user = {}) {
   const rt = resolveTelegramRuntimeConfig(s);
   if (!rt.enabled || !rt.ready || !rt.signupAlertsEnabled) return { skipped: true };
   return dispatchTelegramToAdmins(formatTelegramSignupAlert(user), { kind: 'signup' });
+}
+
+const anomalyActivity = new Map();
+const anomalyApiCategories = new Map([
+  ['/api/search/run', 'search'], ['/api/search/background', 'search'],
+  ['/api/enrich', 'ai'], ['/api/analyze', 'ai'], ['/api/research/jobs', 'ai']
+]);
+
+function checkNotificationAnomaly(activity) {
+  const state = getAdminState();
+  if (anomalyActivity.size >= 5000 && !anomalyActivity.has(activity.actorKey)) {
+    anomalyActivity.delete(anomalyActivity.keys().next().value);
+  }
+  const result = evaluateAndRecordAnomaly(state, anomalyActivity, activity);
+  if (result.newIncident) {
+    const incident = result.newIncident;
+    trackSlackAlert((async () => {
+      await saveAdminState(true);
+      const config = resolveTelegramRuntimeConfig(state);
+      if (!config.enabled || !config.ready || !config.anomalyAlertsEnabled) return;
+      await dispatchTelegramToAdmins(formatTelegramAnomalyAlert({
+        category: incident.category, reason: incident.reason, route: incident.route, time: incident.time
+      }), { kind: 'anomaly', severity: 'warn' });
+      await saveAdminState(true);
+    })());
+  }
+  return result;
 }
 
 async function notifyTelegramOnOutage(info = {}) {
@@ -3624,17 +3765,16 @@ async function checkScheduledTelegramDigests(nowMs = Date.now()) {
     if (errorDigestDue) {
       const snapshot = pendingErrors.map(item => ({ ...item }));
       const res = await dispatchTelegramToAdmins(
-        formatTelegramErrorDigest(snapshot, rt.errorDigestInterval || '30m'),
+        formatTelegramErrorDigest(safeTelegramDigestItems(snapshot), rt.errorDigestInterval || '30m'),
         { kind: 'error_digest' }
       );
       if (res.ok) {
         removeFlushedPendingTelegramErrors(s, snapshot);
-        saveAdminState(false).catch(() => {});
       }
       sent.push({ kind: 'error_digest', ok: res.ok, count: snapshot.length });
     }
     if (summaryDue || reportDue) {
-      const overview = await computeAdminOverview();
+      const overview = await computeAdminOverview({ reloadState: false });
       if (summaryDue) {
         const label = rt.summaryInterval === 'hourly'
           ? 'Hourly Ops Summary'
@@ -3654,6 +3794,44 @@ async function checkScheduledTelegramDigests(nowMs = Date.now()) {
   } finally {
     telegramDigestTickRunning = false;
   }
+}
+
+let notificationTickRunning = false;
+async function runScheduledNotifications() {
+  if (notificationTickRunning) return { skipped: true };
+  notificationTickRunning = true;
+  try {
+    if (supabaseConfigured && isServerless) {
+      // The lease lasts longer than the Vercel function timeout and recovers automatically.
+      const [lease] = await discoveryRows('notification_scheduler', {
+        id: 'eq.global', lease_until: 'lt.' + new Date().toISOString()
+      }, 'PATCH', { lease_until: new Date(Date.now() + 70_000).toISOString() });
+      if (!lease) return { skipped: true };
+      try {
+        return await deliverScheduledNotifications();
+      } finally {
+        await discoveryRows('notification_scheduler', {
+          id: 'eq.global', lease_until: 'eq.' + lease.lease_until
+        }, 'PATCH', { lease_until: new Date().toISOString() }).catch(() => {});
+      }
+    }
+    return await deliverScheduledNotifications();
+  } finally {
+    notificationTickRunning = false;
+  }
+}
+
+async function deliverScheduledNotifications() {
+  await loadAdminState({ strict: true });
+  const [slack, telegram] = await Promise.allSettled([
+    flushSlackActivity({ scheduled: true }), checkScheduledTelegramDigests()
+  ]);
+  const [telemetry] = await Promise.allSettled([flushSlackTelemetry()]);
+  const ok = slack.status === 'fulfilled' && slack.value?.ok !== false &&
+    telegram.status === 'fulfilled' && !telegram.value?.sent?.some(item => !item.ok) && telemetry.status === 'fulfilled' && telemetry.value?.ok !== false;
+  getAdminState().opsMeta.notificationSchedule = { time: new Date().toISOString(), ok };
+  await saveAdminState(true);
+  return { ok, slack: slack.value || null, telemetry: telemetry.value || null, telegram: telegram.value?.sent || [] };
 }
 
 async function runSelfHealingCycle({ reason = 'manual_probe', forceResetCircuit = false } = {}) {
@@ -3689,7 +3867,7 @@ async function runSelfHealingCycle({ reason = 'manual_probe', forceResetCircuit 
   }
   healthProbeCache.python.at = 0;
   healthProbeCache.gemini.at = 0;
-  healthProbeCache.huggingface.at = 0;
+  healthProbeCache.huggingface.value = null;
   if (recoveredTasks > 0 || reason === 'manual_status_probe') {
     recordStatusIncident({
       component: 'watchdog',
@@ -3866,9 +4044,9 @@ async function buildLiveSystemStatus({ runProbes = false, windowKey = '7d' } = {
   };
 }
 
-export async function computeAdminOverview() {
+export async function computeAdminOverview({ reloadState = true } = {}) {
   const dbStart = Date.now();
-  await loadAdminState();
+  if (reloadState) await loadAdminState();
   const s = getAdminState();
   const catalog = getEffectiveTierCatalog();
   const today = todayUsageDate();
@@ -4198,6 +4376,8 @@ export async function computeAdminOverview() {
       slack: publicSlackConfig(s.opsConfig.slack)
     },
     opsMeta: s.opsMeta,
+    notificationDeliveries: notificationDeliveryHistory(s),
+    notificationSchedule: s.opsMeta.notificationSchedule || null,
     aiSpending,
     unusualUsageEvents: (s.unusualUsageEvents || []).slice(0, 50),
     activeThrottles: s.activeThrottles || {},
@@ -4403,8 +4583,11 @@ const files = {
   '/intelligence.mjs': ['intelligence.mjs', 'text/javascript; charset=utf-8'],
   '/csv.mjs': ['csv.mjs', 'text/javascript; charset=utf-8'],
   '/sender-identity.mjs': ['sender-identity.mjs', 'text/javascript; charset=utf-8'],
+  '/inbox-state.mjs': ['inbox-state.mjs', 'text/javascript; charset=utf-8'],
   '/tags.mjs': ['tags.mjs', 'text/javascript; charset=utf-8'],
   '/timeline.mjs': ['timeline.mjs', 'text/javascript; charset=utf-8'],
+  '/campaign-safety.mjs': ['campaign-safety.mjs', 'text/javascript; charset=utf-8'],
+    '/dossier-review.mjs': ['dossier-review.mjs', 'text/javascript; charset=utf-8'],
   '/business-import.csv': ['business-import.csv', 'text/csv; charset=utf-8'],
   '/favicon.svg': ['favicon.svg', 'image/svg+xml'],
   '/favicon.ico': ['logo.png', 'image/png'],
@@ -4418,8 +4601,8 @@ const validEmail = value => typeof value === 'string' && value.length <= 254 && 
 const jsonHeaders = { 'Content-Type': 'application/json' };
 const maxAge = 30 * 24 * 60 * 60 * 1000;
 
-function fail(status, message) {
-  throw Object.assign(new Error(message), { status });
+function fail(status, message, code) {
+  throw Object.assign(new Error(message), { status, ...(code ? { code } : {}) });
 }
 
 function getRequestOrigin(req) {
@@ -5472,8 +5655,10 @@ async function resolveCityCoords(city = '') {
     });
     if (res.ok) {
       const data = await res.json();
-      if (data?.[0]?.lat && data?.[0]?.lon) {
-        const coords = { lat: Number(data[0].lat).toFixed(5), lon: Number(data[0].lon).toFixed(5) };
+      const latitude = Number.parseFloat(data?.[0]?.lat);
+      const longitude = Number.parseFloat(data?.[0]?.lon);
+      if (Number.isFinite(latitude) && Number.isFinite(longitude)) {
+        const coords = { lat: latitude, lon: longitude };
         cityCoordsCache.set(key, coords);
         return coords;
       }
@@ -6391,6 +6576,7 @@ export function createScrapeContinuationToken(payload = {}) {
   return sealCookie({
     purpose: 'scrape_relay',
     uid: String(payload.uid || ''),
+    runId: String(payload.runId || ''),
     industry: String(payload.industry || '').trim(),
     city: String(payload.city || '').trim(),
     rankMode: String(payload.rankMode || 'all'),
@@ -7302,6 +7488,7 @@ export async function streamSearch(res, industry, city, rankMode = 'all', reserv
 
     const relayToken = extraOpts.relayToken || createScrapeContinuationToken({
       uid: extraOpts.userId || '',
+      runId: extraOpts.runId,
       industry: cleanIndustry,
       city: cleanCity,
       rankMode,
@@ -7319,6 +7506,7 @@ export async function streamSearch(res, industry, city, rankMode = 'all', reserv
       startStage,
       totalStages: stages.length,
       chunkBudgetMs,
+      ...(extraOpts.runId ? { searchRunId: extraOpts.runId } : {}),
       relayToken
     });
 
@@ -7328,6 +7516,7 @@ export async function streamSearch(res, industry, city, rankMode = 'all', reserv
     let emittedInChunk = 0;
     const baseFoundCount = Math.max(0, Number(extraOpts.totalFoundSoFar) || 0);
     let stopped = false;
+    let failed = false;
 
     const telemetry = {
       queriesGenerated: 0,
@@ -7360,6 +7549,7 @@ export async function streamSearch(res, industry, city, rankMode = 'all', reserv
       : (['root_only', 'skip', 'include'].includes(extraOpts.ecommerceRootMode) ? extraOpts.ecommerceRootMode : 'root_only');
 
     const emitBusinesses = async items => {
+      extraOpts.workerSignal?.throwIfAborted();
       const deduped = [];
       for (const item of items) {
         if (!item) continue;
@@ -7393,7 +7583,9 @@ export async function streamSearch(res, industry, city, rankMode = 'all', reserv
           continue;
         }
         const host = normalizedItem.website ? websiteIdentity(publicWebsite(normalizedItem.website)) : '';
-        const dedupeKey = normalizeBusinessDedupeKey(normalizedItem);
+        const dedupeKey = extraOpts.saveBackgroundBatch
+          ? backgroundDiscoveryKey(normalizedItem)
+          : normalizeBusinessDedupeKey(normalizedItem);
         if (dedupeKey && emittedRecordsByKey.has(dedupeKey) && !normalizedItem.redditMeta) {
           const merged = mergeBusinessRecords(emittedRecordsByKey.get(dedupeKey), normalizedItem);
           emittedRecordsByKey.set(dedupeKey, merged);
@@ -7411,18 +7603,27 @@ export async function streamSearch(res, industry, city, rankMode = 'all', reserv
         deduped.push(normalizedItem);
       }
       if (closed || !deduped.length) return 0;
-      let granted;
+      let accepted;
+      let limitReached;
       try {
-        granted = await reserveResults(deduped.length);
+        if (extraOpts.saveBackgroundBatch) {
+          ({ accepted, limited: limitReached } = await extraOpts.saveBackgroundBatch(deduped));
+        } else {
+          const granted = await reserveResults(deduped.length);
+          accepted = deduped.slice(0, granted);
+          limitReached = granted < deduped.length;
+        }
       } catch (error) {
+        if (extraOpts.saveBackgroundBatch) throw error;
         stopped = true;
+        failed = true;
         sendEvent({ type: 'error', error: error.message || 'Usage is temporarily unavailable.' });
         return 0;
       }
-      for (const item of deduped.slice(0, granted)) {
+      for (const item of accepted) {
         emittedInChunk++;
         if (item.discoveryProvider) telemetry.providersUsed.add(item.discoveryProvider);
-        upsertB2bCompanyRecord(item);
+        if (!extraOpts.saveBackgroundBatch) upsertB2bCompanyRecord(item);
         sendEvent({
           type: 'business',
           item,
@@ -7430,11 +7631,11 @@ export async function streamSearch(res, industry, city, rankMode = 'all', reserv
         });
       }
       emitTelemetry();
-      if (granted < deduped.length) {
+      if (limitReached) {
         stopped = true;
         sendEvent({ type: 'limit', message: 'Daily search result limit reached. Your allowance resets at midnight UTC.' });
       }
-      return granted;
+      return accepted.length;
     };
 
     if (startStage === 0 && subLocations.length > 1) {
@@ -7457,6 +7658,7 @@ export async function streamSearch(res, industry, city, rankMode = 'all', reserv
 
     const chunkStartedAt = Date.now();
     for (let s = startStage; s < stages.length; s++) {
+      extraOpts.workerSignal?.throwIfAborted();
       if (closed || stopped) break;
       const stg = stages[s];
       sendEvent({
@@ -7475,13 +7677,15 @@ export async function streamSearch(res, industry, city, rankMode = 'all', reserv
           sendEvent,
           telemetry,
           emitTelemetry,
-          isStopped: () => closed || stopped,
+          isStopped: () => closed || stopped || Boolean(extraOpts.workerSignal?.aborted),
           getTotalFound: () => baseFoundCount + emittedInChunk
         });
-      } catch {
+      } catch (error) {
+        if (extraOpts.saveBackgroundBatch) throw error;
         telemetry.errorsSkipped++;
         emitTelemetry();
       }
+      extraOpts.workerSignal?.throwIfAborted();
 
       if (closed || stopped) break;
 
@@ -7494,7 +7698,8 @@ export async function streamSearch(res, industry, city, rankMode = 'all', reserv
       });
 
       const elapsed = Date.now() - chunkStartedAt;
-      if (s + 1 < stages.length && elapsed >= chunkBudgetMs) {
+      if (s + 1 < stages.length && (elapsed >= chunkBudgetMs || s - startStage + 1 >= (extraOpts.maxStagesPerChunk || Infinity))) {
+        await extraOpts.recordOutcome?.('continuing', emittedInChunk, s + 1);
         sendEvent({
           type: 'continue',
           nextStage: s + 1,
@@ -7512,11 +7717,10 @@ export async function streamSearch(res, industry, city, rankMode = 'all', reserv
     if (startStage === 0 && grandTotal === 0 && !closed && !stopped) {
       await onFailure?.();
     }
-    sendEvent({
-      type: 'done',
-      totalFound: grandTotal,
-      completedStages: stages.length
-    });
+    await extraOpts.recordOutcome?.(closed ? 'interrupted' : failed ? 'failed' : stopped ? 'limited' : 'completed', emittedInChunk, stages.length);
+    if (!stopped && !closed) {
+      sendEvent({ type: 'done', totalFound: grandTotal, completedStages: stages.length });
+    }
     if (!res.writableEnded) res.end();
   } finally {
     clearInterval(heartbeatTimer);
@@ -7623,6 +7827,348 @@ async function googlePlacesReferences(term, city) {
   }));
 }
 
+async function beginDiscoveryHistory(userId, { industry, city = '', country = '', state = '', mode }) {
+  const id = randomUUID();
+  const now = new Date().toISOString();
+  await discoveryRows('runs', {}, 'POST', {
+    id, user_id: userId, industry: industry.slice(0, 60), city: city.slice(0, 100),
+    country: country.slice(0, 100), state: state.slice(0, 100), status: 'running',
+    telemetry: { mode }, created_at: now, updated_at: now
+  }, 'return=minimal');
+  return id;
+}
+
+async function updateDiscoveryHistory(userId, runId, mode, status, resultsInChunk = 0, stage = 0) {
+  try {
+    await discoveryRows('runs', {
+      id: 'eq.' + runId, user_id: 'eq.' + userId, status: 'in.(running,continuing,interrupted)'
+    }, 'PATCH', {
+      status, telemetry: { mode, resultsInChunk, stage }, updated_at: new Date().toISOString()
+    }, 'return=minimal');
+  } catch {
+    console.warn('Could not update the discovery history status.');
+  }
+}
+
+function backgroundDiscoveryKey(item) {
+  return normalizeBusinessDedupeKey({ ...item, source: '' }) || String(item.id || '');
+}
+
+async function saveBackgroundDiscoveryBatch(run, account, quota, knownKeys, items) {
+  const candidates = new Map();
+  for (const item of items) {
+    const key = backgroundDiscoveryKey(item);
+    if (!key || knownKeys.has(key) || candidates.has(key)) continue;
+    const id = 'discovery-' + createHash('sha256').update(key).digest('hex');
+    candidates.set(key, { ...item, id, folder: run.background.folder, discoveryRunId: run.id, savedAt: Date.now() });
+  }
+  const leads = [...candidates.values()];
+  let savedIds;
+  let limited;
+  if (supabaseConfigured) {
+    const response = await fetch(supabaseUrl + '/rest/v1/rpc/jobhunta_save_background_results', {
+      method: 'POST', headers: supabaseHeaders(), signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({
+        p_run_id: run.id, p_owner: run.user_id, p_lease: run.lease_until,
+        p_day: todayUsageDate(), p_limit: quota.dailyResultLimit,
+        p_leads: leads.map(lead => leadToSupabaseRow(lead, run.user_id))
+      })
+    });
+    if (!response.ok) throw new Error('Could not save background discovery results.');
+    const saved = await response.json();
+    const databaseIds = new Set(saved.ids);
+    savedIds = new Set(leads.filter(lead => databaseIds.has(dbRowId(run.user_id, lead.id))).map(lead => lead.id));
+    limited = saved.limited;
+  } else {
+    // The local process owns the lease and updates leads and quota together before yielding.
+    const current = store.localDiscovery.runs.find(item => item.id === run.id && item.user_id === run.user_id);
+    if (current?.status !== 'running' || current.lease_until !== run.lease_until || Date.parse(run.lease_until) <= Date.now()) {
+      throw new Error('Background search lease expired.');
+    }
+    const ws = getWorkspace(run.user_id);
+    const existing = new Set(ws.leads.map(backgroundDiscoveryKey));
+    const usage = getUserQuotaStatus(account);
+    let used = usage.resultsToday;
+    savedIds = new Set();
+    for (const [key, lead] of candidates) {
+      if (usage.dailyResultLimit !== null && used >= usage.dailyResultLimit) break;
+      if (existing.has(key)) continue;
+      ws.leads.unshift(lead);
+      savedIds.add(lead.id);
+      used++;
+    }
+    if (savedIds.size) {
+      Object.assign(account, {
+        usage_date: usage.usageDate, searches_today: usage.searchesToday,
+        emails_today: usage.emailsToday, results_today: used
+      });
+      current.background.savedCount = (current.background.savedCount || 0) + savedIds.size;
+      await saveStore(run.user_id);
+    }
+    limited = usage.dailyResultLimit !== null && used >= usage.dailyResultLimit;
+  }
+  for (const key of candidates.keys()) knownKeys.add(key);
+  return { accepted: leads.filter(lead => savedIds.has(lead.id)), limited };
+}
+
+// Read only a run's own leads, never another workspace's records.
+async function backgroundRunLeadRows(userId, runId, { offset = 0, limit = 100 } = {}) {
+  if (!supabaseConfigured) {
+    return getWorkspace(userId).leads.filter(lead => lead.discoveryRunId === runId)
+      .sort((x,y) => Number(x.savedAt || 0) - Number(y.savedAt || 0) || String(x.id).localeCompare(String(y.id)))
+      .slice(offset, offset + limit).map(lead => ({ lead }));
+  }
+  const params = new URLSearchParams({
+    user_id: 'eq.' + userId, 'data->>discoveryRunId': 'eq.' + runId,
+    select: '*', order: 'data->>savedAt.asc,id.asc', limit: String(limit), offset: String(offset)
+  });
+  const response = await fetch(supabaseUrl + '/rest/v1/jobhunta_leads?' + params, {
+    headers: supabaseHeaders(), signal: AbortSignal.timeout(7000)
+  });
+  if (!response.ok) throw new Error('Search results are temporarily unavailable.');
+  const rows = await response.json();
+  if (!Array.isArray(rows)) throw new Error('Invalid search result response.');
+  return rows.map(row => ({ row, lead: supabaseRowToLead(row, userId) }));
+}
+
+async function nextBackgroundInspectionBatch(run, max = 6) {
+  const selected = [];
+  for (let offset = 0; ; offset += 100) {
+    const rows = await backgroundRunLeadRows(run.user_id, run.id, { offset, limit: 100 });
+    for (const entry of rows) {
+      const lead = entry.lead;
+      if (!lead.discoveryInspectionAttempted && ((lead.website && !lead.inspected && publicWebsite(lead.website)) || (lead.email && !lead.emailVerificationCheckedAt))) selected.push(entry);
+      if (selected.length >= max) return selected;
+    }
+    if (rows.length < 100) return selected;
+  }
+}
+
+async function completeBackgroundInspection(run, entry, inspectWebsite, verifyMx=verifyEmailDomainMx) {
+  const lead = entry.lead;
+  let inspected = {};
+  try {
+    if(lead.website && !lead.inspected) inspected = await inspectWebsite(lead.website, {
+      industry: run.industry, searchLocation: run.city, timeoutMs: 3000,
+      checkCname: false, combContactPages: true
+    }) || {};
+  } catch {}
+  if (Date.parse(run.lease_until) <= Date.now()) return;
+  const patch = cleanLeadEnrichmentPatch(inspected.inspected ? inspected : {});
+  const official=confirmedAuditWebsite({...lead,...patch,website:inspected.website||lead.website});
+  if(official && official!==lead.website){patch.discoveredUrl=lead.discoveredUrl||lead.website;patch.website=official;}
+  const sources={...(lead.emailSources||{}),...(inspected.emailSources||{})};
+  if(lead.email && !sources[lead.email] && lead.source && publicWebsite(lead.source))sources[lead.email]=lead.source;
+  const candidates=[...new Set([lead.email,...(lead.emails||[]),inspected.email,...(inspected.emails||[])].filter(Boolean))];
+  const verified=await verifyDiscoveredBusinessEmails(candidates,sources,official||lead.website||'',verifyMx);
+  const verifiedSources=Object.fromEntries(Object.entries(verified.emailVerification).map(([email,check])=>[email,check.source]));
+  Object.assign(patch,{emails:verified.emails,emailSources:{...(lead.email&&lead.emailSources?.[lead.email]?{[lead.email]:lead.emailSources[lead.email]}:{}),...verifiedSources},emailVerification:verified.emailVerification,emailVerificationCheckedAt:verified.emailVerificationCheckedAt});
+  if(lead.email){
+    delete patch.email;
+    const own=verified.emailVerification[String(lead.email).toLowerCase()];
+    if(own && !['verified_active','bounced'].includes(lead.emailStatus))Object.assign(patch,{emailStatus:own.status,mxValid:own.mxValid,mxHost:own.mxHost});
+  }else Object.assign(patch,{email:verified.email,emailStatus:verified.emailStatus,mxValid:verified.mxValid,mxHost:verified.mxHost});
+  if(lead.phone)delete patch.phone;
+  const updated = { ...lead, ...patch, inspected: Boolean(lead.inspected || inspected.inspected), discoveryInspectionAttempted: true };
+  const owner = { id:'eq.' + run.id, user_id:'eq.' + run.user_id, lease_until:'eq.' + run.lease_until, status:'eq.running' };
+  if (!(await discoveryRows('runs', owner)).length) return;
+  if (supabaseConfigured) {
+    const params = new URLSearchParams({ user_id: 'eq.' + run.user_id, id:'eq.' + entry.row.id, updated_at:'eq.' + entry.row.updated_at });
+    const row = leadToSupabaseRow(updated, run.user_id);
+    const response = await fetch(supabaseUrl + '/rest/v1/jobhunta_leads?' + params, {
+      method:'PATCH', headers:supabaseHeaders({Prefer:'return=minimal'}), signal:AbortSignal.timeout(7000),
+      body:JSON.stringify({ email: row.email, phone: row.phone, website:row.website, platform: row.platform, data: row.data, updated_at:row.updated_at })
+    });
+    if (!response.ok) throw new Error('Could not save website details.');
+  } else {
+    const ws = getWorkspace(run.user_id);
+    const current = ws.leads.find(x => x.id === lead.id && x.discoveryRunId === run.id);
+    if (!current || current.website !== lead.website) return;
+    const localPatch = { ...patch };
+    if (current.email) delete localPatch.email;
+    if (current.phone) delete localPatch.phone;
+    Object.assign(current, localPatch, { inspected: updated.inspected, discoveryInspectionAttempted:true });
+    await saveStore(run.user_id, {upsertIds:[lead.id]});
+  }
+}
+
+export function searchCoverageForTier(level) {
+  return Number(level) >= 4 ? 'Comprehensive' : Number(level) >= 2 ? 'Expanded' : 'Essential';
+}
+
+const popularIndustryNames = new Map(Object.keys(industries).map(name => [name.toLowerCase(), name]));
+export function aggregatePopularIndustries(rows, now = Date.now()) {
+  const cutoff = now - 30 * 86400000;
+  const buckets = new Map();
+  for (const row of rows || []) {
+    const category = popularIndustryNames.get(String(row.industry || '').trim().toLowerCase());
+    if (!category || !row.user_id || !Number.isFinite(Date.parse(row.created_at)) || Date.parse(row.created_at) < cutoff) continue;
+    if (!['completed','limited','queued','running','continuing'].includes(row.status)) continue;
+    const bucket = buckets.get(category) || {category, users:new Set(), searches:0};
+    bucket.users.add(String(row.user_id)); bucket.searches++; buckets.set(category,bucket);
+  }
+  return [...buckets.values()].filter(b => b.users.size >= 3)
+    .sort((x,y) => y.users.size-x.users.size || y.searches-x.searches || x.category.localeCompare(y.category))
+    .slice(0,5).map(b=>b.category);
+}
+let popularIndustryCache = { expires:0, categories:[] };
+async function popularDiscoveryIndustries() {
+  if (popularIndustryCache.expires > Date.now()) return popularIndustryCache.categories;
+  let rows = [];
+  if (!supabaseConfigured) rows = store.localDiscovery?.runs || [];
+  else {
+    const cutoff = new Date(Date.now()-30*86400000).toISOString();
+    for (let offset=0; offset<10000; offset+=1000) {
+      const params = new URLSearchParams({select:'industry,user_id,created_at,status',created_at:'gte.'+cutoff,order:'created_at.desc,id.desc',limit:'1000',offset:String(offset)});
+      const response = await fetch(supabaseUrl + '/rest/v1/jobhunta_discovery_runs?' + params,{
+        headers:supabaseHeaders(),signal:AbortSignal.timeout(6000)
+      });
+      if (!response.ok) throw new Error('Search trends are temporarily unavailable.');
+      const page = await response.json();
+      if (!Array.isArray(page)) throw new Error('Invalid search trends.');
+      rows.push(...page);
+      if (page.length < 1000) break;
+      // Do not present a partial aggregate as overall popularity.
+      if (offset === 9000) return [];
+    }
+  }
+  const categories = aggregatePopularIndustries(rows);
+  popularIndustryCache = {expires:Date.now()+300000,categories};
+  return categories;
+}
+
+export async function processBackgroundDiscoveryRun(runId, { customStages, inspectWebsite, verifyMx } = {}) {
+  const now = new Date().toISOString();
+  const due = { status: 'in.(queued,running)', background: 'not.is.null', next_run_at: 'lte.' + now,
+    or: `(lease_until.is.null,lease_until.lt.${now})` };
+  const lease = new Date(Date.now() + 65_000).toISOString();
+  const [run] = await discoveryRows('runs', { ...due, id: 'eq.' + runId }, 'PATCH', {
+    status: 'running', lease_until: lease, updated_at: now
+  });
+  if (!run?.background) return null;
+  const owner = { id: 'eq.' + run.id, user_id: 'eq.' + run.user_id, lease_until: 'eq.' + run.lease_until, status: 'eq.running' };
+  const checkpoint = async (outcome, nextStage = run.background.stage, attempts = 0, changes = {}) => {
+    const [latest] = await discoveryRows('runs', owner);
+    if (!latest) return null;
+    const pending = ['continuing', 'retry'].includes(outcome);
+    const nextRunAt = pending ? new Date(Date.now() + (outcome === 'retry' ? attempts * 15_000 : 0)).toISOString() : null;
+    const [updated] = await discoveryRows('runs', owner, 'PATCH', {
+      status: pending ? 'queued' : outcome, lease_until: null, next_run_at: nextRunAt,
+      updated_at: new Date().toISOString(),
+      background: { ...latest.background, stage: nextStage, attempts, ...changes }
+    });
+    return updated && { status: updated.status, nextRunAt };
+  };
+  try {
+    const account = await findUserById(run.user_id);
+    if (!account || getUserAdminMeta(run.user_id, account.email).status === 'suspended') return await checkpoint('failed');
+    await loadAdminState();
+    const quota = getUserQuotaStatus(account);
+    if (run.background.phase === 'enrich') {
+      const batch = await nextBackgroundInspectionBatch(run);
+      if (!batch.length) return await checkpoint(run.background.finalStatus || 'completed');
+      const settled = await Promise.allSettled(batch.map(entry => completeBackgroundInspection(run, entry, inspectWebsite || inspectBusinessWebsite, verifyMx||verifyEmailDomainMx)));
+      if (settled.some(result => result.status === 'rejected')) throw new Error('Website details could not be saved.');
+      return await checkpoint('continuing', run.background.stage, 0, {phase:'enrich'});
+    }
+    if (quota.dailyResultLimit !== null && quota.resultsToday >= quota.dailyResultLimit) {
+      if ((!customStages || inspectWebsite) && (await nextBackgroundInspectionBatch(run)).length) return await checkpoint('continuing', run.background.stage, 0, {phase:'enrich',finalStatus:'limited'});
+      return await checkpoint('limited');
+    }
+    const existing = supabaseConfigured
+      ? (await fetchAllLeadRows({ supabaseUrl, userId: run.user_id, headers: supabaseHeaders() }))
+        .map(row => supabaseRowToLead(row, run.user_id))
+      : getWorkspace(run.user_id).leads;
+    const knownKeys = new Set(existing.map(backgroundDiscoveryKey));
+    const job = run.background;
+    const workerSignal = AbortSignal.timeout(45_000);
+    let result;
+    // Reuse discovery's stage engine. A single stage per delivery gives the worker a durable resume point.
+    const sink = { writableEnded: false, writeHead() {}, on() {}, write() {},
+      end() { this.writableEnded = true; } };
+    const stage = streamSearch(sink, run.industry, run.city, job.rankMode, () => 0, null, job.tierLevel, {
+      userId: run.user_id, runId: run.id, startStage: job.stage, maxStagesPerChunk: 1,
+      country: run.country, state: run.state, nonStop: job.nonStop, omnichannelAllowed: job.omnichannelAllowed,
+      ecommerceRootMode: job.ecommerceRootMode, customStages, workerSignal,
+      saveBackgroundBatch: items => saveBackgroundDiscoveryBatch(run, account, quota, knownKeys, items),
+      recordOutcome: async (status, _count, stage) => {
+        if ((!customStages || inspectWebsite) && ['completed','limited'].includes(status) && (await nextBackgroundInspectionBatch(run)).length) {
+          result = await checkpoint('continuing',stage,0,{phase:'enrich',finalStatus:status});
+        } else result = await checkpoint(status, stage);
+      }
+    });
+    let onAbort;
+    const timeout = new Promise((_, reject) => {
+      onAbort = () => reject(workerSignal.reason);
+      workerSignal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      await Promise.race([stage, timeout]);
+    } finally {
+      workerSignal.removeEventListener('abort', onAbort);
+    }
+    return result;
+  } catch {
+    const attempts = (run.background.attempts || 0) + 1;
+    return checkpoint(attempts < 3 ? 'retry' : 'failed', run.background.stage, attempts);
+  }
+}
+
+async function wakeBackgroundDiscovery(runId, nextRunAt = null) {
+  const delayMs = Math.max(0, (Date.parse(nextRunAt || '') || Date.now()) - Date.now());
+  if (!isServerless) {
+    setTimeout(() => {
+      runBackgroundDiscoveryAndContinue(runId).catch(() => console.warn('Background discovery worker could not resume.'));
+    }, delayMs).unref();
+    return true;
+  }
+  const token = process.env.QSTASH_TOKEN?.trim();
+  const secret = process.env.CRON_SECRET?.trim();
+  const origin = process.env.AGENT_WORKER_URL?.trim() || process.env.VERCEL_URL?.trim();
+  if (!token || !secret || !origin) return false;
+  try {
+    const destination = new URL('/api/cron/background-discovery', resolveAgentWorkerDestination(origin));
+    const response = await fetch(`${resolveQstashBaseUrl(process.env.QSTASH_URL)}/v2/publish/${destination.href}`, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(4000),
+      headers: {
+        Authorization: 'Bearer ' + token, 'Content-Type': 'application/json',
+        'Upstash-Forward-Authorization': 'Bearer ' + secret, 'Upstash-Redact-Fields': 'header[Authorization]',
+        'Upstash-Retries': '2', 'Upstash-Timeout': '55s',
+        ...(delayMs ? { 'Upstash-Delay': `${Math.ceil(delayMs / 1000)}s` } : {})
+      },
+      body: JSON.stringify({ runId })
+    });
+    await response.body?.cancel().catch(() => {});
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function runBackgroundDiscoveryAndContinue(runId) {
+  const result = await processBackgroundDiscoveryRun(runId);
+  if (result?.status === 'queued') await wakeBackgroundDiscovery(runId, result.nextRunAt);
+  return result;
+}
+
+async function wakeDueBackgroundDiscovery() {
+  const now = new Date().toISOString();
+  const runs = await discoveryRows('runs', {
+    status: 'in.(queued,running)', background: 'not.is.null', next_run_at: 'lte.' + now,
+    or: `(lease_until.is.null,lease_until.lt.${now})`, order: 'next_run_at.asc', limit: '12'
+  });
+  const background = runs.filter(run => run.background);
+  if (isServerless) {
+    // The recovery cron fans out deliveries. Each HTTP worker still claims its own lease.
+    const wakes = await Promise.all(background.map(run => wakeBackgroundDiscovery(run.id)));
+    const missed = wakes.indexOf(false);
+    if (missed >= 0) await runBackgroundDiscoveryAndContinue(background[missed].id);
+    return wakes.filter(Boolean).length + Number(missed >= 0);
+  }
+  for (const run of background) await wakeBackgroundDiscovery(run.id);
+  return background.length;
+}
+
 async function streamDiscovery(res, params, userId) {
   const options = discoveryOptions(Object.fromEntries(params));
   const online = options.mode === 'online';
@@ -7653,15 +8199,26 @@ async function streamDiscovery(res, params, userId) {
     fail(503, 'Choose a configured source, open the query links in Google, or paste website URLs.');
   }
   const chargedOn = await consumeQuota(userId, 'search');
+  let runId;
+  try {
+    runId = await beginDiscoveryHistory(userId, {
+      industry, city, country: params.get('country') || '', state: params.get('state') || '', mode: 'expanded'
+    });
+  } catch {
+    if (chargedOn) await consumeQuota(userId, 'search', chargedOn).catch(() => {});
+    fail(503, 'Search history is temporarily unavailable. Try the search again.');
+  }
   res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store, no-transform' });
   let stopped = false;
   let placesHalted = false;
   let delivered = 0;
   let successful = false;
+  let failed = false;
+  let disconnected = false;
   const seen = new Set();
   const placeIds = new Set();
   const mapDomains = new Set();
-  res.on('close', () => { stopped = true; });
+  res.on('close', () => { stopped = true; disconnected = true; });
   const send = event => {
     if (!res.destroyed && !res.writableEnded) res.write(JSON.stringify(event) + '\n');
   };
@@ -7763,13 +8320,16 @@ async function streamDiscovery(res, params, userId) {
       }
     }
     if (!successful) {
+      failed = true;
       await consumeQuota(userId, 'search', chargedOn).catch(console.error);
       send({ type: 'error', error: 'No discovery source completed. Check the source activity for details.' });
     }
   } catch (error) {
+    failed = true;
     send({ type: 'error', error: error.message || 'Discovery could not finish.' });
   } finally {
-    send({ type: 'done', totalFound: delivered });
+    await updateDiscoveryHistory(userId, runId, 'expanded', disconnected ? 'interrupted' : failed ? 'failed' : stopped ? 'limited' : 'completed', delivered);
+    if (!stopped && !failed) send({ type: 'done', totalFound: delivered });
     if (!res.destroyed && !res.writableEnded) res.end();
   }
 }
@@ -7848,7 +8408,9 @@ function matchLocalRowFilter(row, filters = {}) {
       if (!anyMatch) return false;
       continue;
     }
-    if (val.startsWith('eq.')) {
+    if (val === 'not.is.null') {
+      if (row[key] == null) return false;
+    } else if (val.startsWith('eq.')) {
       if (String(row[key] ?? '') !== val.slice(3)) return false;
     } else if (val.startsWith('lte.')) {
       if (String(row[key] ?? '') > val.slice(4)) return false;
@@ -8180,10 +8742,28 @@ export function computeResearchCapacityForecast({
   };
 }
 
+// One lead must not be manually queued into two active research engines.
+export function sameResearchBusiness(left={},right={}) {
+  if(left?.id&&right?.id&&String(left.id)===String(right.id))return true;
+  const keys=new Set(discoveryIdentity({...left,website:selectAuditWebsite(left)}));
+  return discoveryIdentity({...right,website:selectAuditWebsite(right)}).some(key=>keys.has(key));
+}
+export function activeBusinessResearch(business, jobs=[], kind='agent') {
+  const statuses=kind==='agent'?['queued','running','paused']:['queued','evidence'];
+  return (Array.isArray(jobs)?jobs:[]).some(job=>statuses.includes(kind==='agent'?job.status:job.stage)&&sameResearchBusiness(business,job.business||{}));
+}
+async function activeScheduledResearchJobs(userId) {
+  return discoveryRows('research_jobs',{user_id:'eq.'+userId,stage:'in.(queued,evidence)',select:'business,stage,fingerprint',limit:'2000'});
+}
+async function activeAgentResearchRuns(userId) {
+  return discoveryRows('agent_runs',{user_id:'eq.'+userId,status:'in.(queued,running,paused)',select:'business,status,id',limit:'2000'});
+}
+
 export function previewFolderResearch({
   leads = [],
   folderName = '',
   existingJobs = [],
+  existingAgentRuns = [],
   registry = {},
   config = createDefaultResearchConfig(),
   excludeTermsOverride = undefined,
@@ -8228,7 +8808,8 @@ export function previewFolderResearch({
     unidentifiable: 0,
     existingActive: 0,
     existingReady: 0,
-    existingNeedsAttention: 0
+    existingNeedsAttention: 0,
+    activeInvestigation:0
   };
 
   for (const lead of folderLeads) {
@@ -8236,7 +8817,7 @@ export function previewFolderResearch({
       id: lead.id,
       name: String(lead.name || 'Unnamed Business').trim(),
       city: String(lead.city || '').trim(),
-      website: String(lead.website || '').trim(),
+      website: selectAuditWebsite(lead),
       industry: String(lead.industry || '').trim(),
       source: String(lead.source || '').trim(),
       address: String(lead.address || '').trim(),
@@ -8318,6 +8899,9 @@ export function previewFolderResearch({
       continue;
     }
 
+    if(activeBusinessResearch(business,existingAgentRuns,'agent')){
+      breakdown.activeInvestigation++;excluded.push({fingerprint,leadId:lead.id,business,reason:'Already in an active Agent Studio investigation'});continue;
+    }
     willQueue.push({
       fingerprint,
       leadId: lead.id,
@@ -9222,12 +9806,24 @@ export async function runResearchJob(job, opts = {}) {
       const evidenceSignal = opts.signal
         ? AbortSignal.any([opts.signal, AbortSignal.timeout(evBudgetMs)])
         : AbortSignal.timeout(evBudgetMs);
-      evidence = await collectFn(job.business, evidenceSignal, {
+      const previousEvidence=evidence;
+      // A deep crawl with no reachable pages and many recorded failures is not
+      // evidence that the site is broken. Stop visiting it and move to public search.
+      const stopEmptyCrawl = crawlContinuation && Number(evidence?.pagesScanned||0)===0 && Number(evidence?.crawlFailedPageCount||0)>=5;
+      evidence = stopEmptyCrawl ? {...evidence,crawlIncomplete:false,crawlCheckpoint:null,crawlStoppedReason:'No website pages were accessible; continuing with public research.'} : await collectFn(job.business, evidenceSignal, {
         mode: jobMode,
         pass: nextPass,
         priorEvidence: evidence,
         maxCrawlPages: researchCfg.websiteCrawlMaxPages
       });
+      if (crawlContinuation && evidence?.crawlIncomplete) {
+        const sameProgress= ['pagesScanned','crawlFailedPageCount','crawlQueueRemaining'].every(k=>Number(previousEvidence?.[k]||0)===Number(evidence?.[k]||0));
+        const stagnant = sameProgress ? Number(previousEvidence?.crawlStagnantCount||0)+1 : 0;
+        evidence={...evidence,crawlStagnantCount:stagnant};
+        if(stagnant>=3 || (Number(evidence.pagesScanned||0)===0 && Number(evidence.crawlFailedPageCount||0)>=5)){
+          evidence={...evidence,crawlIncomplete:false,crawlCheckpoint:null,crawlStoppedReason:'Website crawl stopped after unavailable pages or no progress; public research continues.'};
+        }
+      }
       if (jobMode === 'deep' && evidence && typeof evidence === 'object' && !evidence.pass) {
         evidence = { ...evidence, mode: 'deep', pass: nextPass, targetPasses: 2 };
       }
@@ -9618,8 +10214,11 @@ function createBusinessAgentRegistry({ userId, account, workspace, repository, d
             const nextDelayMs = outcome.outcome === 'deferred' && job?.stage === 'evidence' ? 2_000 : 15_000;
             return {
               __checkpoint: true,
-              checkpoint: { fingerprint, stage: job?.stage || outcome.stage || 'queued' },
-              availableAt: new Date(Date.now() + nextDelayMs).toISOString(),
+              checkpoint: { fingerprint, stage: job?.stage || outcome.stage || 'queued',
+                progress:{pass:job?.evidence?.pass || 0,pages:job?.evidence?.pagesScanned||0,sources:job?.evidence?.sources?.length||0,failures:job?.evidence?.crawlFailedPageCount||0,pending:job?.evidence?.crawlQueueRemaining||0,stagnant:job?.evidence?.crawlStagnantCount||0},
+                waitingLease:job?.lease_until||null },
+
+              availableAt: new Date(Math.max(Date.now()+nextDelayMs, (Date.parse(job?.lease_until||'')||0)+1000)).toISOString(),
               message: 'Research evidence saved; the next worker step will resume this business.'
             };
           }
@@ -9648,10 +10247,11 @@ function createBusinessAgentRegistry({ userId, account, workspace, repository, d
         ))
       };
     },
-    async website_audit({ context, checkpoint, signal }) {
-      if (!context.business.website) return { summary: 'No public website was supplied.', status: 'unavailable', sources: [], report: null };
+    async website_audit({ context, checkpoint, signal, task }) {
+      if (!context.business.website) return unavailableWebsiteAudit('');
       const researchConfig = normalizeResearchConfig(workspace.settings?.researchConfig);
-      const inspected = await fetchWebsiteEmails(context.business.website, {
+      let inspected;
+      try { inspected = await fetchWebsiteEmails(context.business.website, {
         deepCrawl: true,
         businessName: context.business.name || '',
         lead: context.business,
@@ -9668,6 +10268,13 @@ function createBusinessAgentRegistry({ userId, account, workspace, repository, d
           created_at: new Date().toISOString()
         })
       });
+      } catch (error) {
+        if (!shouldFinalizeUnavailableAudit(error,task)) throw error;
+        const partial = unavailableWebsiteAudit(context.business.website,error);
+        await repository.saveAudit(context.runId,String(context.business.website).toLowerCase(),partial.report);
+        await repository.appendActivity(context.runId,{type:'website_audit_unavailable',task_key:'website_audit',message:partial.summary,created_at:new Date().toISOString()});
+        return partial;
+      }
       if (inspected.crawlReport?.hasMore && inspected.crawlCheckpoint) {
         return {
           __checkpoint: true,
@@ -9703,11 +10310,12 @@ function createBusinessAgentRegistry({ userId, account, workspace, repository, d
       const crawlSummary = inspected.crawlReport
         ? ` Deep crawl visited ${inspected.crawlReport.pagesVisited || 0} pages${inspected.crawlReport.pageLimitReached ? ' (page limit reached)' : inspected.crawlReport.timeLimitReached ? ' (worker time limit reached)' : ''}.`
         : '';
-      return { summary: (auditReport?.overview || `Website inspection ${inspected.inspected ? 'completed' : 'could not inspect this site'}.`) + crawlSummary, status: inspected.inspected ? 'complete' : 'unavailable', report: audit, sources, lead };
+      return { summary: (auditReport?.overview || `Website inspection ${auditReport ? 'completed' : 'could not inspect this site'}.`) + crawlSummary, status: auditReport ? 'complete' : 'unavailable', report: audit, sources, lead };
     },
     async marketing_intelligence({ context }) {
       const research = context.results.business_research || {};
       const audit = context.results.website_audit || {};
+      if (audit.partial) return {summary:'Website-dependent marketing signals were not assessed. Review the collected business and competitor evidence.',status:'unavailable',partial:true,gaps:[],findings:[],sourceCount:research.sources?.length || 0};
       const lead = { ...context.business, ...(audit.lead || {}), auditReport: audit.report?.auditReport || audit.report };
       const insights = buildLeadIntelligence(lead, workspace.settings || {}, '', '', 5);
       return { summary: insights.overview || 'Marketing signals reviewed.', gaps: insights.gaps || [], findings: insights.auditFindingDetails || [], angle: insights.angle || '', sourceCount: research.sources?.length || 0 };
@@ -9752,6 +10360,7 @@ function createBusinessAgentRegistry({ userId, account, workspace, repository, d
       };
     },
     async business_strategy({ context, signal }) {
+      if (context.results.website_audit?.partial) return {summary:'Partial research is ready for human review. Assess the business and competitor evidence before proposing website-specific improvements.',status:'unavailable',partial:true,opportunities:[],risks:['Website audit unavailable; website health, conversion and technical gaps are not verified.']};
       const cleanText = (v, max) => String(v || '').replace(/[\uD800-\uDFFF]/g, '').replace(/\u0000/g, '').slice(0, max);
       const sources = [
         ...(context.results.business_research?.sources || []),
@@ -9790,6 +10399,7 @@ function createBusinessAgentRegistry({ userId, account, workspace, repository, d
     async outreach({ context, signal }) {
       const cleanText = (v, max) => String(v || '').replace(/[\uD800-\uDFFF]/g, '').replace(/\u0000/g, '').slice(0, max);
       const research = context.results.business_research || {};
+      if (context.results.website_audit?.partial) return {summary:'Outreach held for manual review because the website audit was unavailable.',status:'unavailable',partial:true,draft:null};
       if (research.alreadyContacted) return { summary: 'Outreach held because this business has already been contacted.', draft: null };
       const sources = [
         ...(research.sources || []),
@@ -9939,11 +10549,18 @@ async function persistCompletedAgentRun(runId, repository, workspaceOverride = n
   }
 }
 
+const admitAgentRun = createAgentAdmissionGate();
+
 async function advanceAgentRunForUser(runId, userId, account, workspace, {
   forceDue = false, deadline = Number.POSITIVE_INFINITY, maxParallel = 1,
   minimumTaskBudgetMs = 0, taskTimeoutMs = 25_000
 } = {}) {
   const repository = createWorkspaceAgentRepository(userId);
+  if (deadline - Date.now() < minimumTaskBudgetMs) return {run: await repository.getRun(runId), outcome: 'deferred_budget'};
+  const config = normalizeAgentConfig(workspace.settings?.agentConfig);
+  const timeZone = normalizeResearchConfig(workspace.settings?.researchConfig).timeZone;
+  const admission = await admitAgentRun({userId, runId, repository, config, countStartedToday: () => countAgentRunsStartedToday(repository, timeZone)});
+  if (!admission.admitted) return admission;
   const registry = createBusinessAgentRegistry({ userId, account, workspace, repository, deadline });
   const result = await advanceAgentRun({ runId, repository, registry, forceDue, deadline, maxParallel, minimumTaskBudgetMs, taskTimeoutMs });
   if (result.run?.status === 'complete') await persistCompletedAgentRun(runId, repository, workspace);
@@ -9974,6 +10591,8 @@ function roundRobinAgentRuns(runs, maxRuns, perUserLimit = 3) {
     if (!byUser.has(userId)) byUser.set(userId, []);
     byUser.get(userId).push(run);
   }
+  // Finish admitted runs before taking another business out of the queue.
+  for (const runs of byUser.values()) runs.sort((a,b) => Number(b.status === 'running') - Number(a.status === 'running'));
   const users = [...byUser.keys()];
   const chosen = [];
   const counts = new Map();
@@ -10013,7 +10632,6 @@ export async function processAgentRuns({ deadline = Date.now() + CRON_SAFE_BUDGE
       status: 'in.(queued,running)', order: 'updated_at.asc,created_at.asc', limit: '250'
     });
     const selectedRuns = roundRobinAgentRuns(activeRuns, Math.max(1, Math.min(30, Number(maxRuns) || 12)), 3);
-    const capacityByUser = new Map();
     const accountByUser = new Map();
     const workspaceCache = new Map();
     const maxTasksPerInvocation = 20;
@@ -10038,21 +10656,6 @@ export async function processAgentRuns({ deadline = Date.now() + CRON_SAFE_BUDGE
         }
         const workspace = await loadAgentWorkspace(userId, queuedRun.business || {}, workspaceCache);
         const repository = createWorkspaceAgentRepository(userId);
-        if (!queuedRun.started_at) {
-          let capacity = capacityByUser.get(userId);
-          if (!capacity) {
-            const config = normalizeAgentConfig(workspace.settings?.agentConfig);
-            const timeZone = normalizeResearchConfig(workspace.settings?.researchConfig).timeZone;
-            capacity = { used: await countAgentRunsStartedToday(repository, timeZone), limit: config.dailyRunLimit, timeZone };
-            capacityByUser.set(userId, capacity);
-          }
-          if (capacity.used >= capacity.limit) {
-            outcomes.push({ runId, outcome: 'deferred_daily_cap' });
-            continue;
-          }
-          capacity.used++;
-          await repository.updateRun(runId, { started_at: new Date().toISOString(), updated_at: new Date().toISOString() });
-        }
         let runOutcome = 'deferred_budget';
         let processedThisRun = 0;
         let hasRunnable = false;
@@ -10418,6 +11021,53 @@ function fetchPinnedPublicUrl(urlObj, init = {}) {
   });
 }
 
+export async function fetchPublicEvidenceImage(rawUrl, { lookupFn, request = fetchPinnedPublicUrl } = {}) {
+  const maxBytes = 900 * 1024;
+  const signal = AbortSignal.timeout(6000);
+  let next = rawUrl;
+  for (let hop = 0; hop <= 3; hop++) {
+    const target = await assertSafePublicUrl(next, { lookupFn });
+    signal.throwIfAborted();
+    const response = await request(target, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; JobHuntaEvidence/1.2)',
+        Accept: 'image/jpeg,image/png,image/webp,image/gif'
+      },
+      signal
+    });
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const location = response.headers.get('location');
+      await response.body?.cancel().catch(() => {});
+      if (!location || hop === 3) return null;
+      next = new URL(location, target).href;
+      continue;
+    }
+    const contentType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (!response.ok || !['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(contentType) ||
+        !response.body || Number(response.headers.get('content-length')) > maxBytes) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
+    const reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > maxBytes) return null;
+        chunks.push(value);
+      }
+      return size ? { contentType, bytes: Buffer.concat(chunks, size) } : null;
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  }
+  return null;
+}
+
 export async function isRobotsAllowed(urlObj, opts = {}) {
   try {
     const origin = urlObj.origin;
@@ -10739,9 +11389,11 @@ export async function combRootWebsiteDetails(rootUrlStr, opts = {}) {
   canonicalUrl = structured.canonicalUrl || '';
 
   // Follow priority Contact Us / About pages from footer & navigation when we still need emails or linked contact pages
-  const contactCandidates = (!emails.length ? extracted.contactLinks : extracted.contactLinks.filter(c => c.priority < 4))
-    .slice(0, maxContactPages);
-  if (maxContactPages > 0 && contactCandidates.length && (!emails.length || !contactPage)) {
+  const linked=extracted.contactLinks;
+  const contactFirst=linked.find(c=>/contact|get-in-touch|reach-us|impressum/i.test(new URL(c.url).pathname));
+  const aboutFirst=linked.find(c=>/about|our-story|who-we-are|team/i.test(new URL(c.url).pathname));
+  const contactCandidates=[...new Map([contactFirst,aboutFirst,...linked].filter(Boolean).map(c=>[c.url,c])).values()].slice(0,maxContactPages);
+  if (maxContactPages > 0 && contactCandidates.length) {
     const candidates = contactCandidates;
     const subResults = await Promise.allSettled(
       candidates.map(c =>
@@ -10763,7 +11415,7 @@ export async function combRootWebsiteDetails(rootUrlStr, opts = {}) {
       if (!aboutPage && /about|our-story|who-we-are|team/i.test(subUrl)) aboutPage = subUrl;
       for (const se of extractEmailsFromHtml(subHtml, rootHost)) {
         if (!emails.includes(se)) emails.push(se);
-        emailSources[se] ||= subUrl || resolvedRootUrl;
+        if(subUrl)emailSources[se]=subUrl;else emailSources[se] ||= resolvedRootUrl;
       }
       if (!phone) {
         const sTel = subHtml.match(/href\s*=\s*["']tel:([+\d().\s-]{7,35})["']/i)?.[1]?.trim() || '';
@@ -10901,7 +11553,7 @@ export async function inspectBusinessWebsite(rawUrl, opts = {}) {
 
   // When an independent business is found via a deep path, subdomain, or landing page,
   // inspect the root website AND comb its footer + Contact Us pages for emails.
-  if (needsRootFetch || (opts.combContactPages !== false && (!emails.length || !contactPage))) {
+  if (needsRootFetch || opts.combContactPages !== false) {
     try {
       const combTarget = needsRootFetch ? initialHierarchy.mainWebpage : (initialHierarchy?.mainWebpage || page.url);
       const combed = await combRootWebsiteDetails(combTarget, {
@@ -11256,11 +11908,14 @@ export function extractEmailsFromHtml(html = '', siteHostname = '') {
     addCandidate(match[1]);
   }
   // 4. Plain text + De-obfuscated ([at] / (at) / [dot]) emails
-  const decodedText = decodeHtmlEntities(html.replace(/<[^>]+>/g, ' '))
+  const decodedText = decodeHtmlEntities(html
+    .replace(/<(?:script|style)\b[^>]*>[\s\S]*?<\/(?:script|style)\s*>/gi, ' ')
+    .replace(/<[^>]+>/g, ' '))
+    .replace(/\s+/g, ' ')
     .replace(/(^|\s)@[\w.-]+@[\w.-]+/g, '$1')
     .replace(/\s*(?:\[at\]|\(at\)|\{at\}|\s+at\s+)\s*/gi, '@')
     .replace(/\s*(?:\[dot\]|\(dot\)|\{dot\})\s*/gi, '.');
-  for (const match of decodedText.matchAll(/[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g)) {
+  for (const match of decodedText.matchAll(/(?<![A-Za-z0-9.!#$%&'*+/=?^_`{|}~-])[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g)) {
     addCandidate(match[0]);
   }
   return rankDiscoveredEmails([...found], siteHostname);
@@ -11600,17 +12255,29 @@ async function fetchShopifyProducts(originUrl) {
   }
 }
 
-async function fetchWebsiteEmails(websiteUrl, options = {}) {
-  const base = await assertSafePublicUrl(websiteUrl);
+export async function fetchWebsiteEmails(websiteUrl, options = {}) {
+  const lookupOptions=options.lookupFn?{lookupFn:options.lookupFn}:{};
+  const request=options.fetchFn||fetch;
+  const parsedInput=publicWebsite(String(websiteUrl||''));
+  if(!parsedInput)fail(400,'Enter a valid public business website URL.');
+  const requestedWebsite=parsedInput.href;
+  let base;
+  try { base=await assertSafePublicUrl(requestedWebsite,lookupOptions); }
+  catch(error) {
+    const hierarchy=resolveMainWebpage(requestedWebsite);
+    if(!hierarchy?.isSharedPlatform && hierarchy?.isSubdomain && hierarchy?.mainWebpage && hierarchy.mainWebpage!==parsedInput.origin)base=await assertSafePublicUrl(hierarchy.mainWebpage,lookupOptions);
+    else throw error;
+  }
   let homepageMeta = { status: 200, ttfbMs: 0, headers: {} };
+  let homepageResponseSeen = false;
   const fetchHtml = async (url, captureMeta = false) => {
-    let target = await assertSafePublicUrl(String(url));
+    let target = await assertSafePublicUrl(String(url),lookupOptions);
     let response;
     const t0 = Date.now();
     const pageSignal = AbortSignal.timeout(options.pageTimeoutMs || 8000);
     const signal = options.signal ? AbortSignal.any([options.signal, pageSignal]) : pageSignal;
     for (let redirects = 0; redirects <= 3; redirects++) {
-      response = await fetch(target, {
+      response = await request(target, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
           Accept: 'text/html,application/xhtml+xml'
@@ -11622,11 +12289,13 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
       const next = response.headers.get('location');
       await response.body?.cancel().catch(() => {});
       if (!next || redirects === 3) return '';
-      target = await assertSafePublicUrl(new URL(next, target).href);
+      target = await assertSafePublicUrl(new URL(next, target).href,lookupOptions);
     }
     if (captureMeta && response) {
+      homepageResponseSeen = true;
       homepageMeta = {
         status: response.status,
+        finalUrl: target.href,
         ttfbMs: Date.now() - t0,
         headers: Object.fromEntries(response.headers.entries())
       };
@@ -11641,8 +12310,25 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
   let homepageHtml = '';
   try {
     homepageHtml = await fetchHtml(base.href, true);
-  } catch {
-    fail(502, 'Could not reach the business website.');
+  } catch {}
+  const requestedHierarchy = resolveMainWebpage(requestedWebsite);
+  // Even an expired promotional path may still have a working root homepage.
+  if (!homepageHtml && ![401,403].includes(homepageMeta.status) && requestedHierarchy && !requestedHierarchy.isSharedPlatform && (requestedHierarchy.isLandingPage || requestedHierarchy.isDeepPage || requestedHierarchy.isSubdomain)) {
+    try { homepageHtml = await fetchHtml(requestedHierarchy.mainWebpage, true); } catch {}
+  }
+  if (!homepageHtml && options.requireConfirmedWebsite) fail(422, 'The business website could not be confirmed. Check the original listing or enter its official website.');
+  if (!homepageHtml) {
+    const httpStatus = homepageResponseSeen ? homepageMeta.status : null;
+    const code = [401,403].includes(httpStatus) ? 'WEBSITE_AUDIT_BLOCKED' : [404,410].includes(httpStatus) ? 'WEBSITE_AUDIT_MISSING' : 'WEBSITE_AUDIT_UNREACHABLE';
+    throw Object.assign(new Error('Could not reach the business website.'),{status:502,code,httpStatus});
+  }
+  if (homepageMeta.finalUrl && homepageHtml) base = new URL(homepageMeta.finalUrl);
+  if (homepageHtml && base.pathname==='/' && base.search && resolveMainWebpage(base.href)?.isLandingPage) {
+    const clean=new URL(base.origin+'/');
+    try { const checked=await fetchHtml(clean.href,true); if(checked){homepageHtml=checked;base=new URL(homepageMeta.finalUrl||clean.href);} }catch{}
+  }
+  if (options.requireConfirmedWebsite && base.origin !== new URL(requestedWebsite).origin && resolveMainWebpage(base.href)?.rootDomain !== requestedHierarchy?.rootDomain && !credibleBusinessHomepage({sourceUrl:requestedWebsite,destinationUrl:base.href,businessName:options.businessName,title:extractWebsiteInsights(homepageHtml,base.href).siteTitle,reasons:['http_redirect']})) {
+    fail(422, 'The supplied link redirects to a different site that could not be verified as this business. Please confirm its official website.');
   }
   const emails = new Set(extractEmailsFromHtml(homepageHtml, base.hostname));
   const emailSources = Object.fromEntries([...emails].map(email => [email, base.href]));
@@ -11687,25 +12373,34 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
     try {
       const hopHtml = await fetchHtml(targetUrl.origin, true);
       if (hopHtml) {
-        auditBase = new URL(targetUrl.origin);
+        const finalTarget = new URL(homepageMeta.finalUrl || targetUrl.origin);
+        const hopInsights = extractWebsiteInsights(hopHtml, finalTarget.href);
+        const candidate = candidates.find(c => c.origin === targetUrl.origin || c.url === targetUrl.origin) || {};
+        if (!credibleBusinessHomepage({sourceUrl:base.href,destinationUrl:finalTarget.href,businessName:options.businessName || insights.brandName,title:hopInsights.siteTitle || hopInsights.brandName,reasons:candidate.reasons || []})) {
+          homepageMeta = prevMeta;
+          return false;
+        }
+        // Do not mix contact information from a promotional intermediary with the confirmed site.
+        emails.clear(); for (const key of Object.keys(emailSources)) delete emailSources[key];
+        phone=''; phoneSource=''; contactPage=''; contactFormSource='';
+        for (const key of Object.keys(socials)) delete socials[key];
+        auditBase = finalTarget;
         auditMeta = homepageMeta;
-        if (!crawledPages.includes(targetUrl.origin)) crawledPages.push(targetUrl.origin);
+        if (!crawledPages.includes(finalTarget.href)) crawledPages.push(finalTarget.href);
         homepageHtml = hopHtml;
-        collectContactDetails(hopHtml, targetUrl.origin);
-        for (const email of extractEmailsFromHtml(hopHtml, targetUrl.hostname)) {
+        collectContactDetails(hopHtml, finalTarget.href);
+        for (const email of extractEmailsFromHtml(hopHtml, finalTarget.hostname)) {
           emails.add(email);
-          emailSources[email] ||= targetUrl.origin;
+          emailSources[email] ||= finalTarget.href;
         }
         const hopSocials = extractSocialsFromHtml(hopHtml);
-        for (const key of Object.keys(socials)) {
-          if (!socials[key] && hopSocials[key]) socials[key] = hopSocials[key];
-        }
-        const hopInsights = extractWebsiteInsights(hopHtml, targetUrl.origin);
+        Object.assign(socials,hopSocials);
+        shopifyProducts=hopInsights.platform==='Shopify'?await fetchShopifyProducts(finalTarget.origin):[];
         Object.assign(insights, hopInsights);
         channelResolution = {
           intermediaryKind,
-          listingUrl: base.href,
-          resolvedStandaloneWebsite: targetUrl.origin,
+          listingUrl: requestedWebsite,
+          resolvedStandaloneWebsite: finalTarget.href,
           hasStandaloneSite: true,
           tracedFromLandingPage: true,
           candidates: candidates.slice(0, 5),
@@ -11738,7 +12433,7 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
       insights.signals.rentedPlatformOnly = true;
       channelResolution = {
         intermediaryKind: intermediaryInfo.isIntermediary ? intermediaryInfo.kind : 'landing_page',
-        listingUrl: base.href,
+        listingUrl: requestedWebsite,
         resolvedStandaloneWebsite: '',
         hasStandaloneSite: false,
         tracedFromLandingPage: false,
@@ -11772,6 +12467,15 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
     ]);
   }
 
+  if (!channelResolution?.resolvedStandaloneWebsite && homepageHtml && sourceHierarchy?.isLandingPage && !sourceHierarchy.isSharedPlatform) {
+    const ranked = rankMainWebsiteCandidates(homepageHtml, base.href, { businessName: options.businessName || insights.brandName, isNoiseHost: isNoiseDirectoryDomain });
+    for (const candidate of ranked.candidates.slice(0,3)) {
+      if (await traceToStandaloneUrl(candidate.origin, 'landing_page', ranked.candidates.map(c=>c.url), ranked.candidates)) break;
+    }
+  }
+  if (options.requireConfirmedWebsite && (intermediaryInfo.isIntermediary || landingBuilderInfo.isLandingBuilder || sourceHierarchy?.isLandingPage) && !channelResolution?.resolvedStandaloneWebsite) {
+    fail(422, 'This appears to be a listing or campaign page. No official business homepage could be confirmed. Enter the business’s official website before auditing.');
+  }
   if (homepageHtml) {
     const { footerEmails, contactLinks } = extractFooterAndContactCandidates(homepageHtml, auditBase.href);
     for (const email of footerEmails) {
@@ -11791,7 +12495,7 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
         if (subHtml && /contact|get-in-touch|reach-us|impressum|support/i.test(subHref)) contactPage ||= subHref;
         for (const email of extractEmailsFromHtml(subHtml, auditBase.hostname)) {
           emails.add(email);
-          emailSources[email] ||= subHref;
+          if(/contact|about|get-in-touch|reach-us|impressum|team/i.test(subHref))emailSources[email]=subHref;else emailSources[email] ||= subHref;
         }
         const subSocials = extractSocialsFromHtml(subHtml);
         for (const key of Object.keys(socials)) {
@@ -11928,8 +12632,8 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
       const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
       let nextHref = targetHref;
       for (let hop = 0; hop <= 3; hop++) {
-        const safeTarget = await assertSafePublicUrl(nextHref);
-        const response = await fetch(safeTarget, {
+        const safeTarget = await assertSafePublicUrl(nextHref,lookupOptions);
+        const response = await request(safeTarget, {
           headers: { 'User-Agent': 'Mozilla/5.0 (compatible; JobhuntaAuditor/1.1)' },
           redirect: 'manual',
           signal
@@ -12064,15 +12768,16 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
     ? insights.platform
     : (auditReport.stack?.platform || insights.platform);
 
-  const rankedEmails = rankDiscoveredEmails([...emails], auditBase.hostname);
-  const primaryEmail = rankedEmails[0] || '';
-  const mxCheck = primaryEmail ? await verifyEmailDomainMx(primaryEmail) : { validSyntax: false, mxValid: false, mxHost: '' };
+  const verification=await verifyDiscoveredBusinessEmails([...emails],emailSources,auditBase.href,options.verifyMxFn||verifyEmailDomainMx);
+  const rankedEmails=verification.emails;
+  const primaryEmail=verification.email;
+  const mxCheck={mxValid:verification.mxValid,mxHost:verification.mxHost};
   const sigDetails = homepageHtml
     ? extractSignatureDetails(homepageHtml.replace(/<(?:script|style)[^>]*>[\s\S]*?<\/(?:script|style)>/gi, ' ').replace(/<[^>]+>/g, '\n'))
     : { roleTitle: '', businessPhone: '' };
   const resolvedSiteUrl = channelResolution?.resolvedStandaloneWebsite || base.href;
   const resolvedBrand = insights.brandName || insights.siteTitle?.split(/[|\-–—]/)[0]?.trim() || base.hostname.replace(/^www\./, '');
-  const emailStatus = primaryEmail ? (mxCheck.mxValid ? 'mx_valid' : 'unverified') : '';
+  const emailStatus=verification.emailStatus;
   const multiPlat = inspectHtmlForPlatforms(homepageHtml, resolvedSiteUrl, { responseHeaders: homepageMeta.headers || {} });
   const pageTypes = classifyPageTypes(homepageHtml, resolvedSiteUrl, multiPlat);
   const structuredData = extractStructuredBusinessData(homepageHtml, resolvedSiteUrl);
@@ -12105,9 +12810,9 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
   return {
     website: resolvedSiteUrl,
     channelResolution,
-    discoveredUrl: sourceHierarchy?.discoveredUrl || base.href,
-    mainWebpage: sourceHierarchy?.mainWebpage || resolvedSiteUrl,
-    rootDomain: sourceHierarchy?.rootDomain || '',
+    discoveredUrl: requestedWebsite,
+    mainWebpage: resolveMainWebpage(resolvedSiteUrl)?.mainWebpage || resolvedSiteUrl,
+    rootDomain: resolveMainWebpage(resolvedSiteUrl)?.rootDomain || '',
     pageRelation: sourceHierarchy?.relation || '',
     websiteHierarchy: sourceHierarchy,
     rootWebsiteCombed: Boolean(sourceHierarchy?.isDeepPage || sourceHierarchy?.isSubdomain || sourceHierarchy?.isLandingPage),
@@ -12148,7 +12853,9 @@ async function fetchWebsiteEmails(websiteUrl, options = {}) {
     unreachableLinks,
     gbpAudit: auditReport.gbpAudit || null,
     emails: rankedEmails,
-    emailSources,
+    emailSources:Object.fromEntries(Object.entries(verification.emailVerification).map(([email,check])=>[email,check.source])),
+    emailVerification:verification.emailVerification,
+    emailVerificationCheckedAt:verification.emailVerificationCheckedAt,
     contactPage: contactPage || structuredData.contactPage || '',
     aboutPage: structuredData.aboutPage || '',
     canonicalUrl: structuredData.canonicalUrl || resolvedSiteUrl,
@@ -12758,6 +13465,20 @@ async function handleRequestInternal(req, res) {
     };
     if (cookiesToSet.length) res.setHeader('Set-Cookie', cookiesToSet);
 
+    const anomalyCategory = anomalyApiCategories.get(path);
+    const enforceNotificationAnomaly = category => {
+      const activity = { actorKey: 'user:' + session.userId, userId: session.userId, userEmail: session.user?.email, route: path };
+      const burst = checkNotificationAnomaly({ ...activity, category: 'request' });
+      const result = burst.throttled ? burst : checkNotificationAnomaly({ ...activity, category });
+      if (result.throttled) {
+        res.setHeader('Retry-After', result.retryAfterSec);
+        fail(429, 'Usage temporarily throttled. Try again after the indicated wait.');
+      }
+    };
+    if (session.userId && anomalyCategory && (req.method === 'POST' || (req.method === 'GET' && path === '/api/search/run'))) {
+      enforceNotificationAnomaly(anomalyCategory);
+    }
+
     if (req.method === 'POST' && path === '/api/auth/signup') {
       const { name, email, password, senderService, acceptedPolicies } = await readJson(req);
       if (acceptedPolicies === false) {
@@ -13230,6 +13951,11 @@ async function handleRequestInternal(req, res) {
       await saveStore(targetUserId);
       return json({ ok: true });
     }
+    if (req.method === 'GET' && path === '/api/cron/notifications') {
+      requireCronAuthorization(req);
+      const result = await runScheduledNotifications();
+      return json(result, result.ok === false ? 502 : 200);
+    }
     if (req.method === 'GET' && path === '/api/cron/discovery') {
       requireCronAuthorization(req);
       const cronDeadline = Date.now() + CRON_SAFE_BUDGET_MS;
@@ -13244,6 +13970,13 @@ async function handleRequestInternal(req, res) {
       const failed = results.filter(result => result.status === 'rejected' || result.value?.status === 'retry').length;
       const deferred = results.filter(result => result.status === 'fulfilled' && result.value?.deferred).length;
       return json({ checked: uniqueJobs.length, failed, ...(deferred ? { deferred } : {}) });
+    }
+    if (['GET', 'POST'].includes(req.method) && path === '/api/cron/background-discovery') {
+      requireCronAuthorization(req);
+      if (req.method === 'GET') return json({ queued: await wakeDueBackgroundDiscovery() });
+      const { runId } = await readJson(req);
+      if (typeof runId !== 'string' || !/^[a-f0-9-]{36}$/i.test(runId)) fail(400, 'Choose a valid search run.');
+      return json({ result: await runBackgroundDiscoveryAndContinue(runId) });
     }
     if (req.method === 'POST' && path === '/api/cron/research-job') {
       requireCronAuthorization(req);
@@ -13674,13 +14407,19 @@ async function handleRequestInternal(req, res) {
       }
 
       const input = await readJson(req);
+      if (input.action === 'set_concurrency') {
+        const maxConcurrentRuns = normalizeAgentConcurrency(input.maxConcurrentRuns);
+        workspace.settings.agentConfig = normalizeAgentConfig({...workspace.settings.agentConfig, maxConcurrentRuns});
+        await saveStore(session.userId, null);
+        return json({ok:true,maxConcurrentRuns});
+      }
       if (input.action === 'start') {
         if (!resolveGeminiApiKey().configured) fail(503, 'Set CUSTOM_GEMINI_API_KEY or GEMINI_API_KEY to run business intelligence agents.');
         let business;
         if (typeof input.leadId === 'string') {
           const lead = workspace.leads.find(item => item.id === input.leadId);
           if (!lead) fail(404, 'Choose a saved business to investigate.');
-          business = safeAgentBusiness(lead);
+          business = safeAgentBusiness({...lead,website:selectAuditWebsite(lead)});
           if (lead.classification === 'unsubscribe' || lead.classification === 'declined') fail(409, 'Outreach is stopped for this lead. You can still investigate it from the Business Dossier.');
         } else {
           business = safeAgentBusiness(input.business || {});
@@ -13692,6 +14431,7 @@ async function handleRequestInternal(req, res) {
         }
         const identity = discoveryIdentity(business);
         if (!identity.length) fail(400, 'Add a website or enough business details to identify this lead.');
+        if(activeBusinessResearch(business,await activeScheduledResearchJobs(session.userId),'scheduled'))fail(409,'This business already has scheduled research in progress. Open Scheduled research to review or manage it.');
         let savedLead = workspace.leads.find(lead => discoveryIdentity(lead).some(key => identity.includes(key)));
         let createdLead = false;
         if (!savedLead) {
@@ -13757,6 +14497,7 @@ async function handleRequestInternal(req, res) {
       }
 
       if (input.action === 'start_bulk') {
+        if(!resolveGeminiApiKey().configured)fail(503,'Configure an AI provider in Settings before starting an investigation.');
         const folderName = String(input.folder || '').trim();
         if (!folderName) fail(400, 'Choose a saved leads folder to investigate.');
         const includeCompleted = Boolean(input.includeCompleted);
@@ -13770,6 +14511,7 @@ async function handleRequestInternal(req, res) {
         const availableToday = Math.max(0, agentConfig.dailyRunLimit - todaysRuns);
 
         const folderLeads = workspace.leads.filter(lead => ((lead.folder || '').trim() || 'General / Manual') === folderName);
+        const scheduledJobs=await activeScheduledResearchJobs(session.userId);
         if (!folderLeads.length) fail(404, `No saved leads found in folder "${folderName}".`);
 
         const blockedStatuses = includeCompleted ? new Set(['queued', 'running']) : new Set(['queued', 'running', 'complete']);
@@ -13785,18 +14527,24 @@ async function handleRequestInternal(req, res) {
         const createdTasks = [];
         const createdActivities = [];
         let skippedNoWebsite = 0;
+        let skippedScheduled=0;
+        let skippedSuppressed=0;
         let skippedDuplicate = 0;
         let skippedLimit = 0;
 
         for (const lead of folderLeads) {
-          const websiteRaw = String(lead.website || '').trim();
+          const websiteRaw = selectAuditWebsite(lead);
+          if(['unsubscribe','declined','bounced'].includes(lead.classification)){skippedSuppressed++;continue;}
+          if(activeBusinessResearch({...lead,website:websiteRaw},scheduledJobs,'scheduled')){skippedScheduled++;continue;}
           if (!websiteRaw) { skippedNoWebsite++; continue; }
           let business;
           try {
-            business = normalizeBusinessInput({
+            const parsedWebsite=publicWebsite(websiteRaw);
+            if(!parsedWebsite)throw new Error("Invalid public website");
+            business = safeAgentBusiness({
               id: lead.id,
               name: lead.name || lead.website,
-              website: lead.website,
+              website: parsedWebsite.href,
               city: lead.city || '',
               industry: lead.industry || '',
               email: lead.email || ''
@@ -13849,6 +14597,8 @@ async function handleRequestInternal(req, res) {
           folder: folderName,
           started: createdRuns.length,
           skippedNoWebsite,
+          skippedScheduled,
+          skippedSuppressed,
           skippedDuplicate,
           skippedLimit,
           startedToday: Math.min(createdRuns.length, availableToday),
@@ -13876,6 +14626,24 @@ async function handleRequestInternal(req, res) {
         const updated = await cancelAgentRun(runId, repository);
         return json({ ok: true, run: updated, outcome: 'cancelled' });
       }
+      if (input.action === 'finish_partial') {
+        if (run.status !== 'failed') fail(409,'Only a failed investigation can be completed with limitations.');
+        const tasks = await repository.listTasks(runId);
+        const failedAudit = tasks.find(t=>t.task_key==='website_audit' && ((t.status==='failed' && /Could not reach the business website/i.test(t.last_error||'')) || (t.status==='complete' && t.output?.partial)));
+        if (!failedAudit || !tasks.some(t=>t.task_key==='business_research' && t.status==='complete') ||
+            !tasks.some(t=>t.task_key==='competitor_intelligence' && t.status==='complete') ||
+            tasks.some(t=>t.status==='failed' && t.id!==failedAudit.id)) fail(409,'This investigation needs additional research before using partial results.');
+        const at=new Date().toISOString();
+        const partial=failedAudit.output?.partial ? failedAudit.output : unavailableWebsiteAudit(run.business?.website);
+        const recovered=failedAudit.status==='complete' ? failedAudit : await repository.updateTaskIfStatus(failedAudit.id,['failed'],{status:'complete',output:partial,checkpoint:null,lease_until:null,last_error:null,completed_at:at,updated_at:at});
+        if(!recovered)fail(409,'The audit status changed. Refresh and retry.');
+        await repository.saveAudit(runId,run.business_key,partial.report);
+        await repository.appendActivity(runId,{type:'website_audit_unavailable',task_key:'website_audit',message:partial.summary+' Retained existing research at user request.',created_at:at});
+        for(const task of tasks.filter(t=>t.status==='skipped')) await repository.updateTaskIfStatus(task.id,['skipped'],{status:'pending',available_at:at,last_error:null,lease_until:null,updated_at:at});
+        const updated=await repository.updateRunIfStatus(runId,['failed'],{status:'queued',cancellation_requested:false,completed_at:null,updated_at:at,progress:{total:tasks.length,completed:tasks.filter(t=>t.status==='complete' && t.id!==failedAudit.id).length+1,failed:0,partial:true}});
+        if(!updated)fail(409,'The investigation status changed. Refresh and retry.');
+        return json({ok:true,run:updated,outcome:'queued',workerWake:await requestAgentQueueWake(req)});
+      }
       if (input.action === 'retry_failed') {
         if (!['failed', 'cancelled', 'paused', 'running', 'queued'].includes(run.status)) {
           fail(409, 'Only an unfinished, failed, paused, or stopped investigation can be retried.');
@@ -13894,25 +14662,16 @@ async function handleRequestInternal(req, res) {
           });
         }
         const updated = await repository.updateRun(runId, {
-          status: 'queued', cancellation_requested: false, completed_at: null,
+          status: run.status === 'running' ? 'running' : 'queued', cancellation_requested: false, completed_at: null,
           updated_at: retriedAt, progress: { total: tasks.length, completed: tasks.filter(task => task.status === 'complete').length, failed: 0 }
         });
         await repository.appendActivity(runId, { type: 'run_restarted', message: 'Failed or stopped steps were reset and queued for retry.', created_at: retriedAt });
         if (input.runNow && resolveGeminiApiKey().configured) {
-          if (!updated.started_at) {
-            const config = normalizeAgentConfig(workspace.settings?.agentConfig);
-            const timeZone = normalizeResearchConfig(workspace.settings?.researchConfig).timeZone;
-            const runsToday = await countAgentRunsStartedToday(repository, timeZone);
-            if (runsToday >= config.dailyRunLimit) {
-              return json({ ok: true, run: updated, outcome: 'deferred_daily_cap', dailyRunLimit: config.dailyRunLimit });
-            }
-            await repository.updateRun(runId, { started_at: retriedAt, updated_at: retriedAt });
-          }
           const result = await advanceAgentRunForUser(runId, session.userId, account, workspace, { forceDue: true });
           const workerWake = ['complete', 'failed', 'cancelled', 'paused'].includes(result.run?.status)
             ? { enqueued: false, reason: 'This run has no active work to continue.' }
             : await requestAgentQueueWake(req);
-          return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome, workerWake });
+          return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome, concurrencyLimit: result.concurrencyLimit, dailyRunLimit: result.dailyRunLimit, workerWake });
         }
         return json({ ok: true, run: updated, outcome: 'queued', workerWake: await requestAgentQueueWake(req) });
       }
@@ -13936,7 +14695,7 @@ async function handleRequestInternal(req, res) {
         }
         const completedCount = tasks.filter(task => task.status === 'complete').length;
         const updated = await repository.updateRun(runId, {
-          status: 'queued', cancellation_requested: false, completed_at: null,
+          status: run.status === 'running' ? 'running' : 'queued', cancellation_requested: false, completed_at: null,
           updated_at: resumedAt, progress: { total: tasks.length, completed: completedCount, failed: 0 }
         });
         await repository.appendActivity(runId, {
@@ -13945,20 +14704,11 @@ async function handleRequestInternal(req, res) {
           created_at: resumedAt
         });
         if (input.runNow !== false && resolveGeminiApiKey().configured) {
-          if (!updated.started_at) {
-            const config = normalizeAgentConfig(workspace.settings?.agentConfig);
-            const timeZone = normalizeResearchConfig(workspace.settings?.researchConfig).timeZone;
-            const runsToday = await countAgentRunsStartedToday(repository, timeZone);
-            if (runsToday >= config.dailyRunLimit) {
-              return json({ ok: true, run: updated, outcome: 'deferred_daily_cap', dailyRunLimit: config.dailyRunLimit });
-            }
-            await repository.updateRun(runId, { started_at: resumedAt, updated_at: resumedAt });
-          }
           const result = await advanceAgentRunForUser(runId, session.userId, account, workspace, { forceDue: true });
           const workerWake = ['complete', 'failed', 'cancelled', 'paused'].includes(result.run?.status)
             ? { enqueued: false, reason: 'This run has no active work to continue.' }
             : await requestAgentQueueWake(req);
-          return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome, workerWake });
+          return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome, concurrencyLimit: result.concurrencyLimit, dailyRunLimit: result.dailyRunLimit, workerWake });
         }
         return json({ ok: true, run: updated, outcome: 'queued', workerWake: await requestAgentQueueWake(req) });
       }
@@ -13975,6 +14725,7 @@ async function handleRequestInternal(req, res) {
           fail(409, 'Outreach is stopped for this business or email address.');
         }
         const tasks = await repository.listTasks(runId);
+        if (tasks.some(task => task.task_key === 'website_audit' && task.output?.partial)) fail(409,'This investigation has an unavailable website audit. Review its evidence; there is no approved outreach draft.');
         const researchTask = tasks.find(task => task.task_key === 'business_research');
         const fingerprint = researchTask?.output?.fingerprint;
         if (!fingerprint) fail(409, 'Research must finish before its email draft can be reviewed.');
@@ -14014,21 +14765,12 @@ async function handleRequestInternal(req, res) {
       }
       if (input.action === 'advance' || input.action === 'retry_now') {
         if (!resolveGeminiApiKey().configured) fail(503, 'Set CUSTOM_GEMINI_API_KEY or GEMINI_API_KEY in Settings > Secrets to advance agent tasks.');
-        if (!run.started_at) {
-          const config = normalizeAgentConfig(workspace.settings?.agentConfig);
-          const timeZone = normalizeResearchConfig(workspace.settings?.researchConfig).timeZone;
-          const runsToday = await countAgentRunsStartedToday(repository, timeZone);
-          if (runsToday >= config.dailyRunLimit) {
-            return json({ ok: true, run, outcome: 'deferred_daily_cap', dailyRunLimit: config.dailyRunLimit });
-          }
-          await repository.updateRun(runId, { started_at: new Date().toISOString(), updated_at: new Date().toISOString() });
-        }
         const forceDue = input.action === 'retry_now' || Boolean(input.forceRetry);
         const result = await advanceAgentRunForUser(runId, session.userId, account, workspace, { forceDue });
         const workerWake = ['complete', 'failed', 'cancelled', 'paused'].includes(result.run?.status)
           ? { enqueued: false, reason: 'This run has no active work to continue.' }
           : await requestAgentQueueWake(req);
-        return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome, workerWake });
+        return json({ ok: true, run: result.run, task: result.task, outcome: result.outcome, concurrencyLimit: result.concurrencyLimit, dailyRunLimit: result.dailyRunLimit, workerWake });
       }
       fail(400, 'Choose start, advance, pause, stop, cancel, retry_now, retry_failed, or continue.');
     }
@@ -14158,13 +14900,14 @@ async function handleRequestInternal(req, res) {
       if (input.action === 'preview_folder') {
         const folderName = String(input.folderName || '').trim();
         if (!folderName) fail(400, 'Select a Saved Leads folder to preview.');
-        const [existingJobs, [prefRow], registry] = await Promise.all([
+        const [existingJobs, [prefRow], registry, existingAgentRuns] = await Promise.all([
           discoveryRows('research_jobs', {
             ...owner, limit: '2000',
             select: 'fingerprint,business,stage,research_mode,next_run_at'
           }),
           discoveryRows('research_preferences', { ...owner }),
-          outreachRegistry(session.userId)
+          outreachRegistry(session.userId),
+          activeAgentResearchRuns(session.userId)
         ]);
         const config = normalizeResearchConfig({ ...prefRow, ...ws.settings?.researchConfig });
         const { runsToday } = getEffectiveDailyRuns(ws, prefRow, config.timeZone);
@@ -14173,6 +14916,7 @@ async function handleRequestInternal(req, res) {
           leads: ws.leads,
           folderName,
           existingJobs: withReceipts,
+          existingAgentRuns,
           registry,
           config,
           excludeTermsOverride: input.excludeTerms,
@@ -14197,13 +14941,14 @@ async function handleRequestInternal(req, res) {
         if (!resolveGeminiApiKey().configured) fail(503, 'Set CUSTOM_GEMINI_API_KEY or GEMINI_API_KEY to prepare research drafts.');
         const folderName = String(input.folderName || '').trim();
         if (!folderName) fail(400, 'Select a Saved Leads folder to research.');
-        const [existingJobs, [prefRow], registry] = await Promise.all([
+        const [existingJobs, [prefRow], registry, existingAgentRuns] = await Promise.all([
           discoveryRows('research_jobs', {
             ...owner, limit: '2000',
             select: 'fingerprint,business,stage,research_mode,next_run_at'
           }),
           discoveryRows('research_preferences', { ...owner }),
-          outreachRegistry(session.userId)
+          outreachRegistry(session.userId),
+          activeAgentResearchRuns(session.userId)
         ]);
         const config = normalizeResearchConfig({ ...prefRow, ...ws.settings?.researchConfig });
         const { runsToday } = getEffectiveDailyRuns(ws, prefRow, config.timeZone);
@@ -14212,6 +14957,7 @@ async function handleRequestInternal(req, res) {
           leads: ws.leads,
           folderName,
           existingJobs: withReceipts,
+          existingAgentRuns,
           registry,
           config,
           excludeTermsOverride: input.excludeTerms,
@@ -14398,7 +15144,8 @@ async function handleRequestInternal(req, res) {
           }
         }
         if (!business) fail(404, 'Choose a business from your matches or saved leads.');
-        business = { ...business, _researchMode: mode };
+        business = { ...business, website:selectAuditWebsite(business), _researchMode: mode };
+        if(activeBusinessResearch(business,await activeAgentResearchRuns(session.userId),'agent'))fail(409,'This business already has an active investigation in Agent Studio.');
         const nowIso = new Date().toISOString();
         await discoveryRows('research_jobs', { on_conflict: 'user_id,fingerprint' }, 'POST', {
           user_id: session.userId, fingerprint, business, research_mode: mode, updated_at: nowIso
@@ -14730,6 +15477,80 @@ async function handleRequestInternal(req, res) {
       } else fail(400, 'Choose a valid recurring discovery action.');
       return json({ ok: true });
     }
+    if (req.method === 'POST' && path === '/api/search/background') {
+      if (!session.userId) fail(401, 'Sign in to search for businesses.');
+      const userId = session.userId;
+      const [account, input] = await Promise.all([findUserById(userId), readJson(req)]);
+      if (!account || getUserAdminMeta(userId, account.email).status === 'suspended') fail(403, 'This account cannot start a search.');
+      const industry = String(input.industry || '').trim();
+      const country = String(input.country || '').trim().slice(0, 90);
+      const state = String(input.state || '').trim().slice(0, 90);
+      const city = String(input.city || '').trim() || [state, country].filter(Boolean).join(', ') || 'Online';
+      validateSearch(industry, city);
+      const quota = getUserQuotaStatus(account);
+      const tierLevel = quota.level || 1;
+      const rankMode = 'all';
+      const id = randomUUID();
+      const now = new Date().toISOString();
+      const charged = await consumeQuota(userId, 'search');
+      try {
+        await discoveryRows('runs', {}, 'POST', {
+          id, user_id: userId, industry, city, country, state, status: 'queued',
+          telemetry: { mode: 'background' }, created_at: now, updated_at: now, next_run_at: now,
+          background: {
+            stage: 0, attempts: 0, savedCount: 0, tierLevel, rankMode, nonStop: true, phase: 'discover',
+            omnichannelAllowed: tierLevel >= 4,
+            ecommerceRootMode: 'include',
+            folder: `Background · ${industry} · ${city}`.slice(0, 160)
+          }
+        }, 'return=minimal');
+      } catch {
+        await consumeQuota(userId, 'search', charged).catch(() => {});
+        fail(503, 'The background search could not be saved. Try again shortly.');
+      }
+      const scheduled = await wakeBackgroundDiscovery(id);
+      return json({ id, status: 'queued', scheduled }, 202);
+    }
+    if (req.method === 'GET' && path === '/api/search/popular') {
+      if (!session.userId) fail(401, 'Sign in to see popular searches.');
+      try { return json({ industries: await popularDiscoveryIndustries() }); }
+      catch { return json({ industries: [], unavailable:true }); }
+    }
+    if ((req.method === 'GET' || req.method === 'POST') && path === '/api/search/run') {
+      if (!session.userId) fail(401, 'Sign in to view your search.');
+      const input = req.method === 'POST' ? await readJson(req) : {};
+      const id = String(input.id || url.searchParams.get('id') || '');
+      if (!/^[0-9a-f-]{36}$/i.test(id)) fail(400,'Choose a valid search.');
+      const owner = {id:'eq.'+id,user_id:'eq.'+session.userId};
+      const [run] = await discoveryRows('runs',owner);
+      if (!run?.background) fail(404,'Search not found.');
+      if (req.method === 'POST') {
+        if (input.action !== 'cancel') fail(400,'Choose a valid search action.');
+        const [updated] = await discoveryRows('runs',{...owner,status:'in.(queued,running)'},'PATCH',{
+          status:'cancelled',lease_until:null,next_run_at:null,updated_at:new Date().toISOString()
+        });
+        return json({id,status:updated?.status || run.status});
+      }
+      const offset = Math.max(0,Math.min(100000,Math.trunc(Number(url.searchParams.get('offset'))||0)));
+      const entries = await backgroundRunLeadRows(session.userId,id,{offset,limit:100});
+      const account = await findUserById(session.userId);
+      return json({id,status:run.status,phase:run.background.phase || 'discover',folder:run.background.folder,
+        savedCount:run.background.savedCount || 0,coverage:searchCoverageForTier(run.background.tierLevel),
+        leads:entries.map(entry=>entry.lead),nextOffset:entries.length===100?offset+100:null,
+        usage:account?getUserQuotaStatus(account):null});
+    }
+    if (req.method === 'GET' && path === '/api/search/history') {
+      if (!session.userId) fail(401, 'Sign in to view your search history.');
+      const history = await discoveryRows('runs', {
+        user_id: 'eq.' + session.userId,
+        select: 'id,industry,country,state,city,status,telemetry,created_at,updated_at,background',
+        order: 'created_at.desc,id.desc',
+        limit: '50'
+      });
+      return json({ history: history.map(({ user_id, background, lease_until, next_run_at, ...item }) => ({
+        ...item, ...(background ? { savedCount: background.savedCount || 0, folder: background.folder, phase: background.phase || 'discover' } : {})
+      })) });
+    }
     if ((req.method === 'GET' || req.method === 'POST') && path === '/api/search') {
       if (!session.userId) fail(401, 'Sign in to search for businesses.');
       const userRecord = await findUserById(session.userId);
@@ -14740,6 +15561,8 @@ async function handleRequestInternal(req, res) {
       const param = key => (bodyPayload[key] !== undefined && bodyPayload[key] !== null)
         ? String(bodyPayload[key])
         : (url.searchParams.get(key) || '');
+
+      if (!param('relayToken')) enforceNotificationAnomaly('search');
 
       const quotaStatus = getUserQuotaStatus(userRecord);
       const tierLevel = quotaStatus.level || 1;
@@ -14762,7 +15585,10 @@ async function handleRequestInternal(req, res) {
         ? 'all'
         : sourceType;
 
-      if (param('expanded') === '1') return await streamDiscovery(res, url.searchParams, session.userId);
+      if (param('expanded') === '1') {
+        const fields = ['industry', 'country', 'state', 'city', 'mode', 'locations', 'terms', 'platform', 'sources', 'queries', 'urls'];
+        return await streamDiscovery(res, new URLSearchParams(fields.map(key => [key, param(key)])), session.userId);
+      }
 
       const rawCountry = param('country').trim();
       const rawState = param('state').trim();
@@ -14773,14 +15599,28 @@ async function handleRequestInternal(req, res) {
 
       const startStage = Math.max(0, parseInt(param('stage') || '0', 10) || 0);
       const relayToken = param('relayToken').trim();
-      const verifiedRelay = startStage > 0 && relayToken
-        ? verifyScrapeContinuationToken(relayToken, session.userId)
-        : null;
-      if (startStage > 0 && !verifiedRelay) {
+      const verifiedRelay = relayToken ? verifyScrapeContinuationToken(relayToken, session.userId) : null;
+      if ((startStage > 0 || relayToken) && !verifiedRelay?.runId) {
         fail(400, 'Scrape relay session expired. Start a fresh search.');
+      }
+      if (verifiedRelay) {
+        const [run] = await discoveryRows('runs', {
+          id: 'eq.' + verifiedRelay.runId, user_id: 'eq.' + session.userId,
+          status: 'in.(running,continuing,interrupted)', select: 'id', limit: '1'
+        });
+        if (!run) fail(409, 'This search has ended. Start a fresh search.');
+      }
+      if (!verifiedRelay) {
+        if (param('stream') === '1') {
+          if (!/^[\p{L}\p{M}\p{N} .,'’&/+()-]{2,60}$/u.test(rawIndustry) ||
+              !/^[\p{L}\p{M}\p{N} .,'’/()-]{2,75}$/u.test(rawCity)) {
+            fail(400, 'Choose or enter a keyword/industry and enter a city, state, or Online.');
+          }
+        } else validateSearch(rawIndustry, rawCity);
       }
 
       let chargedOn = null;
+      let runId = verifiedRelay?.runId;
       let advRes = { allowed: false, unlimited: false, chargedOn: null, reason: 'tier_locked' };
 
       if (verifiedRelay) {
@@ -14794,6 +15634,15 @@ async function handleRequestInternal(req, res) {
       } else {
         // Initial chunk (stage = 0): charge 1 regular search + reserve Omnichannel if unlocked
         chargedOn = await consumeQuota(session.userId, 'search');
+        try {
+          runId = await beginDiscoveryHistory(session.userId, {
+            industry: rawIndustry, city: rawCity, country: rawCountry, state: rawState,
+            mode: param('stream') === '1' ? 'stream' : 'direct'
+          });
+        } catch {
+          if (chargedOn) await consumeQuota(session.userId, 'search', chargedOn).catch(() => {});
+          fail(503, 'Search history is temporarily unavailable. Try the search again.');
+        }
         recordPlatformTelemetry('searches', 1, {
           industry: rawIndustry,
           city: rawCity,
@@ -14808,10 +15657,11 @@ async function handleRequestInternal(req, res) {
       const priorSeenIds = Array.isArray(bodyPayload.seenIds) ? bodyPayload.seenIds.slice(0, 6000) : [];
       const priorSeenDomains = Array.isArray(bodyPayload.seenDomains) ? bodyPayload.seenDomains.slice(0, 6000) : [];
       const totalFoundSoFar = Math.max(0, parseInt(param('totalFoundSoFar') || '0', 10) || 0);
-      const nonStop = param('nonStop') !== '0' && bodyPayload.nonStop !== false;
+      const nonStop = verifiedRelay?.nonStop ?? (param('nonStop') !== '0' && bodyPayload.nonStop !== false);
 
       if (param('stream') === '1') {
-        return await streamSearch(
+        try {
+          return await streamSearch(
           res,
           verifiedRelay ? verifiedRelay.industry : rawIndustry,
           verifiedRelay ? verifiedRelay.city : rawCity,
@@ -14824,6 +15674,8 @@ async function handleRequestInternal(req, res) {
           tierLevel,
           {
             userId: session.userId,
+            runId,
+            recordOutcome: (status, count) => updateDiscoveryHistory(session.userId, runId, 'stream', status, count, startStage),
             startStage,
             relayToken: verifiedRelay ? relayToken : '',
             priorSeenIds,
@@ -14846,16 +15698,29 @@ async function handleRequestInternal(req, res) {
               ? param('ecommerceRootMode')
               : 'root_only'
           }
-        );
+          );
+        } catch (error) {
+          await updateDiscoveryHistory(session.userId, runId, 'stream', 'failed', 0, startStage);
+          if (!res.headersSent) throw error;
+          if (!res.destroyed && !res.writableEnded) {
+            res.end(JSON.stringify({ type: 'error', error: 'Discovery could not finish.' }) + '\n');
+          }
+          return;
+        }
       }
       try {
         const businesses = await search(rawIndustry, rawCity);
         const unique = [...new Map(businesses.map(item => [item.id, item])).values()];
-        if (!unique.length) return json([]);
+        if (!unique.length) {
+          await updateDiscoveryHistory(session.userId, runId, 'direct', 'completed');
+          return json([]);
+        }
         const granted = await consumeQuota(session.userId, 'result', null, unique.length);
         if (!granted) fail(429, 'Daily search result limit reached. Your allowance resets at midnight UTC.');
+        await updateDiscoveryHistory(session.userId, runId, 'direct', granted < unique.length ? 'limited' : 'completed', granted);
         return json(unique.slice(0, granted));
       } catch (error) {
+        await updateDiscoveryHistory(session.userId, runId, 'direct', error?.status === 429 ? 'limited' : 'failed');
         if (chargedOn) await consumeQuota(session.userId, 'search', chargedOn).catch(console.error);
         throw error;
       }
@@ -14945,6 +15810,7 @@ async function handleRequestInternal(req, res) {
           topK: Number(body.topK) || 50,
           providerOverride: routing.embeddingProvider,
           localModelOverride: routing.localEmbeddingModel,
+          hfEmbeddingModelOverride: routing.hfEmbeddingModel,
           fallbackToGeminiOverride: routing.fallbackToGemini,
           onTelemetry: info => {
             const svc = info.provider === 'local'
@@ -14963,7 +15829,7 @@ async function handleRequestInternal(req, res) {
               userEmail: userRecord?.email || ''
             });
             if (!info.ok) {
-              const isFallbackWarn = Boolean(info.fallbackUsed && (info.status === 402 || info.status === 400 || svc === 'local_transformers'));
+              const isFallbackWarn = Boolean(info.fallbackUsed);
               logAppError({
                 source: svc === 'huggingface' ? 'huggingface' : (svc === 'local_transformers' ? 'local_transformers' : 'api'),
                 severity: isFallbackWarn ? 'warn' : (info.status === 0 || info.status >= 500 ? 'critical' : info.status === 429 ? 'warn' : 'error'),
@@ -15038,27 +15904,16 @@ async function handleRequestInternal(req, res) {
           .slice(0, 36) || `evidence-${i + 1}`;
         if (!rawUrl) continue;
         try {
-          const safeTarget = await assertSafePublicUrl(rawUrl);
-          const r = await fetch(safeTarget, {
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (compatible; JobHuntaEvidence/1.2)',
-              Accept: 'image/jpeg,image/png,image/webp,image/gif,*/*;q=0.5'
-            },
-            redirect: 'follow',
-            signal: AbortSignal.timeout(6000)
-          });
-          if (!r.ok) continue;
-          const ct = (r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-          if (!['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(ct)) continue;
-          const ab = await r.arrayBuffer();
-          if (!ab.byteLength || ab.byteLength > 900 * 1024) continue;
+          const image = await fetchPublicEvidenceImage(rawUrl);
+          if (!image) continue;
+          const { contentType: ct, bytes } = image;
           const ext = ct === 'image/png' ? 'png' : ct === 'image/webp' ? 'webp' : ct === 'image/gif' ? 'gif' : 'jpg';
           fetched.push({
             url: rawUrl,
             filename: `${labelSlug}.${ext}`,
             mimeType: ct,
-            size: ab.byteLength,
-            dataBase64: Buffer.from(ab).toString('base64')
+            size: bytes.byteLength,
+            dataBase64: bytes.toString('base64')
           });
         } catch {}
       }
@@ -15073,7 +15928,7 @@ async function handleRequestInternal(req, res) {
       const quotaStatus = getUserQuotaStatus(userRecord);
       const tierLevel = quotaStatus.level || 1;
       const { website, lead = {}, extraContext = '', senderSettings: reqSenderSettings = null } = await readJson(req);
-      const targetUrl = String(website || lead?.website || '').trim();
+      const targetUrl = selectAuditWebsite(lead,website);
       if (!targetUrl) fail(400, 'Provide a website URL to audit.');
       const ws = getWorkspace(session.userId || 'default');
       const effectiveSettings = reqSenderSettings && typeof reqSenderSettings === 'object'
@@ -15085,7 +15940,9 @@ async function handleRequestInternal(req, res) {
             senderService: reqSenderSettings.senderService || ws.settings.senderService
           }
         : ws.settings;
-      const enriched = await fetchWebsiteEmails(targetUrl);
+      const enriched = await fetchWebsiteEmails(targetUrl, { businessName: String(lead?.name || '').slice(0,180), lead, requireConfirmedWebsite: true });
+      if(enriched.auditReport?.url!==enriched.website)fail(422,'The reviewed site could not be confirmed. Try the official homepage.');
+      enriched.discoveredUrl=lead.discoveredUrl||lead.hostedLandingPageUrl||lead.website||enriched.discoveredUrl;
       recordPlatformTelemetry('audits', 1, {
         actor: userRecord?.email || '',
         eventSummary: `${userRecord?.email || 'User'} audited ${targetUrl} (Score: ${enriched.auditReport?.overallScore ?? '—'}/100)`
@@ -15105,6 +15962,8 @@ async function handleRequestInternal(req, res) {
           ...enriched.auditReport,
           findings: gatedFindings,
           allFindings: tierLevel >= 2 ? (enriched.auditReport.findings || []) : gatedFindings,
+          auditedAt: enriched.serverMeta?.auditedAt || new Date().toISOString(),
+          auditedWebsite: enriched.auditReport.url,
           totalUnlockedFindings: gatedFindings.length,
           totalDiscoveredFindings: (enriched.auditReport.findings || []).length,
           tierLevel,
@@ -15138,7 +15997,7 @@ async function handleRequestInternal(req, res) {
       let combedSnapshot = null;
       if (enrichedLead.website && !dossierEvidence(enrichedLead).websiteChecked) {
         try {
-          combedSnapshot = await fetchWebsiteEmails(enrichedLead.website);
+          combedSnapshot = await fetchWebsiteEmails(selectAuditWebsite(enrichedLead),{businessName:enrichedLead.name||"",lead:enrichedLead,requireConfirmedWebsite:true});
           if (combedSnapshot?.websiteScanStatus === 'unavailable') throw new Error('Website scan unavailable');
           enrichedLead = {
             ...enrichedLead,
@@ -15177,6 +16036,20 @@ async function handleRequestInternal(req, res) {
     if (req.method === 'POST' && path === '/api/send') {
       if (!session.userId) fail(401, 'Sign in to send email.');
       const payload = await readJson(req, 15 * 1024 * 1024);
+      if (payload.campaign === true) {
+        const userRecord = await findUserById(session.userId);
+        if (!userRecord || getUserAdminMeta(session.userId, userRecord.email).status === 'suspended') fail(403, 'Campaigns are unavailable for this account.');
+        if ((getUserQuotaStatus(userRecord).level || 1) < 3) fail(403, 'Email campaigns require the Gold (Pro) plan or higher.');
+        if (payload.consentConfirmed !== true) fail(400, 'Confirm recipient permission before sending a campaign.');
+        if (supabaseConfigured) await loadFromSupabase(session.userId);
+        const campaignWorkspace = getWorkspace(session.userId);
+        const lead = campaignWorkspace.leads.find(item => item.id === payload.leadId);
+        if (!lead || !campaignEmailEligible(lead, email => campaignWorkspace.leads.some(item =>
+           Array.isArray(item.suppressed) && item.suppressed.some(address => canonicalCampaignEmail(address) === email))) ||
+           canonicalCampaignEmail(lead.email) !== canonicalCampaignEmail(payload.to)) {
+          fail(409, 'This is not an eligible saved campaign recipient.');
+        }
+      }
       if (Array.isArray(payload.attachments) && payload.attachments.length > 0) {
         const userRecord = await findUserById(session.userId);
         const quotaStatus = getUserQuotaStatus(userRecord);
@@ -15215,6 +16088,15 @@ async function handleRequestInternal(req, res) {
       }
       if (!resolved) fail(404, 'That send is no longer waiting for review.');
       return json({ success: true, status: target });
+    }
+    if (req.method === 'GET' && path === '/api/billing/history') {
+      if (!session.userId) fail(401, 'Sign in to view payment history.');
+      const userRecord = await findUserById(session.userId);
+      if (!userRecord) fail(401, 'Sign in to view payment history.');
+      try { await loadAdminState({ strict: true }); }
+      catch { fail(503, 'Payment history is temporarily unavailable.'); }
+      const meta = getUserAdminMeta(userRecord.id, userRecord.email);
+      return json(buildCustomerBillingHistory(getAdminState(), userRecord.id, meta));
     }
     if (req.method === 'POST' && path === '/api/billing/intent') {
       if (!session.userId) return json({ ok: false });
@@ -16625,6 +17507,7 @@ async function handleRequestInternal(req, res) {
           ...(body.aiRouting.embeddingProvider !== undefined ? { embeddingProvider: body.aiRouting.embeddingProvider } : {}),
           ...(body.aiRouting.chatProvider !== undefined ? { chatProvider: body.aiRouting.chatProvider } : {}),
           ...(body.aiRouting.localEmbeddingModel !== undefined ? { localEmbeddingModel: body.aiRouting.localEmbeddingModel } : {}),
+          ...(body.aiRouting.hfEmbeddingModel !== undefined ? { hfEmbeddingModel: body.aiRouting.hfEmbeddingModel } : {}),
           ...(body.aiRouting.hfChatModel !== undefined ? { hfChatModel: body.aiRouting.hfChatModel } : {}),
           ...(body.aiRouting.hfFastModel !== undefined ? { hfFastModel: body.aiRouting.hfFastModel } : {}),
           ...(body.aiRouting.fallbackToGemini !== undefined ? { fallbackToGemini: Boolean(body.aiRouting.fallbackToGemini) } : {})
@@ -16639,6 +17522,7 @@ async function handleRequestInternal(req, res) {
         if (body.telegram.chatId !== undefined) nextTg.chatId = String(body.telegram.chatId || '').trim();
         if (Array.isArray(body.telegram.extraChatIds)) nextTg.extraChatIds = body.telegram.extraChatIds;
         if (body.telegram.errorAlertsEnabled !== undefined) nextTg.errorAlertsEnabled = Boolean(body.telegram.errorAlertsEnabled);
+        if (body.telegram.apiAlertsEnabled !== undefined) nextTg.apiAlertsEnabled = Boolean(body.telegram.apiAlertsEnabled);
         if (body.telegram.immediateThreatsEnabled !== undefined) nextTg.immediateThreatsEnabled = Boolean(body.telegram.immediateThreatsEnabled);
         if (body.telegram.threatCooldownSec !== undefined) nextTg.threatCooldownSec = body.telegram.threatCooldownSec;
         if (body.telegram.errorDigestInterval !== undefined) nextTg.errorDigestInterval = String(body.telegram.errorDigestInterval);
@@ -16677,11 +17561,19 @@ async function handleRequestInternal(req, res) {
       if (body?.slack && typeof body.slack === 'object') {
         const p = body.slack;
         const next = { ...cfg.slack };
-        for (const key of ['enabled', 'errorAlertsEnabled', 'outageAlertsEnabled', 'activityEnabled']) {
+        for (const key of ['enabled', 'errorAlertsEnabled', 'outageAlertsEnabled', 'activityEnabled', 'telemetryEnabled']) {
           if (typeof p[key] === 'boolean') next[key] = p[key];
         }
         if (['warn', 'error', 'critical'].includes(p.minErrorSeverity)) next.minErrorSeverity = p.minErrorSeverity;
         if (typeof p.errorCooldownSec === 'number' && Number.isFinite(p.errorCooldownSec)) next.errorCooldownSec = p.errorCooldownSec;
+        if (Array.isArray(p.activityEvents)) {
+          next.activityEvents = p.activityEvents.filter(k => ['signups', 'searches', 'results', 'leadsSaved', 'discoveryMatches', 'emails', 'audits', 'aiBriefs'].includes(k));
+          if (s.opsMeta.slackActivityPending) {
+            for (const key of Object.keys(s.opsMeta.slackActivityPending)) if (!next.activityEvents.includes(key)) delete s.opsMeta.slackActivityPending[key];
+          }
+        }
+        if ([60, 300, 900, 1800, 3600].includes(p.activityIntervalSec)) next.activityIntervalSec = p.activityIntervalSec;
+        if ([60,300,900,1800,3600].includes(p.telemetryIntervalSec)) next.telemetryIntervalSec=p.telemetryIntervalSec;
         cfg.slack = next;
         updatedSections.push('slack');
       }
@@ -16775,19 +17667,45 @@ async function handleRequestInternal(req, res) {
       const status = await buildLiveSystemStatus({ runProbes: true, windowKey: LOG_WINDOWS.includes(body?.window) ? body.window : '7d' });
       return json({ ok: true, heal, status });
     }
+    if (req.method === 'GET' && path === '/api/admin/notifications/history') {
+      await requireAdmin(session);
+      const state = getAdminState();
+      return json({ notificationDeliveries: notificationDeliveryHistory(state), schedule: state.opsMeta.notificationSchedule || null });
+    }
+    if (req.method === 'POST' && path === '/api/admin/notifications/run') {
+      await requireAdmin(session);
+      const result = await runScheduledNotifications();
+      return json({ ...result, schedule: getAdminState().opsMeta.notificationSchedule || null,
+        notificationDeliveries: notificationDeliveryHistory(getAdminState()) });
+    }
     if (req.method === 'POST' && path === '/api/admin/slack/test') {
       const adminRecord = await requireAdmin(session);
       const s = getAdminState();
       const body = await readJson(req);
       const activity = body?.kind === 'activity';
+      const telemetry = body?.kind === 'telemetry';
       const cfg = publicSlackConfig(s.opsConfig.slack);
-      if (activity ? !cfg.activityReady : !cfg.ready) return json({ ok: false, error: activity ? 'Configure a separate SLACK_ACTIVITY_WEBHOOK_URL first.' : 'Configure SLACK_WEBHOOK_URL first.' }, 400);
-      const last = Date.parse((activity ? cfg.activityLastDeliveryAt : cfg.lastDeliveryAt) || '');
+      if (activity ? !cfg.activityReady : telemetry ? !cfg.telemetryReady : !cfg.ready) return json({ ok: false, error: activity ? 'Configure a separate SLACK_ACTIVITY_WEBHOOK_URL first.' : telemetry ? 'Configure a separate SLACK_ADMIN_LOGS_WEBHOOK_URL first.' : 'Configure SLACK_WEBHOOK_URL first.' }, 400);
+      const last = Date.parse((activity ? cfg.activityLastDeliveryAt : telemetry ? cfg.telemetryLastDeliveryAt : cfg.lastDeliveryAt) || '');
       if (Number.isFinite(last) && Date.now() - last < 3000) return json({ ok: false, error: 'Please wait a few seconds before testing again.' }, 429);
-      const result = activity ? await dispatchSlackActivity(buildSlackActivityPayload({ signups: 1, results: 12 }, { test: true })) : await dispatchSlackAlert(buildSlackTestPayload());
-      logAdminAudit(adminRecord.email, 'test_slack_alert', '', (activity ? 'Slack activity' : 'Slack error') + (result.ok ? ' test delivered' : ' test failed'));
+      const testSeverity = ['warn', 'error', 'critical'].includes(body?.severity) ? body.severity : '';
+      const testPayload = testSeverity ? buildSlackErrorPayload({ severity: testSeverity, source: 'server', route: '/api/admin/slack/test', method: 'POST' }, { category: 'application_error' }) : buildSlackTestPayload();
+      if (testSeverity) {
+        testPayload.text = 'SIMULATED TEST - no actual failure\n' + testPayload.text;
+        testPayload.blocks[0].text.text = 'Jobhunta | TEST ' + testSeverity.toUpperCase();
+        testPayload.blocks[1].text.text = 'Simulated notification; no real failure.\n' + testPayload.blocks[1].text.text;
+      }
+      const now=Date.now();
+      const telemetrySample=telemetry ? collectSlackTelemetry({apiUsageLogs:[
+        {time:new Date(now).toISOString(),service:'python_worker',severity:'info',method:'GET',endpoint:'/healthz',status:200,latencyMs:32},
+        {time:new Date(now).toISOString(),service:'gemini',severity:'warn',method:'POST',endpoint:'/api/analyze',status:429,latencyMs:250},
+        {time:new Date(now).toISOString(),service:'python_worker',severity:'error',method:'POST',endpoint:'/v1/research',status:401,latencyMs:80},
+        {time:new Date(now).toISOString(),service:'huggingface',severity:'critical',method:'POST',endpoint:'/v1/embeddings',status:503,latencyMs:5000}
+      ]},now-300000,now) : null;
+      const result = activity ? await dispatchSlackActivity(buildSlackActivityPayload({ signups: 1, results: 12 }, { test: true }), { test: true }) : telemetry ? await dispatchSlackTelemetry(buildSlackTelemetryPayload(telemetrySample,{test:true}),{test:true}) : await dispatchSlackAlert(testPayload, { kind: 'test', severity: testSeverity, test: true });
+      logAdminAudit(adminRecord.email, 'test_slack_alert', '', (activity ? 'Slack activity' : telemetry ? 'Slack telemetry' : 'Slack error') + (result.ok ? ' test delivered' : ' test failed'));
       await saveAdminState(true);
-      return json({ ...result, slack: publicSlackConfig(s.opsConfig.slack) }, result.ok ? 200 : 502);
+      return json({ ...result, slack: publicSlackConfig(s.opsConfig.slack), notificationDeliveries: notificationDeliveryHistory(s) }, result.ok ? 200 : 502);
     }
     if (req.method === 'POST' && path === '/api/admin/telegram/test') {
       const adminRecord = await requireAdmin(session);
@@ -16816,7 +17734,7 @@ async function handleRequestInternal(req, res) {
           { category: 'external_scrape', label: 'External Website Scrape Error', route: '/api/enrich', message: 'Remote site timed out after 7s (simulated)', count: 4 },
           { category: 'provider_transient', label: 'Search/External Provider Transient Error', route: '/api/search', message: 'Tavily returned HTTP 429; fell back to Bing (simulated)', count: 2 }
         ];
-        text = formatTelegramErrorDigest(itemsToSend, flushedErrorSnapshot ? (rt.errorDigestInterval || '30m') : 'test sample');
+        text = formatTelegramErrorDigest(safeTelegramDigestItems(itemsToSend), flushedErrorSnapshot ? (rt.errorDigestInterval || '30m') : 'test sample');
       } else if (kind === 'error') {
         text = formatTelegramErrorAlert({
           severity: 'error',
@@ -16869,7 +17787,8 @@ async function handleRequestInternal(req, res) {
       } else {
         text = formatTelegramSummaryAlert(overview, 'Test Summary Alert');
       }
-      const delivery = await dispatchTelegramToAdmins(text, { kind });
+      if (!flushedErrorSnapshot?.length) text = 'SIMULATED TEST - no real incident:\n' + text;
+      const delivery = await dispatchTelegramToAdmins(text, { kind: ['threat','error_digest','error','payment','signup','outage','anomaly','report'].includes(kind) ? kind : 'summary', test: !flushedErrorSnapshot?.length });
       if (!delivery.ok) {
         return json({
           error: delivery.error || 'Telegram test alert failed.',
@@ -16886,6 +17805,7 @@ async function handleRequestInternal(req, res) {
         ok: true,
         kind,
         delivered: delivery.results.filter(r => r.ok).length,
+        notificationDeliveries: notificationDeliveryHistory(getAdminState()),
         telegram: sanitizeTelegramPublicConfig(getAdminState())
       });
     }
@@ -17090,58 +18010,79 @@ async function handleRequestInternal(req, res) {
       return json({ ok: true, indexedCompanies, enrichedLeads });
     }
     if (req.method === 'POST' && path === '/api/calls/log') {
-      if (!session.userId) fail(401, 'Sign in to log cold calls.');
+      if (!session.userId) fail(401, 'Sign in to log calls.');
+      const actor = await findUserById(session.userId);
+      if (!actor || getUserAdminMeta(session.userId, actor.email).status === 'suspended') fail(403, 'Call logging is unavailable for this account.');
       const body = await readJson(req);
-      const outcome = String(body.outcome || 'connected_followup');
-      const phone = String(body.phone || '').trim();
-      const website = String(body.website || '').trim();
-      const name = String(body.name || '').trim();
+      const outcome = typeof body.outcome === 'string' && Object.hasOwn(CALL_OUTCOMES, body.outcome) ? body.outcome : '';
+      const requestId = typeof body.requestId === 'string' && /^[a-z0-9-]{16,64}$/i.test(body.requestId) ? body.requestId : '';
+      if (!outcome || !requestId || typeof body.leadId !== 'string' || !body.leadId) fail(400, 'Choose a saved business, call outcome and valid request ID.');
+      if (supabaseConfigured) await loadFromSupabase(session.userId);
+      const lead = getWorkspace(session.userId).leads.find(item => item.id === body.leadId);
+      if (!lead) fail(404, 'Selected business was not found.');
+      if (!validCallPhone(lead.phone)) fail(400, 'A valid saved number is required to log a call.');
+      const previousHistory = Array.isArray(lead.callHistory) ? lead.callHistory : [];
+      const notes = String(body.notes || '').trim().slice(0, 1000);
+      const existing = previousHistory.find(item => item.id === requestId);
+      if (existing) {
+        if (existing.outcome !== outcome || existing.notes !== notes) fail(409, 'This request ID was already used for another call result.');
+        return json({ ok: true, phoneStatus: lead.phoneStatus || '', callHistory: previousHistory });
+      }
+      const before = { ...lead };
       const phoneStatus = outcome === 'wrong_number' ? 'invalid_phone' : (['booked_meeting', 'connected_followup'].includes(outcome) ? 'verified_phone' : '');
-      if (name || website) {
-        upsertB2bCompanyRecord({ name, website, phone }, { phoneStatus });
+      lead.callHistory = [{ id: requestId, outcome, label: CALL_OUTCOMES[outcome], notes, time: new Date().toISOString() }, ...previousHistory].slice(0, 100);
+      if (outcome === 'booked_meeting' && !['declined', 'unsubscribe', 'bounced'].includes(lead.classification)) lead.classification = 'interested';
+      if (phoneStatus) lead.phoneStatus = phoneStatus;
+      try { await saveStore(session.userId, { upsertIds: [lead.id] }); }
+      catch (error) {
+        Object.assign(lead, before);
+        if (!Object.hasOwn(before, 'callHistory')) delete lead.callHistory;
+        if (!Object.hasOwn(before, 'phoneStatus')) delete lead.phoneStatus;
+        if (!Object.hasOwn(before, 'classification')) delete lead.classification;
+        throw error;
       }
       const adm = getAdminState();
       adm.callsLoggedTotal = (Number(adm.callsLoggedTotal) || 0) + 1;
       recordPlatformTelemetry('emails', 0, {
-        actor: session.user?.email || '',
-        eventSummary: `Cold call logged (${outcome.replace(/_/g, ' ')}) with ${name || phone || 'prospect'}`
+        actor: actor.email || '',
+        eventSummary: 'Call outcome logged'
       });
-      return json({ ok: true, phoneStatus });
+      return json({ ok: true, phoneStatus: lead.phoneStatus || '', callHistory: lead.callHistory });
     }
     if (req.method === 'POST' && path === '/api/calls/twilio-dial') {
       if (!session.userId) fail(401, 'Sign in to initiate a Twilio call.');
-      const { toPhone = '' } = await readJson(req);
-      const cleanTo = String(toPhone || '').replace(/[^\d+]/g, '');
-      if (cleanTo.length < 8) fail(400, 'Provide a valid prospect phone number in international format (e.g. +14155550199).');
+      const actor = await findUserById(session.userId);
+      if (!actor || getUserAdminMeta(session.userId, actor.email).status === 'suspended') fail(403, 'Calling is unavailable for this account.');
+      const { leadId = '' } = await readJson(req);
+      if (typeof leadId !== 'string' || !leadId) fail(400, 'Choose a saved business.');
+      if (supabaseConfigured) await loadFromSupabase(session.userId);
       const ws = getWorkspace(session.userId);
+      const lead = ws.leads.find(item => item.id === leadId);
+      if (!lead) fail(404, 'Selected business was not found.');
+      const isSuppressed = email => ws.leads.some(item => Array.isArray(item.suppressed) &&
+        item.suppressed.some(address => canonicalCampaignEmail(address) === email));
+      if (!callContactAllowed(lead, isSuppressed)) fail(409, 'Calling is unavailable for this lead.');
+      const cleanTo = internationalCallPhone(lead.phone);
+      if (!cleanTo) fail(400, 'Save the prospect phone number in international format (e.g. +14155550199).');
       const cfg = ws.settings?.twilioConfig || {};
       const sid = cfg.accountSid || process.env.TWILIO_ACCOUNT_SID || '';
       const token = cfg.authToken || process.env.TWILIO_AUTH_TOKEN || '';
-      const fromNum = cfg.fromNumber || process.env.TWILIO_FROM_NUMBER || '';
-      const agentNum = cfg.agentPhone || '';
+      const fromNum = internationalCallPhone(cfg.fromNumber || process.env.TWILIO_FROM_NUMBER || '');
+      const agentNum = internationalCallPhone(cfg.agentPhone || '');
       if (!sid || !token || !fromNum || !agentNum) {
-        fail(400, 'Configure your Twilio Account SID, Auth Token, Caller ID Number, and Your Phone Number in Settings → Integrations first (or use 1-Click Device Dial).');
+        fail(400, 'Configure your Twilio Account SID, Auth Token, Caller ID Number and Your Phone Number in Settings Connections (or use Device Dial).');
       }
-      const twiml = `<Response><Say>Connecting your Job Hunta outreach call.</Say><Dial callerId="${fromNum.replace(/[^+\d]/g, '')}">${cleanTo}</Dial></Response>`;
-      const params = new URLSearchParams({
-        To: agentNum,
-        From: fromNum,
-        Twiml: twiml
-      });
-      const authHeader = 'Basic ' + Buffer.from(`${sid}:${token}`).toString('base64');
-      const twRes = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls.json`, {
+      const twiml = '<Response><Say>Connecting your Job Hunta outreach call.</Say><Dial callerId="' + fromNum + '">' + cleanTo + '</Dial></Response>';
+      const params = new URLSearchParams({ To: agentNum, From: fromNum, Twiml: twiml });
+      const authHeader = 'Basic ' + Buffer.from(sid + ':' + token).toString('base64');
+      const twRes = await fetch('https://api.twilio.com/2010-04-01/Accounts/' + encodeURIComponent(sid) + '/Calls.json', {
         method: 'POST',
-        headers: {
-          Authorization: authHeader,
-          'Content-Type': 'application/x-www-form-urlencoded'
-        },
+        headers: { Authorization: authHeader, 'Content-Type': 'application/x-www-form-urlencoded' },
         body: params,
         signal: AbortSignal.timeout(9000)
       });
       const twData = await twRes.json().catch(() => ({}));
-      if (!twRes.ok) {
-        fail(400, twData.message || 'Twilio could not place the call. Check your Twilio credentials and verified numbers.');
-      }
+      if (!twRes.ok || !twData.sid) fail(400, 'Twilio did not confirm the call request. Check your Twilio configuration and verified numbers before retrying.');
       return json({ ok: true, callSid: twData.sid });
     }
     if (req.method === 'GET' && path === '/api/outreach') {
@@ -17172,9 +18113,9 @@ async function handleRequestInternal(req, res) {
       const { id, mailbox, messageId } = await readJson(req);
       if (gmailSession.mailbox !== mailbox) fail(403, 'Connect the Gmail account that sent this conversation.');
       const apiKey = resolveGeminiApiKey().value;
-      const hfCfg = resolveHuggingFaceConfig();
       const routing = getEffectiveAiRouting();
-      const effectiveHfFastModel = routing.hfFastModel || hfCfg.fastModel;
+      const hfCfg = resolveHuggingFaceConfig(process.env, routing);
+      const effectiveHfFastModel = hfCfg.fastModel;
       const useHfFast = Boolean(routing.chatProvider !== 'gemini' && hfCfg.tokenConfigured && effectiveHfFastModel);
       const effectiveFallbackToGemini = Boolean(routing.fallbackToGemini && hfCfg.fallbackToGemini);
       if (!apiKey && !useHfFast) fail(503, 'Inbox Copilot requires Gemini or Hugging Face (HF_TOKEN + HF_FAST_MODEL / HF_CHAT_MODEL) to be configured.');
@@ -17314,6 +18255,10 @@ async function handleRequestInternal(req, res) {
     return json({ error: 'Page not found.' }, 404);
   } catch (error) {
     const status = Number(error?.status) || 500;
+    if (status === 503 && error?.code === 'SUPABASE_ACCOUNT_UNAVAILABLE') {
+      res.setHeader('Retry-After', '10');
+      return json({ error: error.message, code: error.code }, status);
+    }
     const isServerError = status >= 500;
     if (isServerError) {
       let reqPath = '';
@@ -17352,9 +18297,10 @@ export default handleRequest;
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   server.listen(port, '0.0.0.0', () => console.log('Job Hunta is running at ' + localOrigin));
   if (!isServerless) {
+    void wakeDueBackgroundDiscovery().catch(() => {});
+    setInterval(() => { wakeDueBackgroundDiscovery().catch(() => {}); }, 30_000).unref();
     setInterval(() => {
-      checkScheduledTelegramDigests().catch(() => {});
-      flushSlackActivity().catch(() => {});
+      runScheduledNotifications().catch(() => {});
     }, 5 * 60_000).unref?.();
   }
 }

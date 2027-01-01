@@ -120,11 +120,11 @@ test('orchestrator checkpoints resumable work and delays its next attempt', asyn
   assert.equal(result.outcome, 'checkpointed');
   assert.equal(result.nextWakeAt, new Date(now + 30_000).toISOString());
   assert.equal(repo.tasks[0].status, 'retrying');
-  assert.deepEqual(repo.tasks[0].checkpoint, { cursor: 'page-2' });
+  assert.equal(repo.tasks[0].checkpoint.cursor,'page-2');assert.equal(repo.tasks[0].checkpoint.__resume.count,1);
   const notDue = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, registry: { crawl: async () => ({ done: true }) } });
   assert.equal(notDue.outcome, 'running');
   assert.equal(notDue.nextWakeAt, result.nextWakeAt);
-  assert.equal(repo.tasks[0].attempts, 1);
+  assert.equal(repo.tasks[0].attempts, 0);
   now += 30_000;
   const resumed = await advanceAgentRun({ runId: 'run-1', repository: repo, clock: () => now, registry: { crawl: async ({ checkpoint }) => ({ cursor: checkpoint.cursor, done: true }) } });
   assert.equal(resumed.outcome, 'completed');
@@ -888,4 +888,55 @@ test('semantic lead matcher ranks text and multimodal queries via cosine similar
   assert.equal(second.cachedCount, 3);
   // Only the query vector should be re-embedded on second run
   assert.equal(calls.length - callsAfterFirst, 1);
+});
+
+test('HTTP 403 stops audit attempts without inventing score or approving outreach',async()=>{
+  const {fetchWebsiteEmails}=await import('../server.mjs');
+  const {shouldFinalizeUnavailableAudit,unavailableWebsiteAudit}=await import('../agents/specialist-agents.mjs');
+  let calls=0;
+  const homepage='https://promo.fixture.example/offer';
+  let failure;
+  try { await fetchWebsiteEmails(homepage,{lookupFn:async()=>[{address:'93.184.216.34',family:4}],fetchFn:async()=>{calls++;return new Response('Forbidden',{status:403,headers:{'content-type':'text/html'}})}}); }
+  catch(e){failure=e}
+  assert.equal(calls,1);
+  assert.equal(failure.code,'WEBSITE_AUDIT_BLOCKED');assert.equal(failure.httpStatus,403);
+  assert.equal(shouldFinalizeUnavailableAudit(failure,{attempts:1,max_attempts:3}),true);
+  const partial=unavailableWebsiteAudit(homepage,failure);
+  assert.equal(partial.report.auditReport,null);
+  assert.equal(partial.report.httpStatus,403);
+  assert.deepEqual(partial.sources,[]);
+  assert.equal(shouldFinalizeUnavailableAudit({code:'WEBSITE_AUDIT_UNREACHABLE'},{attempts:1,max_attempts:3}),false);
+  assert.equal(shouldFinalizeUnavailableAudit({code:'WEBSITE_AUDIT_UNREACHABLE'},{attempts:3,max_attempts:3}),true);
+  assert.equal(shouldFinalizeUnavailableAudit({code:'UNRELATED_ERROR'},{attempts:3,max_attempts:3}),false);
+  const qa=await createEvidenceQaAgent()({context:{results:{website_audit:partial,business_research:{sources:[{url:'https://fixture.example'}],findings:[{title:'Recorded finding'}]},outreach:{draft:null}}}});
+  assert.equal(qa.status,'needs_review');assert.ok(qa.problems.some(x=>x.includes('Website audit unavailable')));
+});
+test('partial website audit preserves research evidence and completes pipeline with partial flag',async()=>{
+  const {unavailableWebsiteAudit}=await import('../agents/specialist-agents.mjs');
+  const {run,tasks}=planBusinessInvestigation({runId:'run-1',userId:'user-1',business:{name:'Fixture',website:'https://fixture.example'}});
+  const repo=memoryRepository(run,tasks);
+  const partial=unavailableWebsiteAudit('https://fixture.example',{httpStatus:403});
+  const registry={business_research:async()=>({sources:[{url:'https://fixture.example',title:'Fixture'}],findings:[{summary:'Public record'}]}),website_audit:async()=>partial,marketing_intelligence:async()=>({partial:true,gaps:[]}),competitor_intelligence:async()=>({sources:[]}),business_strategy:async()=>({partial:true,opportunities:[]}),outreach:async()=>({partial:true,draft:null}),quality_assurance:createEvidenceQaAgent()};
+  for(let i=0;i<8&&repo.run.status!=='complete';i++) await advanceAgentRun({runId:run.id,repository:repo,registry});
+  assert.equal(repo.run.status,'complete');assert.equal(repo.run.progress.partial,true);
+  assert.equal(repo.tasks.find(x=>x.task_key==='business_research').output.sources.length,1);
+  assert.equal(repo.tasks.find(x=>x.task_key==='outreach').output.draft,null);
+  assert.equal(repo.tasks.find(x=>x.task_key==='quality_assurance').output.status,'needs_review');
+});
+
+test('checkpoint yields preserve failure allowance and recover an existing exhausted resumable task',async()=>{
+  const now=Date.now();
+  const repo=memoryRepository(minimalRun(),[{...task('t1','crawl',0),status:'retrying',checkpoint:{cursor:1},attempts:3,max_attempts:3}]);
+  const original=repo.claimTask.bind(repo);repo.claimTask=async(id,lease)=>repo.tasks.find(t=>t.id===id).attempts>=repo.tasks.find(t=>t.id===id).max_attempts?null:original(id,lease);
+  let n=1;
+  const registry={crawl:async()=>++n<7?({__checkpoint:true,checkpoint:{cursor:n},availableAt:new Date(now).toISOString()}):({summary:'done'})};
+  for(let i=0;i<8 && repo.run.status!=='complete';i++) await advanceAgentRun({runId:'run-1',repository:repo,registry,clock:()=>now});
+  assert.equal(repo.run.status,'complete');assert.equal(repo.tasks[0].attempts,3);
+});
+test('unchanged checkpoints eventually consume failure attempts and stop',async()=>{
+  let clock=Date.now();
+  const repo=memoryRepository(minimalRun(),[task('t1','crawl',0)]);
+  const registry={crawl:async()=>({__checkpoint:true,checkpoint:{cursor:1},availableAt:new Date(clock).toISOString()})};
+  for(let i=0;i<15 && repo.run.status!=='failed';i++){await advanceAgentRun({runId:'run-1',repository:repo,registry,clock:()=>clock,forceDue:true});clock+=120000;}
+  assert.equal(repo.run.status,'failed');assert.match(repo.tasks[0].last_error,/without progress/);
 });

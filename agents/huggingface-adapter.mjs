@@ -15,14 +15,14 @@ function parseJsonLoose(raw) {
   }
 }
 
-export function resolveHuggingFaceConfig(env = process.env) {
+export function resolveHuggingFaceConfig(env = process.env, routing = {}) {
   const token = cleanStr(env.HF_TOKEN);
-  const embeddingModel = cleanStr(env.HF_EMBEDDING_MODEL);
-  const chatModel = cleanStr(env.HF_CHAT_MODEL);
-  const explicitFastModel = cleanStr(env.HF_FAST_MODEL);
+  const embeddingModel = cleanStr(routing.hfEmbeddingModel) || cleanStr(env.HF_EMBEDDING_MODEL);
+  const chatModel = cleanStr(routing.hfChatModel) || cleanStr(env.HF_CHAT_MODEL);
+  const explicitFastModel = cleanStr(routing.hfFastModel) || cleanStr(env.HF_FAST_MODEL);
   const fastModel = explicitFastModel || chatModel;
   const fallbackRaw = cleanStr(env.HF_FALLBACK_TO_GEMINI).toLowerCase();
-  const fallbackToGemini = !(fallbackRaw === 'false' || fallbackRaw === '0' || fallbackRaw === 'no');
+  const fallbackToGemini = routing.fallbackToGemini ?? !['false', '0', 'no'].includes(fallbackRaw);
 
   const models = [
     {
@@ -64,6 +64,10 @@ export function resolveHuggingFaceConfig(env = process.env) {
     anyModelConfigured: Boolean(embeddingModel || chatModel || explicitFastModel),
     anyConfigured: Boolean(token && (embeddingModel || chatModel || explicitFastModel))
   };
+}
+
+export function isHuggingFaceEmbeddingFallbackStatus(status) {
+  return [0, 402, 408, 429].includes(status) || (status >= 500 && status < 600);
 }
 
 export async function callHuggingFaceChat({
@@ -371,23 +375,23 @@ export async function probeHuggingFaceModels({
         }
         const errMsg = String(payload?.error?.message || payload?.error || '').replace(/[\r\n]+/g, ' ').slice(0, 120);
         const hint = formatHfProbeHint(target.model, target.role, res.status, errMsg);
-        const fallbackOn402 = res.status === 402 && canFallback;
+        const fallbackActive = canFallback && isHuggingFaceEmbeddingFallbackStatus(res.status);
         return {
           ...target,
-          status: (res.status === 429 || fallbackOn402) ? 'degraded' : 'outage',
+          status: (res.status === 429 || fallbackActive) ? 'degraded' : 'outage',
           httpStatus: res.status,
           latencyMs,
           tokens: 0,
-          fallbackActive: fallbackOn402,
+          fallbackActive,
           hint,
-          detail: fallbackOn402
+          detail: res.status === 402 && fallbackActive
             ? `HTTP 402 (credits paused) — falling back to Gemini embeddings — ${hint}`
             : `HTTP ${res.status}${errMsg ? `: ${errMsg}` : ''}${hint ? ` — ${hint}` : ''}`
         };
       } catch (err) {
         const latencyMs = Date.now() - t0;
         const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
-        return { ...target, status: 'outage', httpStatus: timedOut ? 408 : 0, latencyMs, tokens: 0, fallbackActive: false, detail: timedOut ? 'Probe timed out' : String(err?.message || 'Router unreachable').slice(0, 120) };
+        return { ...target, status: canFallback ? 'degraded' : 'outage', httpStatus: timedOut ? 408 : 0, latencyMs, tokens: 0, fallbackActive: canFallback, detail: timedOut ? 'Probe timed out' : String(err?.message || 'Router unreachable').slice(0, 120) };
       }
     }
 

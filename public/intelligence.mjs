@@ -437,16 +437,16 @@ export function generateColdCallPlaybook(lead = {}, senderSettings = {}) {
   const service = senderSettings.senderService || 'web conversion, SEO, and client acquisition';
 
   const topFinding = lead.auditReport?.findings?.[0]?.title ||
-    (lead.searchRank >= 21 ? `you're currently sitting at Rank #${lead.searchRank} on Page ${lead.searchPage || Math.ceil(lead.searchRank / 10)} in ${city}` : '') ||
-    (lead.channelMeta?.hasStandaloneSite === false ? `customers are landing on a rented ${lead.channelMeta?.rentedPlatform || 'directory'} profile instead of your own website` : '') ||
-    `a couple of quick conversion gaps on your online presence in ${city}`;
-
+    (lead.searchRank >= 21 ? 'your business was listed at rank ' + lead.searchRank + ' in ' + city : '') ||
+    (lead.channelMeta?.hasStandaloneSite === false ? 'customers may be relying on a directory listing' : '');
+  const hasFinding = Boolean(topFinding);
+  const observation = hasFinding ? 'I noticed this in my research: ' + topFinding + '.' : 'I am learning how local businesses attract new customers.';
   return {
     opener: `"Hi, is this the owner or manager at ${biz}? Hey — this is ${sender}. I know I'm calling out of the blue, mind if I take 25 seconds to tell you why I called, and you can tell me if it's even relevant?"`,
-    hook: `"I was looking at ${industry} businesses in ${city} today and noticed ${topFinding}. Usually when we fix that for ${industry} teams with ${service}, it turns missed visitors into booked customers pretty quickly."`,
+    hook: '"' + observation + ' Would you be open to discussing whether ' + service + ' could help your business?"',
     qualifyQuestion: `"How are you currently handling new online inquiries for ${biz} — are most people finding you on Google, referrals, or social right now?"`,
-    closeCta: `"I already put together a 2-page visual breakdown specifically for ${biz} showing the exact fix. Do you have 10 minutes tomorrow at 11 AM or Thursday afternoon so I can walk you through it on a quick screen-share?"`,
-    voicemail: `"Hi ${biz} team, this is ${sender}. I just ran a quick review of your ${city} online presence and spotted one quick fix around ${topFinding.slice(0, 80)}. I'll shoot over a short email with the subject line 'Quick note for ${biz}' — feel free to reply there or call me back. Have a great day!"`,
+    closeCta: '"If it sounds relevant, could we arrange a short call to understand your goals and see whether I can help?"',
+    voicemail: '"Hi ' + biz + ' team, this is ' + sender + '. I am reaching out to see whether ' + service + ' might be relevant for you. Please call back if you are interested. Thank you."',
     objections: [
       {
         objection: '"Just send me an email."',
@@ -458,11 +458,11 @@ export function generateColdCallPlaybook(lead = {}, senderSettings = {}) {
       },
       {
         objection: '"We don\'t have budget right now."',
-        response: `"Totally fair — I'm not asking you to buy anything today. Let me walk you through the 2 quick fixes we found on ${biz} in a free 10-minute review; you can implement them yourself right away, and if it makes sense to work together down the road, great."`
+        response: '"Understood. We can discuss whether any cost-free options would be useful, with no obligation."'
       },
       {
         objection: '"We get enough business from word of mouth."',
-        response: `"Word of mouth is the best lead source there is! What we see is that even referred clients Google '${biz} ${city}' before calling — and fixing ${topFinding.slice(0, 65)} makes sure referrals don't bounce to a competitor."`
+        response: '"That is great to hear. Is there anything you would want to improve about the experience of referred clients finding your business online?"'
       }
     ]
   };
@@ -485,8 +485,8 @@ export const STARTER_LEADGEN_TIPS = [
   },
   {
     id: 'multichannel_calls',
-    title: '3. Book 24% More Meetings with Cold Calls + Email',
-    summary: 'Combine automated audit emails with real-time phone calls using Job Hunta\'s dynamic Cold Call Scripts, Objection Battlecards, and Call Logger.',
+    title: '3. Plan Cold Calls and Email Follow-ups',
+    summary: 'Plan manually reviewed outreach and real-time phone calls using Job Hunta\'s dynamic Cold Call Scripts, Objection Battlecards, and Call Logger.',
     ctaLabel: 'View Call Scripts',
     targetAction: 'playbooks'
   }

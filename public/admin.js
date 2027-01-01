@@ -92,6 +92,39 @@ function buildSlackNotificationPanel({ slackCfg = {} } = {}) {
   sevWrap.append(severity, el('small', 'Security and critical threats bypass this filter.', 'card-sub'));
   const cooldown = field('Repeat alert cooldown (seconds)', 'slackCooldown', slackCfg.errorCooldownSec || 120, { type: 'number', min: 30, max: 3600 });
   const grid = el('div', '', 'grid-2'); grid.append(sevWrap, cooldown);
+  const telemetry = checkbox('Route Live System Logs & Telemetry Feed to Slack',slackCfg.telemetryEnabled !== false);
+  const telemetryIntervalLabel=el('label');telemetryIntervalLabel.append(el('span','Telemetry digest interval'));
+  const telemetryInterval=el('select');
+  for(const [value,label] of [[60,'1 minute'],[300,'5 minutes'],[900,'15 minutes'],[1800,'30 minutes'],[3600,'1 hour']]){
+    const opt=el('option',label);opt.value=String(value);telemetryInterval.append(opt);
+  }
+  telemetryInterval.value=String(slackCfg.telemetryIntervalSec||300);telemetryIntervalLabel.append(telemetryInterval);
+  const telemetryInfo=el('p','','card-sub');
+  const telemetryPanel=el('div','','tg-status-strip');
+  telemetryPanel.append(telemetry.row,el('small','Sends grouped INFO, WARNING, ERROR and CRITICAL records from the live feed to #admin-logs using a separate SLACK_ADMIN_LOGS_WEBHOOK_URL. Immediate warning/error alerts remain separate.'),telemetryIntervalLabel,telemetryInfo);
+  const eventChoices = [['signups','New accounts'],['searches','Searches started'],['results','Lead results granted'],['leadsSaved','Saved or updated leads'],['discoveryMatches','Discovery matches saved'],['emails','Outreach emails sent'],['audits','Website audits'],['aiBriefs','AI analyses']];
+  const subscriptions = el('div', '', 'stack');
+  subscriptions.append(el('strong', 'Product activity subscriptions'), el('p', 'Select which aggregate counts are routed to #jobhunta-activity.', 'card-sub'));
+  const eventGrid = el('div', '', 'tg-events-grid');
+  const selectedEvents = Array.isArray(slackCfg.activityEvents) ? slackCfg.activityEvents : eventChoices.map(([key]) => key);
+  const eventFields = eventChoices.map(([key, label]) => {
+    const controls = checkbox(label, selectedEvents.includes(key));
+    eventGrid.append(controls.row);
+    return [key, controls.input];
+  });
+  const intervalLabel = el('label'); intervalLabel.append(el('span','Minimum activity delivery interval'));
+  const interval = el('select');
+  for (const [value, label] of [[60,'1 minute'],[300,'5 minutes'],[900,'15 minutes'],[1800,'30 minutes'],[3600,'1 hour']]) {
+    const opt = el('option',label); opt.value = String(value); interval.append(opt);
+  }
+  interval.value = String(slackCfg.activityIntervalSec || 60);
+  intervalLabel.append(interval, el('small','Counts are batched and delivered when the app processes requests.', 'card-sub'));
+  subscriptions.append(eventGrid, intervalLabel);
+  const testLevel = el('select');
+  for (const [value, label] of [['','General test'],['warn','Warning test'],['error','Error test'],['critical','Critical test']]) {
+    const opt = el('option',label); opt.value = value; testLevel.append(opt);
+  }
+  const testLevelLabel = el('label'); testLevelLabel.append(el('span','Simulated alert severity'),testLevel);
   const activityInfo = el('p', '', 'card-sub');
   activityInfo.setAttribute('aria-live', 'polite');
   let current = slackCfg;
@@ -102,6 +135,8 @@ function buildSlackNotificationPanel({ slackCfg = {} } = {}) {
     info.textContent = current.lastDeliveryAt
       ? 'Last delivery: ' + (current.lastDeliveryOk ? 'Successful' : 'Failed') + ' / ' + new Date(current.lastDeliveryAt).toLocaleString() + (current.lastDeliveryError ? ' / ' + current.lastDeliveryError : '')
       : 'No delivery tested yet.';
+    telemetryInfo.textContent = !current.telemetryReady ? '#admin-logs: separate webhook required.' : current.telemetryLastDeliveryAt ? 'Last telemetry digest: '+(current.telemetryLastDeliveryOk?'Successful':'Failed')+' / '+new Date(current.telemetryLastDeliveryAt).toLocaleString() : 'No telemetry digest recorded yet.';
+    telemetryTestBtn.disabled=!current.telemetryReady;
     testBtn.disabled = !current.ready;
     activityTestBtn.disabled = !current.activityReady;
     activityInfo.textContent = (!current.activityReady ? '#jobhunta-activity: separate webhook required.' : !current.activityEnabled ? '#jobhunta-activity: connected, notifications disabled.' : '#jobhunta-activity: enabled; counts batched to avoid noise.') + (current.activityLastDeliveryAt ? ' Last delivery: ' + (current.activityLastDeliveryOk ? 'Successful' : 'Failed') + ' / ' + new Date(current.activityLastDeliveryAt).toLocaleString() : '');
@@ -120,7 +155,7 @@ function buildSlackNotificationPanel({ slackCfg = {} } = {}) {
       if (!Number.isFinite(seconds) || seconds < 30 || seconds > 3600) throw new Error('Cooldown must be between 30 and 3600 seconds.');
       const res = await api('/api/admin/ops-config', { slack: {
         enabled: enabled.input.checked, errorAlertsEnabled: errors.input.checked,
-        outageAlertsEnabled: outages.input.checked, minErrorSeverity: severity.value, errorCooldownSec: seconds, activityEnabled: activity.input.checked
+        outageAlertsEnabled: outages.input.checked, minErrorSeverity: severity.value, errorCooldownSec: seconds, activityEnabled: activity.input.checked, activityEvents: eventFields.filter(([,input]) => input.checked).map(([key]) => key), activityIntervalSec: Number(interval.value), telemetryEnabled:telemetry.input.checked, telemetryIntervalSec:Number(telemetryInterval.value)
       } });
       sync(res.opsConfig?.slack);
       toast('Slack settings saved.');
@@ -130,8 +165,9 @@ function buildSlackNotificationPanel({ slackCfg = {} } = {}) {
   const testBtn = btn('Send test notification', async () => {
     testBtn.disabled = true; saveBtn.disabled = true;
     try {
-      const res = await api('/api/admin/slack/test', {});
+      const res = await api('/api/admin/slack/test', { severity: testLevel.value });
       sync(res.slack);
+      if (overviewData && res.notificationDeliveries) { overviewData.notificationDeliveries = res.notificationDeliveries; refreshNotificationHistory(); }
       toast('Slack test notification delivered.');
     } catch (err) {
       info.textContent = 'Test failed: ' + (err.message || 'Unable to deliver to Slack.');
@@ -143,14 +179,26 @@ function buildSlackNotificationPanel({ slackCfg = {} } = {}) {
     try {
       const res = await api('/api/admin/slack/test', { kind: 'activity' });
       sync(res.slack);
+      if (overviewData && res.notificationDeliveries) { overviewData.notificationDeliveries = res.notificationDeliveries; refreshNotificationHistory(); }
       toast('Slack activity test delivered.');
     } catch (err) {
       activityInfo.textContent = 'Activity test failed: ' + (err.message || 'Unable to deliver to Slack.');
       toast(err.message || 'Slack activity test failed.', true);
     } finally { activityTestBtn.disabled = !current.activityReady; }
   }, 'btn-secondary');
+  const telemetryTestBtn=btn('Test telemetry feed',async()=>{
+    telemetryTestBtn.disabled=true;
+    try{
+      const res=await api('/api/admin/slack/test',{kind:'telemetry'});
+      sync(res.slack);
+      if(overviewData && res.notificationDeliveries){overviewData.notificationDeliveries=res.notificationDeliveries;refreshNotificationHistory();}
+      toast('Simulated telemetry digest delivered.');
+    }catch(err){toast(err.message||'Telemetry test failed.',true);}
+    finally{telemetryTestBtn.disabled=!current.telemetryReady;}
+  },'btn-secondary');
+  telemetryPanel.append(telemetryTestBtn);
   const actions = el('div', '', 'row'); actions.append(saveBtn, testBtn, activityTestBtn);
-  card.append(status, setup, enabled.row, errors.row, outages.row, grid, activity.row, activityInfo, actions, info,
+  card.append(status, setup, enabled.row, errors.row, outages.row, grid, telemetryPanel, activity.row, subscriptions, activityInfo, testLevelLabel, actions, info,
     el('small', 'Slack receives error type, source, area, HTTP status and log reference only. Activity messages contain aggregate counts only. Full details remain in Admin; no stack traces, customer data or credentials are sent.', 'card-sub'));
   renderStatus();
   return card;
@@ -240,6 +288,7 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
     return { row, inp };
   };
   const errCheck = makeCheck('System Errors & Exceptions', tgCfg.errorAlertsEnabled !== false);
+  const apiErrCheck = makeCheck('Provider and API warnings/errors (including worker requests)', tgCfg.apiAlertsEnabled !== false);
   const threatCheck = makeCheck('🚨 Threats & Critical Errors — Send Immediately (bypass digest interval)', tgCfg.immediateThreatsEnabled !== false);
   const payCheck = makeCheck('Payment Webhooks (Charges & Refunds)', tgCfg.paymentAlertsEnabled !== false);
   const sigCheck = makeCheck('New User Registrations', tgCfg.signupAlertsEnabled !== false);
@@ -247,7 +296,7 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
   const anoCheck = makeCheck('Security & Rate-Limit Anomalies', tgCfg.anomalyAlertsEnabled !== false);
   const sumCheck = makeCheck('Scheduled Summary Digests', tgCfg.summaryAlertsEnabled !== false);
   const repCheck = makeCheck('Scheduled Performance Reports', tgCfg.reportsEnabled !== false);
-  eventsGrid.append(threatCheck.row, errCheck.row, payCheck.row, sigCheck.row, outCheck.row, anoCheck.row, sumCheck.row, repCheck.row);
+  eventsGrid.append(threatCheck.row, errCheck.row, apiErrCheck.row, payCheck.row, sigCheck.row, outCheck.row, anoCheck.row, sumCheck.row, repCheck.row);
   eventsWrap.append(eventsGrid);
 
   const threatPolicyNote = el('div', '', 'tg-status-strip');
@@ -348,7 +397,7 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
     try {
       const tgPatch = {
         enabled: tgEnCheck.checked,
-        chatId: chatIdF.lastChild.value.trim(),
+        chatId: chatIdF.querySelector('input').value.trim(),
         extraChatIds: extraChatsF.lastChild.value.split(',').map(x => x.trim()).filter(Boolean),
         errorCooldownSec: Number(cooldownF.lastChild.value) || 60,
         threatCooldownSec: Number(threatCooldownF.lastChild.value) || 60,
@@ -359,6 +408,7 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
         reportCadence: repCadSel.s.value,
         webhookUrlOverride: webhookUrlF.lastChild.value.trim(),
         errorAlertsEnabled: errCheck.inp.checked,
+        apiAlertsEnabled: apiErrCheck.inp.checked,
         paymentAlertsEnabled: payCheck.inp.checked,
         signupAlertsEnabled: sigCheck.inp.checked,
         outageAlertsEnabled: outCheck.inp.checked,
@@ -422,7 +472,7 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
     for (const c of tgDetectedChats.chats) {
       const tag = `${c.type === 'private' ? 'DM' : 'Group'}: ${c.label} (${c.id})`;
       pickRow.append(btn(`Use ${tag}`, () => {
-        chatIdF.lastChild.value = c.id;
+        chatIdF.querySelector('input').value = c.id;
         toast(`Filled Admin Chat ID with ${c.id} — click Save Telegram Settings.`);
       }, 'btn-secondary btn-sm'));
     }
@@ -458,6 +508,7 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
     try {
       const res = await api('/api/admin/telegram/test', { kind });
       syncTgPayload(res.telegram);
+      if (overviewData && res.notificationDeliveries) overviewData.notificationDeliveries = res.notificationDeliveries;
       toast(`Sent test ${label} to ${res.delivered || 1} chat(s)!`);
       renderCurrentPage();
     } catch (err) {
@@ -711,7 +762,7 @@ $('#admin-logout-btn').onclick = async () => {
 };
 
 /* ---------------- NAVIGATION & TOPBAR ---------------- */
-const VALID_PAGES = ['overview', 'users', 'subscriptions', 'monetization', 'plans', 'telemetry', 'broadcast', 'events', 'system', 'ai-models', 'status'];
+const VALID_PAGES = ['overview', 'users', 'subscriptions', 'monetization', 'plans', 'telemetry', 'broadcast', 'events', 'notifications', 'system', 'ai-models', 'status'];
 
 function syncRoute() {
   document.body.classList.remove('nav-open');
@@ -1507,6 +1558,20 @@ function buildQuotaAlertBanner(apiU = {}) {
 }
 
 /* ---------------- PAGE RENDERER ---------------- */
+function refreshNotificationHistory() {
+  const feed = $('#notification-delivery-feed'); if (!feed) return;
+  const channel = $('#notification-channel-filter')?.value || 'all';
+  const outcome = $('#notification-outcome-filter')?.value || 'all';
+  const rows = (overviewData?.notificationDeliveries || []).filter(r => (channel === 'all' || r.channel === channel) && (outcome === 'all' || (outcome === 'ok') === r.ok));
+  feed.replaceChildren();
+  if (!rows.length) { feed.append(el('p','No matching delivery attempts yet.','card-sub')); return; }
+  const names = {'slack-errors':'Slack errors','slack-activity':'Slack activity','slack-telemetry':'Slack admin logs','telegram':'Telegram'};
+  for (const r of rows.slice(0,50)) {
+    const row=el('div','','feed-row');
+    const text=[names[r.channel] || 'Notification',r.kind.replaceAll('_',' '),r.severity?.toUpperCase(),r.category?.replaceAll('_',' '),r.test?'TEST':'',r.ok?'Delivered':'Failed'].filter(Boolean).join(' · ');
+    row.append(el('span',text),el('small',new Date(r.time).toLocaleString())); feed.append(row);
+  }
+}
 function renderCurrentPage() {
   const main = $('#admin-main');
   if (!main || !overviewData) return;
@@ -1525,7 +1590,7 @@ function renderCurrentPage() {
       if (autoRefreshTimer) { clearInterval(autoRefreshTimer); autoRefreshTimer = null; }
       if (autoRefreshEnabled) {
         autoRefreshTimer = setInterval(() => {
-          if (currentAdmin && !document.hidden) loadOverview(false);
+          if (currentAdmin && !document.hidden && activePage !== 'notifications') loadOverview(false);
         }, 30000);
       }
       renderCurrentPage();
@@ -2962,7 +3027,7 @@ function renderCurrentPage() {
       if (autoRefreshTimer) { clearInterval(autoRefreshTimer); autoRefreshTimer = null; }
       if (autoRefreshEnabled) {
         autoRefreshTimer = setInterval(() => {
-          if (currentAdmin && !document.hidden) loadOverview(false);
+          if (currentAdmin && !document.hidden && activePage !== 'notifications') loadOverview(false);
         }, 30000);
       }
       renderCurrentPage();
@@ -3757,6 +3822,72 @@ function renderCurrentPage() {
     return;
   }
 
+  if (activePage === 'notifications') {
+    const head = el('div', '', 'page-head');
+    const copy = el('div'); copy.append(el('h1','Notifications'), el('p','Manage Slack and Telegram alerts, activity digests, and delivery history.'));
+    const actions = el('div', '', 'actions');
+    const scheduleStatus = el('p', '', 'card-sub');
+    scheduleStatus.setAttribute('aria-live', 'polite');
+    const onDeliveryUpdate = res => {
+      overviewData.notificationDeliveries = res.notificationDeliveries || [];
+      overviewData.notificationSchedule = res.schedule;
+      showSchedule(res.schedule);
+      refreshNotificationHistory();
+    };
+    const showSchedule = schedule => {
+      scheduleStatus.textContent = schedule?.time
+        ? `${schedule.ok ? 'Last scheduled check completed' : 'Last scheduled check had a delivery failure'} · ${new Date(schedule.time).toLocaleString()}`
+        : 'No scheduled check recorded yet.';
+    };
+    showSchedule(d.notificationSchedule);
+    const runDue = btn('Run due notifications', async () => {
+      runDue.disabled = true;
+      try {
+        const res = await api('/api/admin/notifications/run', {});
+        onDeliveryUpdate(res);
+        toast(res.skipped ? 'A notification check is already running.' : res.ok ? 'Notification check completed.' : 'Check recent deliveries for failures.', res.ok === false);
+      } catch (error) { toast(error.message, true); }
+      finally { runDue.disabled = false; }
+    }, 'btn-primary', 'zap');
+    actions.append(runDue, btn('Refresh delivery history', async () => { try { onDeliveryUpdate(await api('/api/admin/notifications/history')); toast('Delivery history refreshed.'); } catch(err) { toast(err.message,true); } }, 'btn-secondary','refresh'),
+      btn('Open Events & Errors', () => { location.hash = '#events'; }, 'btn-secondary','alertTriangle'));
+    head.append(copy, actions);
+    const slack = d.opsConfig?.slack || {}, tg = d.opsConfig?.telegram || {};
+    const summary = el('div', '', 'notification-overview');
+    for (const [label, ready, enabled, last, success] of [
+      ['Slack · Operational alerts',slack.ready,slack.enabled,slack.lastDeliveryAt,slack.lastDeliveryOk],
+      ['Slack · Product activity',slack.activityReady,slack.activityEnabled,slack.activityLastDeliveryAt,slack.activityLastDeliveryOk],
+      ['Telegram · Phone alerts',tg.ready,tg.enabled,tg.lastDeliveryAt,tg.lastDeliveryOk]
+    ]) {
+      const tile = el('section', '', 'card stack');
+      tile.append(el('h3',label),el('strong', !ready ? 'Not configured' : enabled ? 'Enabled' : 'Disabled'),
+        el('small',last ? (success ? 'Last delivery succeeded · ' : 'Last delivery failed · ') + new Date(last).toLocaleString() : 'No delivery recorded','card-sub'));
+      summary.append(tile);
+    }
+    const policy = el('section', '', 'card stack');
+    policy.append(el('h2','Routing and priority'), el('p','Operational alerts and product activity are separate. Full application logs remain in Admin.','card-sub'));
+    const routes = el('div','','notification-overview');
+    for (const [title, description] of [
+      ['Critical and security','Slack errors and Telegram priority alerts when enabled; bypass minimum severity for immediate threats.'],
+      ['Warnings and errors','Slack minimum severity and cooldown; Telegram immediate or batched routine error digests.'],
+      ['Usage and activities','Slack aggregate activity subscriptions; Telegram signup, payment, summary and report preferences.']
+    ]) { const tile = el('div','','tg-status-strip'); tile.append(el('strong',title),el('small',description)); routes.append(tile); }
+    policy.append(routes, scheduleStatus);
+    const history = el('section','','card stack'); history.id = 'notification-delivery-history';
+    const channel = el('select'); channel.id = 'notification-channel-filter';
+    channel.setAttribute('aria-label', 'Delivery destination');
+    for (const [value,label] of [['all','All destinations'],['slack-errors','Slack errors'],['slack-activity','Slack activity'],['slack-telemetry','Slack admin logs'],['telegram','Telegram']]) { const opt=el('option',label);opt.value=value;channel.append(opt); }
+    const outcome = el('select'); outcome.id='notification-outcome-filter';
+    outcome.setAttribute('aria-label', 'Delivery outcome');
+    for (const [value,label] of [['all','All outcomes'],['ok','Delivered'],['failed','Failed']]) { const opt=el('option',label);opt.value=value;outcome.append(opt); }
+    const filters=el('div','','grid-2'); filters.append(channel,outcome);
+    const feed=el('div','','feed-list'); feed.id='notification-delivery-feed';
+    channel.onchange=refreshNotificationHistory; outcome.onchange=refreshNotificationHistory;
+    history.append(el('h2','Recent delivery attempts'),el('p','Transport acceptance, not confirmation that the message was read. Includes new attempts after this release; the full event log is separate.','card-sub'),filters,feed);
+    main.replaceChildren(head,summary,policy,buildSlackNotificationPanel({slackCfg:slack}),buildTelegramNotificationPanel({tgCfg:tg,onReload:()=>loadOverview(false)}),history);
+    refreshNotificationHistory();
+    return;
+  }
   if (activePage === 'system') {
     const h = d.systemHealth || {};
     const apiU = d.apiUsage || {};
@@ -3946,15 +4077,12 @@ function renderCurrentPage() {
     }
     apiLogsCard.append(apiHead, apiFeed);
 
-    const tgSettingsCard = buildTelegramNotificationPanel({
-      tgCfg: d.opsConfig?.telegram || {},
-      onReload: () => loadOverview(false)
-    });
+    const notificationJump = btn('Open notification settings', () => { location.hash = '#notifications'; }, 'btn-secondary');
 
     const quotaBanner = buildQuotaAlertBanner(apiU);
     const sysNodes = [head];
     if (quotaBanner) sysNodes.push(quotaBanner);
-    sysNodes.push(kpis, tgSettingsCard, buildSlackNotificationPanel({ slackCfg: d.opsConfig?.slack || {} }), envCard, quotaCard, apiLogsCard, g, logCard);
+    sysNodes.push(kpis, notificationJump, envCard, quotaCard, apiLogsCard, g, logCard);
     main.replaceChildren(...sysNodes);
     return;
   }
@@ -4500,10 +4628,7 @@ function renderCurrentPage() {
 
     formsGrid.append(aiCapCard, opsCard);
 
-    const tgCard = buildTelegramNotificationPanel({
-      tgCfg: overviewData?.opsConfig?.telegram || st.telegram || {},
-      onReload: () => loadStatus(false)
-    });
+    const notificationJump = btn('Open notification settings', () => { location.hash = '#notifications'; }, 'btn-secondary');
 
     const statusLogsCard = el('section', '', 'card stack');
     statusLogsCard.id = 'status-live-logs-card';
@@ -4605,6 +4730,7 @@ function renderCurrentPage() {
     const slHead = el('div', '', 'card-head');
     slHead.append(
       el('h2', 'Live System Logs & Telemetry Feed'),
+      btn('Slack telemetry routing', () => { location.hash = '#notifications'; }, 'btn-secondary'),
       btn('Export Filtered Logs CSV', () => exportApiLogsCsv(filteredApiForExport), 'btn-secondary', 'fileText')
     );
 
@@ -4692,7 +4818,7 @@ function renderCurrentPage() {
     }
     statusLogsCard.append(slFeed);
 
-    statusNodes.push(pyCard, hfCard, statusLogsCard, compCard, tfCard, formsGrid, tgCard, buildSlackNotificationPanel({ slackCfg: st.slack || overviewData?.opsConfig?.slack || {} }));
+    statusNodes.push(pyCard, hfCard, statusLogsCard, compCard, tfCard, formsGrid, notificationJump);
     main.replaceChildren(...statusNodes);
     return;
   }
@@ -4753,22 +4879,11 @@ function renderCurrentPage() {
         resolveWarnBtn.disabled = false;
       }
     }, 'btn-soft btn-sm', 'check');
-    const sendDigestBtn = btn('Send Daily Health Digest', async () => {
-      sendDigestBtn.disabled = true;
-      try {
-        const res = await api('/api/admin/telegram/test', { kind: 'summary' });
-        toast(`Sent daily health digest to ${res.delivered || 1} Telegram chat(s).`);
-      } catch (err) {
-        toast(err.message || 'Configure Telegram in Status & Ops Guardrails to send digests.', true);
-      } finally {
-        sendDigestBtn.disabled = false;
-      }
-    }, 'btn-secondary btn-sm', 'send');
     hActs.append(
       btn(statusLoading ? 'Probing…' : 'Probe All Models', () => loadAiModelsStatus(true), 'btn-primary', 'zap'),
       btn('Refresh', () => loadAiModelsStatus(false), 'btn-secondary', 'refresh'),
       resolveWarnBtn,
-      sendDigestBtn,
+      btn('Open Notifications', () => { location.hash = '#notifications'; }, 'btn-soft', 'bell'),
       btn('Open Status & Logs', () => {
         statusLogFilter = 'huggingface';
         location.hash = '#status';
@@ -5015,7 +5130,7 @@ function renderCurrentPage() {
         if (liveStatusData) liveStatusData.aiRouting = res.opsConfig?.aiRouting || payload;
         if (overviewData) overviewData.aiRouting = res.opsConfig?.aiRouting || payload;
         toast(okMsg || 'Saved AI routing policy.');
-        renderCurrentPage();
+        await loadAiModelsStatus(false);
       } catch (err) {
         toast(err.message || 'Unable to save AI routing policy.', true);
       }
@@ -5068,15 +5183,16 @@ function renderCurrentPage() {
       ['auto', 'Auto (HF if configured, else Gemini)']
     ]);
     const localModelField = makeTextField('Local Embedding Model', routingCfg.localEmbeddingModel || 'Xenova/all-MiniLM-L6-v2', 'Xenova/all-MiniLM-L6-v2');
+    const hfEmbeddingField = makeTextField('HF Embedding Model Override (optional)', routingCfg.hfEmbeddingModel || '', 'BAAI/bge-m3');
     const hfChatField = makeTextField('HF Chat Model Override (optional)', routingCfg.hfChatModel || '', 'Qwen/Qwen2.5-72B-Instruct');
     const hfFastField = makeTextField('HF Fast Model Override (optional)', routingCfg.hfFastModel || '', 'Qwen/Qwen2.5-7B-Instruct');
-    rtGrid.append(embField.wrap, chatField.wrap, localModelField.wrap, hfChatField.wrap, hfFastField.wrap);
+    rtGrid.append(embField.wrap, chatField.wrap, localModelField.wrap, hfEmbeddingField.wrap, hfChatField.wrap, hfFastField.wrap);
 
     const fbWrap = el('label', '', 'ai-routing-check');
     const fbCheck = el('input');
     fbCheck.type = 'checkbox';
     fbCheck.checked = routingCfg.fallbackToGemini !== false;
-    fbWrap.append(fbCheck, el('span', 'Automatically fall back to Gemini on Hugging Face errors or HTTP 402 billing limits'));
+    fbWrap.append(fbCheck, el('span', 'Fall back to Gemini for hosted provider failures, including timeouts, rate limits, outages, and billing limits'));
 
     const rtFoot = el('div', '', 'actions');
     const saveRtBtn = btn('Save Routing Policy', async () => {
@@ -5085,6 +5201,7 @@ function renderCurrentPage() {
         embeddingProvider: embField.sel.value,
         chatProvider: chatField.sel.value,
         localEmbeddingModel: localModelField.inp.value.trim() || 'Xenova/all-MiniLM-L6-v2',
+        hfEmbeddingModel: hfEmbeddingField.inp.value.trim(),
         hfChatModel: hfChatField.inp.value.trim(),
         hfFastModel: hfFastField.inp.value.trim(),
         fallbackToGemini: fbCheck.checked
@@ -5134,9 +5251,9 @@ function renderCurrentPage() {
         : (mStatus === 'outage' ? 'status-label err' : (mStatus === 'degraded' ? 'status-label warn' : 'status-label muted'));
       cHead.append(cLeft, el('span', mStatus.toUpperCase(), badgeCls));
 
-      const fallbackText = m.role === 'embeddings'
-        ? (m.configured ? 'Local lexical match on failure' : 'Local lexical match (active)')
-        : (fallbackEnabled ? (geminiReady ? 'Gemini fallback (active)' : 'Gemini fallback (key missing)') : 'Disabled (no fallback)');
+      const fallbackText = fallbackEnabled
+        ? (geminiReady ? 'Gemini fallback available' : 'Gemini key missing')
+        : 'Fallback disabled';
 
       const kv = el('div', '', 'ai-model-kv');
       const addKv = (label, value) => {
@@ -5144,7 +5261,7 @@ function renderCurrentPage() {
         box.append(el('small', label), el('strong', value));
         kv.append(box);
       };
-      addKv('Model ID', m.model || (m.role === 'embeddings' ? 'None (lexical)' : 'Uses Gemini'));
+      addKv('Model ID', m.model || 'Model ID not set');
       addKv('Router Endpoint', m.endpoint || '/v1/chat/completions');
       addKv('Health Check Latency', m.latencyMs !== null && m.latencyMs !== undefined ? `${m.latencyMs}ms${m.httpStatus ? ` (HTTP ${m.httpStatus})` : ''}` : (m.httpStatus ? `HTTP ${m.httpStatus}` : 'Not probed'));
       addKv('Fallback Status', fallbackText);

@@ -1,5 +1,7 @@
 import { readBusinessCsv, inspectBusinessCsv, BUSINESS_IMPORT_FIELDS, writeBusinessCsv, writeDiscoveredBusinessCsv, writeAgentRunCsv } from './csv.mjs';
 import { resolveSenderIdentity, applySenderIdentityToText } from './sender-identity.mjs';
+import { inboxGroupKey, inboxThreadFlags, resolveInboxSelection, inboxDraftKey, getInboxDraft, updateInboxDraft, clearInboxDraft, inboxMessageLabel, inboxAuditScore, sameInboxContext } from './inbox-state.mjs';
+import { campaignAudience, sequenceEligible, sequencePauseReason, campaignDraftKey, validCallPhone, callContactAllowed } from './campaign-safety.mjs';
 import {
   TAG_COLOR_PRESETS,
   DEFAULT_STARTER_TAGS,
@@ -12,8 +14,9 @@ import {
   buildTagSearchText
 } from './tags.mjs';
 import { buildLeadTimeline, normalizeLeadNotes } from './timeline.mjs';
+import { applyDossierReview, logDossierEvent, evidenceSolutionSignature, buildEvidenceSolutionPack } from './dossier-review.mjs';
 import { iconEl, iconSvg, planBadgeEl } from './icons.mjs';
-import { classifyRentedOrIntermediaryUrl, resolveCanonicalDomain } from './discovery.mjs';
+import { classifyRentedOrIntermediaryUrl, resolveCanonicalDomain, selectAuditWebsite, confirmedAuditWebsite } from './discovery.mjs';
 import {
   extractSignatureDetails,
   computeIntentSignals,
@@ -174,7 +177,7 @@ const defaultResearchConfig = {
   websiteCrawlMaxPages: 25
 };
 const defaultAgentConfig = {
-  defaultMode: 'deep', includeCompetitors: true, dailyRunLimit: 10, bulkInvestigationLimit: 100, bulkMailLimit: 1000, bulkMailLimitVersion: 2, maxRetries: 3, pauseNewRuns: false, autoSendAfterQa: false, autoSendDelayMinutes: 2
+  defaultMode: 'deep', includeCompetitors: true, dailyRunLimit: 10, maxConcurrentRuns: 2, bulkInvestigationLimit: 100, bulkMailLimit: 1000, bulkMailLimitVersion: 2, maxRetries: 3, pauseNewRuns: false, autoSendAfterQa: false, autoSendDelayMinutes: 2
 };
 
 let currentUser = null;
@@ -286,7 +289,7 @@ let dossierTab = 'overview';
 const dossierAiWorkflows = new Map();
 let auditCategoryFilter = 'all';
 let auditOutreachTab = 'coldEmail';
-let settingsTab = 'integrations';
+let settingsTab = 'account';
 let adminTab = 'overview';
 let adminChartMetric = 'searches';
 let adminOverviewData = null;
@@ -303,6 +306,8 @@ let mobileContextOpen = false;
 let selectedBroadcastTplId = 'intro';
 let broadcastAudience = 'verified';
 let broadcastSending = false;
+let broadcastProgress = null;
+const campaignDrafts = new Map();
 let discoverMode = 'live';
 let b2bResults = [];
 let b2bTotalIndexed = 0;
@@ -324,7 +329,7 @@ let inboxRefreshError = '';
 let enrichingAll = false;
 const messages = new Map();
 const inboxCopilotResults = new Map();
-const inboxCopilotDrafts = new Map();
+const inboxDrafts = new Map();
 
 const statusNames = {
   interested: 'Interested',
@@ -963,14 +968,14 @@ function collectLeadResearchAssets(lead = {}) {
     pushLink('Lead / Contact Form', lead.contactFormSource, 'Form detected on page');
   }
   for (const pg of lead.crawledPages || []) {
-    if (pg !== lead.website && pg !== lead.contactPage) pushLink('Crawled Subpage', pg, 'Scanned by Job Hunta crawler');
+    if (pg !== lead.website && pg !== lead.contactPage) pushLink('Crawled Subpage', pg, 'Reviewed public page');
   }
   if (lead.source) {
     pushLink(lead.redditMeta ? `Reddit Post (r/${lead.redditMeta.subreddit})` : 'Discovery Source / Map', lead.source, lead.searchRank ? `Rank #${lead.searchRank}` : 'Original listing');
   }
   if (lead.emailSources && typeof lead.emailSources === 'object') {
     for (const [em, srcUrl] of Object.entries(lead.emailSources)) {
-      pushLink(`Email Proof (${em})`, srcUrl, 'Page where email was verified');
+      pushLink(`Email Proof (${em})`, srcUrl, 'Page where email was found');
     }
   }
   if (lead.phone && lead.phoneSource) {
@@ -1337,6 +1342,11 @@ function renderResearchEvidenceSection(lead) {
   );
   head.append(titleBox, shareActs);
   wrap.append(head);
+  const sourceStatus=create('div','','dossier-evidence-source');
+  sourceStatus.append(create('strong',lead.auditReport?'Evidence from the latest website review':'Saved lead evidence'),create('p',lead.auditReport?.auditedWebsite||lead.website||'No website captured','small'));
+  if(lead.auditReport?.auditedAt||lead.serverMeta?.auditedAt)sourceStatus.append(create('small',new Date(lead.auditReport?.auditedAt||lead.serverMeta.auditedAt).toLocaleString()));
+  if(lead.crawledPages?.length)sourceStatus.append(create('small',lead.crawledPages.length+' page(s) reviewed. Images are website assets, not necessarily screenshots.'));
+  wrap.append(sourceStatus);
 
   // 1. Highlighted Scraped Copy & Deep Technical Signals Block
   if (lead.siteTitle || lead.metaDescription || lead.headings?.length || lead.techStack?.length || lead.redditMeta || lead.schemaTypes?.length || lead.ctaButtons?.length || lead.serverMeta) {
@@ -1391,7 +1401,7 @@ function renderResearchEvidenceSection(lead) {
       imgEl.src = img.url;
       imgEl.alt = img.label;
       imgEl.loading = 'lazy';
-      imgEl.onerror = () => { card.style.display = 'none'; };
+      imgEl.onerror = () => { imgEl.hidden=true; thumb.append(create('span','Preview unavailable','small')); };
       const tag = create('span', img.label, 'evidence-img-tag' + (img.warn ? ' warn' : ''));
       thumb.append(imgEl, tag);
 
@@ -1436,7 +1446,7 @@ function renderResearchEvidenceSection(lead) {
     }
     picBlock.append(mGrid);
   } else {
-    picBlock.append(create('p', lead.website ? 'No pictures captured yet. Scan the website in Research to look for assets.' : 'No official website linked — no website images available.', 'small'));
+    picBlock.append(create('p', lead.website ? 'No pictures captured yet. Review the website to look for available assets.' : 'No official website linked — no website images available.', 'small'));
   }
   wrap.append(picBlock);
 
@@ -1903,7 +1913,9 @@ async function api(path, payload) {
   return data;
 }
 
+let noticePage = '';
 function report(message = '', error = false) {
+  noticePage = message ? (location.hash.slice(1) || 'dashboard') : '';
   const notice = $('#notice');
   notice.textContent = message;
   notice.hidden = !message;
@@ -2038,7 +2050,7 @@ const leadEnrichmentSyncFields = [
   'email', 'emails', 'emailSources', 'emailResearch', 'emailStatus', 'mxValid', 'mxHost', 'phone', 'phoneSource', 'contactPage',
   'contactFormSource', 'logoUrl', 'ogImage', 'siteImages', 'keyLinks', 'schemaTypes', 'ctaButtons', 'robotsTxtUrl', 'sitemapXmlUrl', 'roleTitle', 'headings', 'signals',
   'blockingScriptUrls', 'serverMeta', 'crawledPages', 'robotsTxtOk', 'sitemapXmlOk', 'brokenLinks', 'brokenAssets',
-  'channelMeta', 'discoveredUrl', 'mainWebpage', 'rootDomain', 'pageRelation', 'websiteHierarchy', 'parentHomepageInspected',
+  'channelMeta', 'discoveredUrl', 'mainWebpage', 'rootDomain', 'pageRelation', 'websiteHierarchy', 'parentHomepageInspected', 'mainWebsiteResolved', 'mainWebsiteResolution', 'hostedLandingPageUrl', 'suggestedMainWebsite', 'platformLinkEvidence', 'emailVerification', 'emailVerificationCheckedAt',
   'isEcommerceSite', 'ecommerceRootAction', 'rootWebsiteCombed', 'rootFooterCombed', 'rootContactCombed',
   'scanned', 'siteTitle', 'metaDescription', 'aboutSummary', 'platform', 'techStack', 'shopifyMeta',
   'shopifyProducts', 'facebook', 'instagram', 'twitter', 'linkedin', 'youtube', 'tiktok', 'socials', 'auditReport',
@@ -2087,7 +2099,7 @@ function mergeCachedLeadEnrichment(serverLead, cachedLead) {
     'email', 'phone', 'emailStatus', 'mxValid', 'mxHost', 'emailSources', 'emails', 'emailResearch', 'logoUrl', 'ogImage',
     'siteImages', 'keyLinks', 'schemaTypes', 'ctaButtons', 'blockingScriptUrls', 'serverMeta', 'crawledPages', 'robotsTxtUrl', 'sitemapXmlUrl', 'roleTitle', 'headings',
     'scanned', 'robotsTxtOk', 'sitemapXmlOk', 'brokenLinks', 'brokenAssets', 'channelMeta', 'discoveredUrl',
-    'mainWebpage', 'rootDomain', 'pageRelation', 'websiteHierarchy', 'parentHomepageInspected',
+    'mainWebpage', 'rootDomain', 'pageRelation', 'websiteHierarchy', 'parentHomepageInspected', 'mainWebsiteResolved', 'mainWebsiteResolution', 'hostedLandingPageUrl', 'suggestedMainWebsite', 'platformLinkEvidence', 'emailVerification', 'emailVerificationCheckedAt',
     'isEcommerceSite', 'ecommerceRootAction', 'rootWebsiteCombed', 'rootFooterCombed', 'rootContactCombed', 'platform',
     'techStack', 'shopifyMeta', 'shopifyProducts', 'contactPage', 'contactFormSource', 'phoneSource', 'aboutSummary',
     'siteTitle', 'metaDescription', 'socials', 'facebook', 'instagram', 'twitter', 'linkedin', 'youtube', 'tiktok',
@@ -2313,11 +2325,13 @@ function applyEnrichmentToItem(item, found) {
   if (Array.isArray(found.emails) && found.emails.length) {
     item.emails = [...new Set([...(item.emails || []), ...found.emails])];
   }
-  for (const fieldName of ['logoUrl', 'ogImage', 'contactPage', 'contactFormSource', 'phoneSource', 'robotsTxtUrl', 'sitemapXmlUrl', 'facebook', 'instagram', 'twitter', 'linkedin', 'youtube', 'tiktok', 'siteTitle', 'metaDescription', 'aboutSummary', 'platform', 'roleTitle', 'emailStatus', 'mxHost']) {
+  for (const fieldName of ['logoUrl', 'ogImage', 'contactPage', 'contactFormSource', 'phoneSource', 'robotsTxtUrl', 'sitemapXmlUrl', 'facebook', 'instagram', 'twitter', 'linkedin', 'youtube', 'tiktok', 'siteTitle', 'metaDescription', 'aboutSummary', 'platform', 'roleTitle']) {
     if (found[fieldName] && !item[fieldName]) item[fieldName] = found[fieldName];
   }
-  if (typeof found.mxValid === 'boolean') item.mxValid = found.mxValid;
-  if (found.emailStatus && item.emailStatus !== 'verified_active' && item.emailStatus !== 'bounced') item.emailStatus = found.emailStatus;
+  if (found.emailVerification) item.emailVerification={...(item.emailVerification||{}),...found.emailVerification};
+  if (found.emailVerificationCheckedAt)item.emailVerificationCheckedAt=found.emailVerificationCheckedAt;
+  if (typeof found.mxValid === 'boolean' && (!item.email || item.email===found.email)) { item.mxValid=found.mxValid; item.mxHost=found.mxHost||''; }
+  if (found.emailStatus && (!item.email||item.email===found.email) && item.emailStatus !== 'verified_active' && item.emailStatus !== 'bounced') item.emailStatus = found.emailStatus;
   if (found.logoUrl) item.logoUrl = found.logoUrl;
   if (found.ogImage) item.ogImage = found.ogImage;
   if (Array.isArray(found.siteImages) && found.siteImages.length) item.siteImages = found.siteImages;
@@ -2350,6 +2364,9 @@ function applyEnrichmentToItem(item, found) {
       item.website = cr.resolvedStandaloneWebsite;
     }
   }
+  for(const key of ['mainWebsiteResolved','mainWebsiteResolution','hostedLandingPageUrl','suggestedMainWebsite','platformLinkEvidence'])if(found[key]!==undefined)item[key]=found[key];
+  const confirmedSite=confirmedAuditWebsite({...item,...found,website:found.website||item.website});
+  if(confirmedSite && confirmedSite!==item.website){item.discoveredUrl=item.discoveredUrl||item.website;item.website=confirmedSite;}
   if (found.discoveredUrl && !item.discoveredUrl) item.discoveredUrl = found.discoveredUrl;
   if (found.mainWebpage) item.mainWebpage = found.mainWebpage;
   if (found.rootDomain) item.rootDomain = found.rootDomain;
@@ -2417,18 +2434,12 @@ function updateScrapeBanner() {
   banner.classList.toggle('done', !isWorking);
 
   const emailsFound = results.filter(item => item.email).length;
-  const shopifyFound = results.filter(item => item.platform === 'Shopify').length;
-  const socialsFound = results.filter(item => item.facebook || item.instagram || item.twitter || item.linkedin).length;
-
-  if (streamActive) {
-    statusEl.textContent = currentScrapeStep || 'Scraping businesses in real time…';
-  } else if (activeEnrichment) {
-    statusEl.textContent = `Auto-combing business websites for emails, MX status & tech stack (${scanningWebsites + pendingWebsites} remaining)…`;
-  } else {
-    statusEl.textContent = `Scrape & auto-comb complete — ${results.length} businesses discovered (${emailsFound} with email).`;
-  }
-
-  metricsEl.textContent = `${results.length} scraped · ${shopifyFound} Shopify · ${emailsFound} email${emailsFound === 1 ? '' : 's'} · ${socialsFound} social${socialsFound === 1 ? '' : 's'}`;
+  if (streamActive) statusEl.textContent = activeRunPhase==='enrich' ? 'Checking business details…' : 'Finding businesses…';
+  else if (activeEnrichment) statusEl.textContent = 'Checking business details…';
+  else statusEl.textContent = 'Results ready';
+  metricsEl.textContent = results.length
+    ? results.length + ' businesses found · ' + emailsFound + ' with an email address'
+    : 'Results will appear as they are ready.';
 }
 
 async function enrichItemEmail(item, triggerButton) {
@@ -2574,11 +2585,11 @@ function buildActivitySvg() {
     });
   }
   for (const l of leads) {
-    const dayKey = l.savedAt ? new Date(l.savedAt).toLocaleDateString('en-CA') : days[6].key;
-    const slot = days.find(d => d.key === dayKey) || days[6];
-    slot.leads++;
+    const dayKey = l.savedAt ? new Date(l.savedAt).toLocaleDateString('en-CA') : '';
+    const slot = days.find(d => d.key === dayKey);
+    if (slot) slot.leads++;
     for (const t of l.threads || []) {
-      const tKey = t.time ? new Date(t.time).toLocaleDateString('en-CA') : days[6].key;
+      const tKey = t.time ? new Date(t.time).toLocaleDateString('en-CA') : '';
       const tSlot = days.find(d => d.key === tKey);
       if (tSlot) tSlot.emails++;
     }
@@ -2678,6 +2689,11 @@ function buildDonutSvg(segments) {
   return svg;
 }
 
+let dashHistoryOwner = '';
+let dashHistoryFetchedAt = 0;
+let dashHistoryLoading = false;
+let dashHistoryError = false;
+let dashHistory = [];
 function renderDashboard() {
   const container = $('#dashboard-content');
   if (!container) return;
@@ -2689,13 +2705,35 @@ function renderDashboard() {
     ? 'Unlimited searches'
     : `${Math.max(0, usage.dailySearchLimit - (usage.searchesToday || 0))} searches left today`;
   const emailsSent = leads.reduce((sum, l) => sum + (l.threads?.length || 0), 0);
-  const repliedCount = leads.filter(l => l.replied || l.classification === 'interested').length;
+  const repliedCount = leads.filter(l => (l.threads?.length || 0) > 0 && l.replied).length;
   const contactedCount = leads.filter(l => (l.threads?.length || 0) > 0).length;
   const responseRate = contactedCount ? Math.round((repliedCount / contactedCount) * 100) : 0;
   const withEmailCount = leads.filter(l => l.email).length;
   const convertedCount = leads.filter(l => l.classification === 'interested').length;
   const conversionRate = leads.length ? Math.round((convertedCount / leads.length) * 100) : 0;
-  const activeSearchesTotal = (streamActive ? 1 : 0) + dashActiveAgentRuns;
+  const historyOwner = currentUser?.id || '';
+  if (dashHistoryOwner !== historyOwner) {
+    dashHistoryOwner = historyOwner;
+    dashHistory = [];
+    dashHistoryFetchedAt = 0;
+    dashHistoryLoading = false;
+    dashHistoryError = false;
+  }
+  if (historyOwner && !dashHistoryLoading && Date.now() - dashHistoryFetchedAt > 30000) {
+    dashHistoryLoading = true;
+    dashHistoryFetchedAt = Date.now();
+    api('/api/search/history').then(payload => {
+      if (currentUser?.id !== historyOwner) return;
+      dashHistory = Array.isArray(payload?.history) ? payload.history : [];
+      dashHistoryError = false;
+    }).catch(() => { if (currentUser?.id === historyOwner) dashHistoryError = true; }).finally(() => {
+      if (currentUser?.id !== historyOwner) return;
+      dashHistoryLoading = false;
+      if (location.hash === '#dashboard' || !location.hash) renderDashboard();
+    });
+  }
+  const activeBackgroundSearches = dashHistory.filter(run => ['queued','running','continuing'].includes(run.status)).length;
+  const activeSearchesTotal = Math.max(streamActive ? 1 : 0, activeBackgroundSearches) + dashActiveAgentRuns;
   if (currentUser?.id && !dashAgentRunsFetching && Date.now() - dashAgentRunsFetchedAt > 30_000) {
     dashAgentRunsFetching = true;
     const ownerAtFetch = currentUser.id;
@@ -2752,7 +2790,7 @@ function renderDashboard() {
   };
   addMobKpi('users', leads.length, 'Total Leads', '#leads');
   addMobKpi('mail', withEmailCount, 'Leads with Email', '#leads');
-  addMobKpi('mail', emailsSent, 'Emails Sent', '#inbox');
+  addMobKpi('mail', contactedCount, 'Contacted Leads', '#inbox');
   addMobKpi('checkCircle', `${responseRate}%`, 'Response Rate', '#inbox');
 
   const ctaBanner = create('button', '', 'mob-cta-banner');
@@ -2803,12 +2841,69 @@ function renderDashboard() {
   };
   const openActiveSearches = () => { location.hash = (!streamActive && dashActiveAgentRuns > 0) ? '#agents' : '#discover'; };
   mobSummaryBar.append(
-    buildSummaryMetric('search', 'Active Searches', activeSearchesTotal, `${usage.searchesToday || 0} today`, openActiveSearches, activeSearchesTotal > 0, 'teal'),
-    buildSummaryMetric('trendingUp', 'Converted Leads', convertedCount, `${conversionRate}% rate`, () => jumpToLeadsFilter('Interested'), false, 'emerald'),
-    buildSummaryMetric('messageCircle', 'Avg. Response Rate', `${responseRate}%`, `${repliedCount}/${contactedCount || 0} replied`, () => { location.hash = '#inbox'; }, false, 'blue')
+    buildSummaryMetric('search', 'Work in Progress', activeSearchesTotal, `${usage.searchesToday || 0} today`, openActiveSearches, activeSearchesTotal > 0, 'teal'),
+    buildSummaryMetric('trendingUp', 'Interested Leads', convertedCount, `${conversionRate}% rate`, () => jumpToLeadsFilter('Interested'), false, 'emerald'),
+    buildSummaryMetric('search', 'Searches Used', usage.searchesToday || 0, searchesLeft, () => { location.hash = '#discover'; }, false, 'blue')
   );
 
-  mobSheet.append(mobSummaryBar, mobKpis, ctaBanner, mobQuickHead, mobQuick);
+  const buildPipelineCard = () => {
+    const panel = create('article', '', 'surface card-pad dash-pipeline-card');
+    const head = create('div', '', 'heading');
+    head.append(create('h2', 'Your pipeline'), button('View leads', () => jumpToLeadsFilter(''), 'link-btn'));
+    panel.append(head);
+    if (!leads.length) {
+      panel.append(create('p', 'Save a business to start building your pipeline.', 'small'));
+      return panel;
+    }
+    const stages = [
+      { label:'New', status:'New' }, { label:'Needs email', status:'Needs email' },
+      { label:'Contacted', status:'Contacted' }, { label:'Follow-up due', status:'Follow-up due' },
+      { label:'Replied', status:'Replied' }, { label:'Interested', status:'Interested' },
+      { label:'Declined', status:'Declined' }, { label:'Out of office', status:'Out of office' },
+      { label:'Unsubscribed', status:'Unsubscribed' }, { label:'Bounced', status:'Bounced' }
+    ];
+    const counts = new Map();
+    for (const lead of leads) counts.set(leadStatus(lead), (counts.get(leadStatus(lead)) || 0) + 1);
+    const rows = create('div', '', 'dash-pipeline-rows');
+    for (const stage of stages) {
+      const count = counts.get(stage.status) || 0;
+      if (!count && ['Declined','Out of office','Unsubscribed','Bounced'].includes(stage.status)) continue;
+      const btn = create('button', '', 'dash-pipeline-stage');
+      btn.type = 'button';
+      btn.setAttribute('aria-label', stage.label + ': ' + count + ' leads');
+      const name = create('span', stage.label, 'dash-pipeline-label');
+      const track = create('span', '', 'dash-pipeline-track');
+      const fill = create('span', '', 'dash-pipeline-fill');
+      fill.style.width = (count / leads.length * 100) + '%';
+      track.append(fill);
+      btn.append(name, track, create('strong', String(count)));
+      btn.onclick = () => jumpToLeadsFilter(stage.status);
+      rows.append(btn);
+    }
+    panel.append(rows);
+    return panel;
+  };
+  const buildRecentSearchCard = () => {
+    const panel = create('article', '', 'surface card-pad dash-search-history');
+    const head = create('div', '', 'heading');
+    head.append(create('h2', 'Recent searches'), button('Discover', () => { location.hash = '#discover'; }, 'link-btn'));
+    panel.append(head);
+    if (dashHistoryLoading && !dashHistory.length) panel.append(loadingSkeleton('Loading recent searches', 2));
+    else if (dashHistoryError && !dashHistory.length) panel.append(create('p', 'Recent searches are temporarily unavailable.', 'small'), button('Retry', () => { dashHistoryFetchedAt = 0; renderDashboard(); }, 'btn-soft'));
+    else if (!dashHistory.length) panel.append(create('p', 'Your completed and ongoing searches will appear here.', 'small'));
+    else for (const run of dashHistory.slice(0, 4)) {
+      const row = create('div', '', 'dash-history-row');
+      const copy = create('div', '', 'dash-history-copy');
+      copy.append(create('strong', run.industry || 'Business search'), create('small', run.city || [run.state,run.country].filter(Boolean).join(' · ') || 'Online'));
+      const labels = {queued:'Queued',running:'In progress',continuing:'In progress',completed:'Completed',failed:'Failed',limited:'Limit reached',interrupted:'Interrupted'};
+      const state = create('span', labels[run.status] || 'Unknown', 'pill neutral');
+      row.append(copy,state);
+      if (Number.isInteger(run.savedCount)) row.append(create('small', run.savedCount + ' saved'));
+      panel.append(row);
+    }
+    return panel;
+  };
+  mobSheet.append(ctaBanner, mobKpis, mobSummaryBar, buildPipelineCard(), buildRecentSearchCard(), mobQuickHead, mobQuick);
   mobWrap.append(mobHero, mobSheet);
 
   // --- Desktop Dashboard Layout (matches desktop-dashboard.png) ---
@@ -2830,13 +2925,11 @@ function renderDashboard() {
   const summaryBar = create('div', '', 'surface dash-summary-bar');
   summaryBar.setAttribute('role', 'region');
   summaryBar.setAttribute('aria-label', 'Summary performance metrics');
-  const activeSearchSub = activeSearchesTotal > 0
-    ? `${streamActive ? 'Live scrape running' : ''}${streamActive && dashActiveAgentRuns > 0 ? ' · ' : ''}${dashActiveAgentRuns > 0 ? `${dashActiveAgentRuns} agent run${dashActiveAgentRuns === 1 ? '' : 's'}` : ''} · ${usage.searchesToday || 0} today`
-    : `${usage.searchesToday || 0} search${(usage.searchesToday || 0) === 1 ? '' : 'es'} run today`;
+  const activeSearchSub = activeSearchesTotal > 0 ? 'Searches and investigations in progress' : 'Nothing running right now';
   summaryBar.append(
-    buildSummaryMetric('search', 'Total Active Searches', activeSearchesTotal, activeSearchSub, openActiveSearches, activeSearchesTotal > 0, 'teal'),
-    buildSummaryMetric('trendingUp', 'Converted Leads', convertedCount, `${conversionRate}% of ${leads.length} saved lead${leads.length === 1 ? '' : 's'}`, () => jumpToLeadsFilter('Interested'), false, 'emerald'),
-    buildSummaryMetric('messageCircle', 'Average Response Rate', `${responseRate}%`, `${repliedCount} repl${repliedCount === 1 ? 'y' : 'ies'} from ${contactedCount} contacted`, () => { location.hash = '#inbox'; }, false, 'blue')
+    buildSummaryMetric('search', 'Work in Progress', activeSearchesTotal, activeSearchSub, openActiveSearches, activeSearchesTotal > 0, 'teal'),
+    buildSummaryMetric('trendingUp', 'Interested Leads', convertedCount, `${conversionRate}% of ${leads.length} saved lead${leads.length === 1 ? '' : 's'}`, () => jumpToLeadsFilter('Interested'), false, 'emerald'),
+    buildSummaryMetric('search', 'Searches Used', usage.searchesToday || 0, searchesLeft, () => { location.hash = '#discover'; }, false, 'blue')
   );
 
   const kpiGrid = create('div', '', 'kpi-grid');
@@ -2854,8 +2947,8 @@ function renderDashboard() {
   };
   kpiGrid.append(
     makeKpi('users', leads.length, 'Saved Leads', 'View pipeline', ''),
-    makeKpi('mail', withEmailCount, 'Leads with Email', 'Ready to contact', ''),
-    makeKpi('mail', emailsSent, 'Emails Sent', `${contactedCount} contacted`, 'Contacted'),
+    makeKpi('mail', withEmailCount, 'Leads with Email', 'Address available', ''),
+    makeKpi('mail', contactedCount, 'Contacted Leads', 'View conversations', 'Contacted'),
     makeKpi('messageCircle', `${responseRate}%`, 'Response Rate', `${repliedCount} replies`, 'Replied')
   );
 
@@ -2865,7 +2958,7 @@ function renderDashboard() {
   actHead.style.margin = '0';
   const legend = create('div', '', 'legend');
   const legLeads = create('span'); legLeads.innerHTML = '<i style="background:#059669"></i>Leads';
-  const legEmails = create('span'); legEmails.innerHTML = '<i style="background:#6ee7b7"></i>Emails';
+  const legEmails = create('span'); legEmails.innerHTML = '<i style="background:#6ee7b7"></i>Conversations';
   legend.append(legLeads, legEmails);
   actHead.append(create('h2', 'Lead Activity'), legend);
   const activityChart = buildActivitySvg();
@@ -2902,49 +2995,16 @@ function renderDashboard() {
     item.onclick = handler;
     priorityCard.append(item);
   };
-  addActionRow(`Follow up with ${dueLeads.length} due lead${dueLeads.length === 1 ? '' : 's'}`, 'Scheduled reminders', 'Today', () => jumpToLeadsFilter('Follow-up due'));
-  addActionRow(`Review ${repliedLeads.length} warm response${repliedLeads.length === 1 ? '' : 's'}`, 'Outreach inbox', 'Inbox', () => { location.hash = '#inbox'; });
-  addActionRow(`Comb ${missingEmailLeads.length} website${missingEmailLeads.length === 1 ? '' : 's'} for emails`, 'Auto-enrichment queue', 'Run', () => { location.hash = '#leads'; enrichMissingEmails(); });
-  addActionRow('Daily quota & tier usage', `${usage.searchesToday || 0} searches used today`, tierLabel, () => { location.hash = '#profile'; });
+  if (dueLeads.length) addActionRow('Follow up with ' + dueLeads.length + ' due leads', 'Scheduled reminders', 'Today', () => jumpToLeadsFilter('Follow-up due'));
+  if (repliedLeads.length) addActionRow('Review ' + repliedLeads.length + ' responses', 'Outreach inbox', 'Inbox', () => { location.hash = '#inbox'; });
+  if (missingEmailLeads.length) addActionRow('Find email addresses for ' + missingEmailLeads.length + ' leads', 'Contact details missing', 'Review', () => jumpToLeadsFilter('Needs email'));
+  if (!dueLeads.length && !repliedLeads.length && !missingEmailLeads.length) priorityCard.append(create('p', 'You’re all caught up. Find more businesses when you’re ready.', 'small'));
+  addActionRow('Daily quota & tier usage' , `${usage.searchesToday || 0} searches used today`, tierLabel, () => { location.hash = '#profile'; });
 
   midRow.append(activityCard, priorityCard);
 
   const botRow = create('div', '', 'dash-bot');
-  const sourceCard = create('article', '', 'surface card-pad');
-  sourceCard.append(create('h2', 'Source Breakdown'));
-  const bingCount = leads.filter(l => (l.source || '').includes('bing.com')).length;
-  const shopifyCount = leads.filter(l => l.platform === 'Shopify').length;
-  const osmCount = leads.filter(l => (l.source || '').includes('openstreetmap')).length;
-  const otherCount = Math.max(0, leads.length - bingCount - shopifyCount - osmCount);
-  const segs = [
-    { label: 'Bing Maps', count: bingCount, color: '#064e3b' },
-    { label: 'Shopify Stores', count: shopifyCount, color: '#059669' },
-    { label: 'OpenStreetMap', count: osmCount, color: '#60a5fa' },
-    { label: 'CSV / Direct', count: otherCount || (leads.length === 0 ? 1 : 0), color: '#cbd5e1' }
-  ];
-  const totalForPct = Math.max(1, segs.reduce((s, x) => s + x.count, 0));
-  const donutWrap = create('div', '', 'donut-wrap');
-  const donutList = create('div', '', 'donut-list');
-  segs.forEach(s => {
-    const r = create('div', '', 'donut-row');
-    const lbl = create('span');
-    const dot = create('i'); dot.style.background = s.color;
-    lbl.append(dot, document.createTextNode(s.label));
-    r.append(lbl, create('strong', `${Math.round((s.count / totalForPct) * 100)}%`));
-    donutList.append(r);
-  });
-  if (leads.length) {
-    donutWrap.append(buildDonutSvg(segs), donutList);
-    sourceCard.append(donutWrap);
-  } else {
-    const sourceEmpty = create('div', '', 'source-empty-state');
-    sourceEmpty.append(
-      create('p', 'Lead sources appear here after you save businesses.'),
-      button('Find Businesses', () => { location.hash = '#discover'; }, 'btn-soft')
-    );
-    sourceCard.append(sourceEmpty);
-  }
-
+  const sourceCard = buildPipelineCard();
   const recentCard = create('article', '', 'surface card-pad');
   const recHead = create('div', '', 'heading');
   recHead.style.margin = '0';
@@ -2964,11 +3024,11 @@ function renderDashboard() {
       recentCard.append(item);
     }
   } else {
-    recentCard.append(empty('search', 'No saved leads yet', 'Search Bing Maps or inspect a Shopify URL to start building your pipeline.'));
+    recentCard.append(empty('search', 'No saved leads yet', 'Find businesses or inspect a website to start building your pipeline.'));
   }
   botRow.append(sourceCard, recentCard);
 
-  deskWrap.append(headerBar, summaryBar, kpiGrid, midRow, botRow);
+  deskWrap.append(headerBar, summaryBar, kpiGrid, botRow, midRow, buildRecentSearchCard());
   container.replaceChildren(mobWrap, deskWrap, renderActionQueue());
 }
 
@@ -3013,7 +3073,7 @@ function renderActionQueue() {
   }
   for (const lead of leads) {
     if (lead.replied || lead.threads?.length || ['unsubscribe', 'bounced', 'declined'].includes(lead.classification) || blocked(lead.email)) continue;
-    if (lead.email) items.push({ lead, reason: 'Public email available', label: 'Open first-touch draft', action: () => compose(lead, null, null,
+    if (lead.email) items.push({ lead, reason: 'Email address on file', label: 'Open first-touch draft', action: () => compose(lead, null, null,
       lead.aiBrief?.pitchBody ? { subject: lead.aiBrief.pitchSubject, body: lead.aiBrief.pitchBody } : null) });
     else if (lead.website) items.push({ lead, reason: 'Missing email address', label: 'Find contact', action: event => enrichItemEmail(lead, event.currentTarget) });
   }
@@ -3364,8 +3424,9 @@ function openResearchQueue(opts = {}) {
   if (opts.view) researchView = opts.view;
   if (opts.batchId !== undefined) selectedResearchBatchId = opts.batchId;
   if (opts.stageFilter !== undefined) researchProgressStageFilter = opts.stageFilter;
-  if (location.hash === '#research') renderResearchQueue();
-  else location.hash = '#research';
+  selectedAgentTab = 'scheduled';
+  if (location.hash === '#agents') renderAgentStudio();
+  else location.hash = '#agents';
 }
 
 async function openFolderResearchModal(initialFolderName = '', onStarted = null) {
@@ -3464,6 +3525,7 @@ async function openFolderResearchModal(initialFolderName = '', onStarted = null)
         makeStat(preview.excludedOrContactedCount, 'Excluded / Contacted', [
           preview.breakdown?.previouslyContacted ? `${preview.breakdown.previouslyContacted} contacted` : '',
           preview.breakdown?.suppressedOrBounced ? `${preview.breakdown.suppressedOrBounced} suppressed/bounced` : '',
+          preview.breakdown?.activeInvestigation ? String(preview.breakdown.activeInvestigation)+' already investigating' : '',
           preview.breakdown?.excludedByTerms ? `${preview.breakdown.excludedByTerms} term excluded` : ''
         ].filter(Boolean).join(' · ') || 'Skipped automatically', 'tone-skipped')
       );
@@ -3472,7 +3534,7 @@ async function openFolderResearchModal(initialFolderName = '', onStarted = null)
       const capBanner = create('div', '', 'folder-preview-capacity');
       const actionableTotal = preview.willQueueCount + preview.alreadyInResearchCount;
       const drainCopy = cap.unpausedActiveJobs > 0
-        ? `Estimated drain: ~${cap.estimatedScheduledDays} scheduled day${cap.estimatedScheduledDays === 1 ? '' : 's'} at ${cap.dailyLimit}/day limit (${cap.runsToday}/${cap.dailyLimit} used today · up to ${cap.jobsPerCronTick || 4} jobs per worker tick).`
+        ? `Estimated drain: ~${cap.estimatedScheduledDays} scheduled day${cap.estimatedScheduledDays === 1 ? '' : 's'} at ${cap.dailyLimit}/day limit (${cap.runsToday}/${cap.dailyLimit} used today · up to ${cap.jobsPerCronTick || 4} jobs per processing check).`
         : `Daily capacity: ${cap.runsToday || 0}/${cap.dailyLimit || cfg.dailyLimit} used today.`;
       capBanner.append(
         iconEl('clock', 15),
@@ -3543,49 +3605,42 @@ async function openFolderResearchModal(initialFolderName = '', onStarted = null)
   };
 
   wrap.append(introNote, controlsGrid, excludeField, previewHost, feedbackEl, footerActs);
-  show('Research this folder', wrap);
+  show('Schedule folder research', wrap);
   await loadPreview();
 }
 
-async function renderResearchQueue() {
+async function renderResearchQueue(page = $('#research-content')) {
   const endpoint = '/api/research/jobs';
-  const page = $('#research-content');
   if (!page || !currentUser) return;
   const ownerId = currentUser.id;
   clearInterval(researchPollTimer);
   let snapshot = '';
   let searchValue = '';
+  let submitting=false;
 
   const heading = create('header', '', 'research-header');
-  const title = create('h1', 'Research Queue');
+  const title = create('h2', 'Scheduled research');
   title.id = 'research-title';
   const intro = create('div', '', 'research-intro');
-  intro.append(title, create('p', 'Queue entire Saved Leads folders, monitor worker capacity, resolve items needing attention, and approve Gmail drafts.', 'small'));
+  intro.append(title, create('p', 'Schedule research for saved folders, track existing jobs, and review prepared drafts. Full investigations are available in Studio.', 'small'));
   const actions = create('div', '', 'actions');
   heading.append(intro, actions);
 
   const content = create('div', '', 'research-workspace');
-  const feedback = loadingSkeleton('Loading research queue');
+  const feedback = loadingSkeleton('Loading scheduled research');
   page.replaceChildren(heading, feedback, content);
 
   actions.append(
-    btnWithIcon('folder', 'Research this folder', () => openFolderResearchModal('', async (batch) => {
-      if (batch?.id) {
-        selectedResearchBatchId = batch.id;
-        researchView = 'batches';
-      }
-      await load();
-    })),
-    button('New Matches', openRecurringDiscovery, true),
-    btnWithIcon('settings', 'Research Settings', () => {
+    button('Recurring matches', openRecurringDiscovery, true),
+    btnWithIcon('settings', 'Research settings', () => {
       settingsTab = 'research';
       location.hash = '#settings';
       renderSettings();
-    }, 'btn-soft'),
-    button('Refresh', event => load(event.currentTarget), true)
+    }, 'btn-soft')
   );
 
   async function update(input, trigger, successMsg = '') {
+    if(submitting)return null;submitting=true;
     if (trigger) trigger.disabled = true;
     try {
       const res = await api(endpoint, input);
@@ -3599,22 +3654,23 @@ async function renderResearchQueue() {
     } catch (error) {
       feedback.textContent = error.message;
       feedback.hidden = false;
-      feedback.setAttribute('aria-label', 'Research queue action failed');
+      feedback.setAttribute('aria-label', 'Scheduled research action failed');
       report(error.message, true);
       return null;
     } finally {
+      submitting=false;
       if (trigger) trigger.disabled = false;
     }
   }
 
   function canPoll() {
-    return content.isConnected && currentUser?.id === ownerId && location.hash === '#research' &&
-      !document.hidden && !dialog.open && !content.contains(document.activeElement) && !content.querySelector(':disabled');
+    return content.isConnected && currentUser?.id === ownerId && location.hash === '#agents' && selectedAgentTab === 'scheduled' &&
+      !document.hidden && !dialog.open && !content.contains(document.activeElement) && !submitting;
   }
 
   async function render(poll = false) {
     const payload = await api(endpoint);
-    if (!content.isConnected || currentUser?.id !== ownerId) return;
+    if (!content.isConnected || currentUser?.id !== ownerId || selectedAgentTab!=='scheduled') return;
     const jobs = Array.isArray(payload.jobs) ? payload.jobs : [];
     const batches = Array.isArray(payload.batches) ? payload.batches : [];
     const config = { ...defaultResearchConfig, ...(payload.config || {}) };
@@ -3666,7 +3722,7 @@ async function renderResearchQueue() {
     for (const [key, val, label, sub, icon, tone, onClick] of [
       ['active', inQueueCount, 'In queue', capacity.pausedActiveJobs ? `${capacity.pausedActiveJobs} paused` : 'Waiting or collecting sources', 'clock', 'active', () => { researchView = 'progress'; researchProgressStageFilter = 'active'; render(); }],
       ['complete', researchCompleteCount, 'Research complete', `${readyCount} unsent · ${sentCount} sent`, 'checkCircle', 'ready', () => { researchView = 'progress'; researchProgressStageFilter = 'complete'; render(); }],
-      ['ready', readyCount, 'Drafts to review', 'Awaiting Gmail approval', 'mail', 'ready', () => { researchView = 'drafts'; render(); }],
+      ['ready', readyCount, 'Drafts to review', 'Awaiting your review', 'mail', 'ready', () => { researchView = 'drafts'; render(); }],
       ['attention', attentionCount, 'Needs attention', 'Contact, angle, or retry needed', 'alertCircle', 'review', () => { researchView = 'attention'; render(); }],
       ['sent', sentCount, 'Emails sent', 'Confirmed Gmail threads', 'send', 'sent', () => { researchView = 'sent'; render(); }]
     ]) {
@@ -3686,7 +3742,7 @@ async function renderResearchQueue() {
     const usedPct = Math.min(100, Math.round(((capacity.runsToday || 0) / Math.max(1, capacity.dailyLimit || 20)) * 100));
     const capTitleRow = create('div', '', 'research-capacity-head');
     capTitleRow.append(
-      create('strong', `Today's Capacity: ${capacity.runsToday} of ${capacity.dailyLimit} businesses researched`),
+      create('strong', `Today's research: ${capacity.runsToday} of ${capacity.dailyLimit} businesses researched`),
       create('span', config.paused ? 'Paused' : `${capacity.remainingToday} left today`, config.paused ? 'pill wait' : (capacity.remainingToday === 0 ? 'pill warn' : 'pill'))
     );
     const meterTrack = create('div', '', 'research-meter-track');
@@ -3695,7 +3751,7 @@ async function renderResearchQueue() {
     meterTrack.append(meterFill);
 
     const drainSummary = capacity.unpausedActiveJobs > 0
-      ? `Drain estimate: ~${capacity.estimatedScheduledDays} scheduled day${capacity.estimatedScheduledDays === 1 ? '' : 's'} for ${capacity.unpausedActiveJobs} queued business${capacity.unpausedActiveJobs === 1 ? '' : 'es'} (~${capacity.estimatedWorkerTicks} worker tick${capacity.estimatedWorkerTicks === 1 ? '' : 's'} at up to ${capacity.jobsPerCronTick || 4} jobs/invocation${capacity.deepActiveJobs ? ` · ${capacity.deepActiveJobs} Deep multi-run` : ''}).`
+      ? `Drain estimate: ~${capacity.estimatedScheduledDays} scheduled day${capacity.estimatedScheduledDays === 1 ? '' : 's'} for ${capacity.unpausedActiveJobs} queued business${capacity.unpausedActiveJobs === 1 ? '' : 'es'} (~${capacity.estimatedWorkerTicks} processing check${capacity.estimatedWorkerTicks === 1 ? '' : 's'} at up to ${capacity.jobsPerCronTick || 4} businesses per check${capacity.deepActiveJobs ? ` · ${capacity.deepActiveJobs} Deep multi-run` : ''}).`
       : 'No active backlog waiting to drain.';
     capLeft.append(
       capTitleRow,
@@ -3705,10 +3761,10 @@ async function renderResearchQueue() {
 
     const capRight = create('div', '', 'actions research-capacity-actions');
     capRight.append(
-      button(config.paused ? 'Resume Worker' : 'Pause Worker', ev =>
-        update({ action: 'save_config', paused: !config.paused }, ev.currentTarget, config.paused ? 'Research worker resumed.' : 'Research worker paused.'),
+      button(config.paused ? 'Resume research' : 'Pause research', ev =>
+        update({ action: 'save_config', paused: !config.paused }, ev.currentTarget, config.paused ? 'Scheduled research resumed.' : 'Scheduled research paused.'),
         config.paused ? '' : 'btn-soft'),
-      button('Limits & Pacing', () => {
+      button('Schedule & limits', () => {
         settingsTab = 'research';
         location.hash = '#settings';
         renderSettings();
@@ -3718,7 +3774,7 @@ async function renderResearchQueue() {
 
     // 3. Sidebar ("Add to queue" with BOTH Research this folder + Queue a single business + Schedule & Pacing summary)
     const addQueuePanel = create('div', '', 'surface research-settings stack');
-    addQueuePanel.append(create('h2', 'Add to queue'));
+    addQueuePanel.append(create('h2', 'Schedule a folder'));
 
     // 3a. Research this folder under Add to queue!
     const folderIntakeBox = create('div', '', 'research-intake-block stack');
@@ -3732,7 +3788,7 @@ async function renderResearchQueue() {
         ...folderSummaries.map(f => [f.name, `${f.name} (${f.count})`]),
         ...(folderSummaries.length > 1 ? [['__all__', `All Saved Leads (${leads.length})`]] : [])
       ]), folderSummaries[0].name);
-      const previewFolderBtn = btnWithIcon('folder', 'Research this folder', () => {
+      const previewFolderBtn = btnWithIcon('folder', 'Schedule folder research', () => {
         openFolderResearchModal(fSelect.lastChild.value, async (batch) => {
           if (batch?.id) {
             selectedResearchBatchId = batch.id;
@@ -3750,36 +3806,7 @@ async function renderResearchQueue() {
     }
     addQueuePanel.append(folderIntakeBox);
 
-    // 3b. Queue an individual saved business
-    const singleForm = create('form', '', 'research-intake-block stack');
-    singleForm.append(create('strong', 'Queue a single business'));
-    const eligible = leads.filter(lead => !lead.threads?.length && !['unsubscribe', 'declined', 'bounced'].includes(lead.classification));
-    if (eligible.length) {
-      const saved = selectField('Saved business', 'research-lead', {
-        '': 'Choose a business…',
-        ...Object.fromEntries(eligible.map(lead => [lead.id, [lead.name, lead.city].filter(Boolean).join(' · ')]))
-      });
-      saved.lastChild.required = true;
-      const singleMode = selectField('Research depth', 'mode', {
-        standard: 'Standard Research',
-        deep: 'Deep Research (Multi-run)'
-      }, config.defaultMode || 'standard');
-      const submitSingle = create('button', 'Queue business');
-      submitSingle.className = 'btn-soft';
-      singleForm.append(saved, singleMode, submitSingle);
-      singleForm.onsubmit = event => {
-        event.preventDefault();
-        if (saved.lastChild.value) {
-          update({ action: 'enqueue', leadId: saved.lastChild.value, mode: singleMode.lastChild.value }, submitSingle, 'Business added to Research Queue.');
-        }
-      };
-    } else {
-      singleForm.append(
-        create('p', 'Save a business or queue one from New Matches.', 'small'),
-        button('Open New Matches', openRecurringDiscovery, true)
-      );
-    }
-    addQueuePanel.append(singleForm);
+    addQueuePanel.append(create('p','To investigate one business immediately, use the Studio tab. Existing individual scheduled jobs remain visible here.','small'));
 
     // 4. Main Multi-View Feed
     const feed = create('section', '', 'surface research-feed');
@@ -3830,10 +3857,10 @@ async function renderResearchQueue() {
         batches: 'Folder batches',
         progress: 'Business progress',
         drafts: 'Drafts to review (Gmail approval)',
-        attention: 'Needs attention — Triage & Resolve',
+        attention: 'Needs attention',
         sent: 'Sent mail'
       };
-      toolbarLeft.append(create('h2', viewHeadings[researchView] || 'Research Queue'));
+      toolbarLeft.append(create('h2', viewHeadings[researchView] || 'Scheduled research'));
     }
 
     const search = create('input');
@@ -3860,12 +3887,12 @@ async function renderResearchQueue() {
         return `Tomorrow at ${config.runTime} (${config.timeZone}) — daily limit reached`;
       }
       return capacity.windowOpenNow
-        ? 'Next 5-min worker tick'
+        ? 'Next 5-min processing check'
         : `Scheduled ${config.runTime} (${config.timeZone})`;
     }
 
     function findOrPrepareLeadForJob(job, email) {
-      if (email) upsertLeadIntoFolder({ ...job.business, email }, job.batches?.[0]?.folderName || 'Research Queue');
+      if (email) upsertLeadIntoFolder({ ...job.business, email }, job.batches?.[0]?.folderName || 'Scheduled research');
       const lead = duplicate(job.business);
       if (lead && email && !lead.email) lead.email = email;
       return lead;
@@ -3992,8 +4019,8 @@ async function renderResearchQueue() {
       );
 
       if (!filtered.length) {
-        list.replaceChildren(empty('search', scopedJobs.length ? 'No matching businesses' : 'Your research queue is empty',
-          scopedJobs.length ? 'Try another filter or search query.' : 'Click "Research this folder" or queue a saved business to begin.'));
+        list.replaceChildren(empty('search', scopedJobs.length ? 'No matching businesses' : 'No scheduled research yet',
+          scopedJobs.length ? 'Try another filter or search query.' : 'Select a saved folder to schedule research.'));
         return;
       }
 
@@ -4166,7 +4193,7 @@ async function renderResearchQueue() {
         list.replaceChildren(empty('mail', 'No drafts waiting for review',
           inQueueCount > 0
             ? `${inQueueCount} business${inQueueCount === 1 ? ' is' : 'es are'} currently in the queue. Completed drafts appear here for Gmail approval.`
-            : 'Queue a Saved Leads folder or individual business to generate evidence-backed outreach drafts.'));
+            : 'Schedule a Saved Leads folder to prepare evidence-backed drafts.'));
         return;
       }
 
@@ -4187,7 +4214,7 @@ async function renderResearchQueue() {
         const contactBox = create('div', '', 'draft-review-section');
         const cHead = create('div', '', 'actions');
         cHead.append(create('strong', '1. Verified Contact'));
-        if (dossier.contact?.mxValid) cHead.append(create('span', 'MX Valid', 'verify-pill verified'));
+        if (dossier.contact?.mxValid) cHead.append(create('span', 'Mail domain valid', 'verify-pill verified'));
         if (dossier.contact?.url && dossier.contact.url.startsWith('http')) {
           const srcLink = website(dossier.contact.url, 'Contact source ↗');
           if (srcLink) cHead.append(srcLink);
@@ -4693,7 +4720,7 @@ async function renderResearchQueue() {
     }
     catch (error) {
       feedback.hidden = false;
-      feedback.setAttribute('aria-label', 'Research queue failed to load');
+      feedback.setAttribute('aria-label', 'Scheduled research failed to load');
       feedback.replaceChildren(
         create('span', `Could not load research jobs: ${error.message || 'Request failed.'}`),
         button('Retry', event => load(event.currentTarget), 'btn-soft')
@@ -4717,7 +4744,7 @@ async function renderAgentStudio() {
   const title = create('h1', 'Agent Studio');
   title.id = 'agents-title';
   const headingCopy = create('div', '', 'stack');
-  headingCopy.append(title, create('p', 'Run business investigations, follow their progress, and review findings and email drafts.', 'small'));
+  headingCopy.append(title, create('p', 'Investigate individual businesses or saved folders, schedule research, and review evidence and outreach drafts in one workspace.', 'small'));
   const headerControls = create('div', '', 'agent-header-controls');
   const tabBar = create('div', '', 'agent-tab-bar');
   tabBar.setAttribute('role', 'tablist');
@@ -4727,12 +4754,14 @@ async function renderAgentStudio() {
   const tabDefs = isAdminViewer
     ? [
         ['studio', 'Studio'],
+        ['scheduled', 'Scheduled research'],
         ['metrics', 'Metrics'],
         ['diagnostics', 'Diagnostics'],
         ['simulation', 'Simulation']
       ]
     : [
         ['studio', 'Studio'],
+        ['scheduled', 'Scheduled research'],
         ['metrics', 'Metrics']
       ];
   if (!isAdminViewer && (selectedAgentTab === 'diagnostics' || selectedAgentTab === 'simulation')) {
@@ -4751,6 +4780,7 @@ async function renderAgentStudio() {
   }
   const refreshTabBtn = btnWithIcon('refresh', 'Refresh', () => {
     if (selectedAgentTab === 'studio') load();
+    else if (selectedAgentTab === 'scheduled') renderResearchQueue(scheduledPanel);
     else if (selectedAgentTab === 'simulation') loadSimulationScenarios(true);
     else loadMetrics(true);
   }, 'secondary');
@@ -4771,7 +4801,7 @@ async function renderAgentStudio() {
   const launchTitleCopy = create('div', '', 'stack-xs');
   launchTitleCopy.append(
     create('h2', 'Start an investigation'),
-    create('p', 'Investigate a single business or queue a full saved leads folder in bulk.', 'small')
+    create('p', 'Start a full investigation now. Use Scheduled research for a folder that should run at your configured time.', 'small')
   );
   const launchModeBar = create('div', '', 'agent-launch-mode');
   launchModeBar.setAttribute('role', 'tablist');
@@ -4779,7 +4809,7 @@ async function renderAgentStudio() {
   const singleModeBtn = create('button', 'Single business', 'is-active');
   singleModeBtn.type = 'button';
   singleModeBtn.setAttribute('role', 'tab');
-  const bulkModeBtn = create('button', 'Saved folder (bulk)');
+  const bulkModeBtn = create('button', 'Saved folder (full investigation)');
   bulkModeBtn.type = 'button';
   bulkModeBtn.setAttribute('role', 'tab');
   launchModeBar.append(singleModeBtn, bulkModeBtn);
@@ -4827,7 +4857,7 @@ async function renderAgentStudio() {
     const selected = leads.find(lead => lead.id === leadSelect.lastChild.value);
     if (selected) {
       nameField.lastChild.value = selected.name || '';
-      urlField.lastChild.value = selected.website || '';
+      urlField.lastChild.value = selectAuditWebsite(selected);
       cityField.lastChild.value = selected.city || '';
       industryField.lastChild.value = selected.industry || '';
     }
@@ -4850,13 +4880,31 @@ async function renderAgentStudio() {
   const bulkFolderOpts = {};
   for (const f of bulkFolders) bulkFolderOpts[f.name] = `${f.name} (${f.total} leads · ${f.withWebsite} with website)`;
   if (!bulkFolders.length) bulkFolderOpts[''] = 'No saved folders yet — discover leads first';
-  const bulkFolderSelect = selectField('Choose saved folder', 'bulkFolder', bulkFolderOpts);
+  const bulkFolderSelect = selectField('Choose saved folder', 'bulkFolder', bulkFolderOpts, bulkFolders[0]?.name || '');
   const bulkCap = Math.max(1, Math.min(100, Number(settings.agentConfig?.bulkInvestigationLimit) || 100));
   const bulkSizes = [...new Set([5, 10, 20, 50, bulkCap].filter(size => size <= bulkCap))].sort((a, b) => a - b);
   const bulkLimitOptions = Object.fromEntries(bulkSizes.map(size => [String(size), `${size} business${size === 1 ? '' : 'es'}`]));
   const bulkLimitSelect = selectField(`Businesses to queue (cap ${bulkCap})`, 'bulkLimit', bulkLimitOptions, String(bulkCap));
   const bulkGrid = create('div', '', 'grid-2');
-  bulkGrid.append(bulkFolderSelect, bulkLimitSelect);
+  const bulkConcurrency = selectField('Maximum active investigations', 'maxConcurrentRuns', {'1':'1 at a time','2':'2 at a time (recommended)','3':'3 at a time'}, String(settings.agentConfig?.maxConcurrentRuns || 2));
+  const concurrencyHint = create('small', 'Applies to all Agent Studio investigations. Waiting businesses start as slots free up; already-running work finishes safely.');
+  let savingConcurrency = false;
+  bulkConcurrency.lastChild.onchange = async () => {
+    const previous = Number(settings.agentConfig?.maxConcurrentRuns) || 2;
+    savingConcurrency = true;
+    bulkConcurrency.lastChild.disabled = true;
+    refreshBulkStats();
+    try {
+      const res = await api('/api/agents/runs', {action:'set_concurrency', maxConcurrentRuns:Number(bulkConcurrency.lastChild.value)});
+      settings.agentConfig = {...defaultAgentConfig, ...(settings.agentConfig || {}), maxConcurrentRuns:res.maxConcurrentRuns};
+      if (currentUser?.id) localStorage.setItem(userSettingsKey(currentUser.id), JSON.stringify(settings));
+      report('Investigation limit saved: '+res.maxConcurrentRuns+' active at a time.');
+    } catch (error) {
+      bulkConcurrency.lastChild.value=String(previous);
+      report(error.message || 'Could not save investigation limit.', true);
+    } finally { savingConcurrency=false; bulkConcurrency.lastChild.disabled=false; refreshBulkStats(); }
+  };
+  bulkGrid.append(bulkFolderSelect, bulkLimitSelect, bulkConcurrency);
   const bulkIncludeLabel = document.createElement('label');
   bulkIncludeLabel.className = 'agent-autosend-row';
   const bulkIncludeDone = document.createElement('input');
@@ -4886,6 +4934,8 @@ async function renderAgentStudio() {
       const parts = [`Queued ${res.started} investigation${res.started === 1 ? '' : 's'} from "${res.folder}"`];
       if (res.deferred) parts.push(`${res.deferred} deferred by today's ${settings.agentConfig?.dailyRunLimit || 10}-business cap`);
       if (res.skippedDuplicate) parts.push(`${res.skippedDuplicate} already queued/done`);
+      if(res.skippedScheduled)parts.push(String(res.skippedScheduled)+' already in scheduled research');
+      if(res.skippedSuppressed)parts.push(String(res.skippedSuppressed)+' excluded');
       if (res.skippedNoWebsite) parts.push(`${res.skippedNoWebsite} missing website`);
       if (res.skippedLimit) parts.push(`${res.skippedLimit} beyond the ${bulkCap}-business bulk cap; run another batch later`);
       if (res.started) parts.push(agentWorkerWakeNotice(res.workerWake));
@@ -4935,7 +4985,7 @@ async function renderAgentStudio() {
       create('span', `${noWeb} no website`, 'stat-chip'),
       create('span', `Queue ${willQueue}${beyondBatch ? ` · ${beyondBatch} beyond this batch cap` : ''} · remaining daily capacity defers to the next day`)
     );
-    bulkStartBtn.disabled = eligible === 0;
+    bulkStartBtn.disabled = eligible === 0 || savingConcurrency;
   }
   const bulkFilterRow = create('div', '', 'agent-bulk-filter-row');
   const bulkFilterSummary = create('small', 'Filter queued, running, and completed jobs below:');
@@ -4958,7 +5008,7 @@ async function renderAgentStudio() {
   bulkFolderSelect.lastChild.onchange = refreshBulkStats;
   bulkLimitSelect.lastChild.onchange = refreshBulkStats;
   bulkIncludeDone.onchange = refreshBulkStats;
-  bulkWrap.append(bulkGrid, bulkIncludeLabel, bulkStatsBar, bulkStartBtn, bulkFilterRow);
+  bulkWrap.append(bulkGrid, concurrencyHint, bulkIncludeLabel, bulkStatsBar, bulkStartBtn, bulkFilterRow);
 
   const syncLaunchMode = () => {
     const isBulk = launchMode === 'bulk';
@@ -5136,7 +5186,7 @@ async function renderAgentStudio() {
 
   function syncStudioViewMode() {
     const showDetail = studioViewMode === 'detail' && Boolean(selectedAgentRunId);
-    studioTopKpis.hidden = selectedAgentTab === 'studio' && showDetail;
+    studioTopKpis.hidden = selectedAgentTab==='scheduled' || (selectedAgentTab === 'studio' && showDetail);
     launchCard.hidden = showDetail;
     searchCard.hidden = showDetail;
     studioFunnelStrip.hidden = showDetail;
@@ -5176,7 +5226,9 @@ async function renderAgentStudio() {
   const simulationResultsWrap = create('div', '', 'agent-panel-stack');
   simulationPanel.append(simulationControlsCard, simulationStatus, simulationResultsWrap);
 
-  shell.append(header, studioTopKpis, studioPanel, metricsPanel, diagnosticsPanel, simulationPanel);
+  const scheduledPanel=create('section','','agent-panel-stack scheduled-research-panel');
+  scheduledPanel.id='research-content'; scheduledPanel.setAttribute('role','tabpanel');scheduledPanel.setAttribute('aria-label','Scheduled research');
+  shell.append(header, studioTopKpis, studioPanel, scheduledPanel, metricsPanel, diagnosticsPanel, simulationPanel);
   page.replaceChildren(shell);
 
   function fmtDate(value) {
@@ -5206,15 +5258,18 @@ async function renderAgentStudio() {
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
     }
     studioPanel.hidden = selectedAgentTab !== 'studio';
+    scheduledPanel.hidden=selectedAgentTab!=='scheduled';
+    if(selectedAgentTab!=='scheduled')clearInterval(researchPollTimer);
     metricsPanel.hidden = selectedAgentTab !== 'metrics';
     diagnosticsPanel.hidden = selectedAgentTab !== 'diagnostics';
     simulationPanel.hidden = selectedAgentTab !== 'simulation';
-    studioTopKpis.hidden = selectedAgentTab === 'studio' && studioViewMode === 'detail' && Boolean(selectedAgentRunId);
+    studioTopKpis.hidden = selectedAgentTab==='scheduled' || (selectedAgentTab === 'studio' && studioViewMode === 'detail' && Boolean(selectedAgentRunId));
   }
 
   function switchTab(id) {
     selectedAgentTab = id;
     syncTabVisibility();
+    if(id==='scheduled'){renderResearchQueue(scheduledPanel);return;}
     if (id === 'metrics' || id === 'diagnostics') {
       if (latestMetrics) {
         if (id === 'metrics') renderMetricsPanel(latestMetrics);
@@ -5295,9 +5350,9 @@ async function renderAgentStudio() {
         tone: ''
       },
       {
-        label: 'Outreach success rate',
+        label: 'Investigation success rate',
         value: fmtPct(s.successRate),
-        sub: `${s.completedRuns || 0} completed · ${s.failedRuns || 0} failed`,
+        sub: `${s.completedRuns || 0} completed · ${s.partialRuns || 0} partial · ${s.failedRuns || 0} failed`,
         icon: 'trendingUp',
         tone: 'slate'
       },
@@ -5625,7 +5680,7 @@ async function renderAgentStudio() {
     const s = data?.summary || {};
     const kpiGrid = create('section', '', 'surface agent-kpi-strip');
     kpiGrid.append(
-      makeKpiCell('Success rate', fmtPct(s.successRate), `${s.completedRuns || 0} completed · ${s.failedRuns || 0} failed`),
+      makeKpiCell('Success rate', fmtPct(s.successRate), `${s.completedRuns || 0} completed · ${s.partialRuns || 0} partial · ${s.failedRuns || 0} failed`),
       makeKpiCell('Reply count', String(s.replyCount || 0), `${s.sentCount || 0} sent · ${fmtPct(s.replyRate)} reply rate`),
       makeKpiCell('Average duration', fmtDuration(s.avgDurationMs), `Median ${fmtDuration(s.medianDurationMs)} · Slowest ${fmtDuration(s.maxDurationMs)}`),
       makeKpiCell('Active runs', String(s.activeRuns || 0), `${s.totalRuns || 0} total runs · ${s.totalRetries || 0} retries`),
@@ -6002,7 +6057,10 @@ async function renderAgentStudio() {
     if (!studioWorkerStrip.isConnected) return;
     studioWorkerStrip.replaceChildren();
     const isWebWorker = agentBgWorkerState.mode === 'web-worker' && agentBgWorkerState.running;
-    const activeCount = cachedRuns.filter(r => r && (r.status === 'queued' || r.status === 'running')).length;
+    const runningCount = cachedRuns.filter(r => r?.status === 'running').length;
+    const queuedCount = cachedRuns.filter(r => r?.status === 'queued').length;
+    const activeCount = runningCount + queuedCount;
+    const activeLabel = [runningCount ? runningCount + ' running' : '', queuedCount ? queuedCount + ' queued' : ''].filter(Boolean).join(' · ');
     const cooldownMs = Date.parse(latestServerWorkerStatus?.cooldownUntil || '') || 0;
     const inCooldown = cooldownMs > Date.now();
     const stripState = inCooldown || agentBgWorkerState.failures > 0
@@ -6016,15 +6074,15 @@ async function renderAgentStudio() {
     const primaryLabel = isAdminViewer
       ? (isWebWorker
           ? (activeCount > 0
-              ? `Background Web Worker active · ${activeCount} running`
+              ? `Background Web Worker active · ${activeLabel}`
               : 'Background Web Worker monitoring queue')
           : (activeCount > 0
-              ? `Standard polling active · ${activeCount} running`
+              ? `Standard polling active · ${activeLabel}`
               : 'Queue idle · Monitoring for new runs'))
       : (inCooldown || agentBgWorkerState.failures > 0
           ? 'Updates paused briefly'
           : (activeCount > 0
-              ? `${activeCount} investigation${activeCount === 1 ? '' : 's'} running`
+              ? activeLabel+' investigation'+(activeCount===1?'':'s')
               : 'Ready for new investigations'));
     const details = [];
     if (isAdminViewer) {
@@ -6079,7 +6137,7 @@ async function renderAgentStudio() {
     simulationControlsCard.replaceChildren();
     simulationControlsCard.append(
       create('h2', 'Automated pipeline test simulation'),
-      create('p', 'Verify discovered businesses transition cleanly from Research Queue inspection through all 7 agents, QA gates, and dry-run email dispatch. Runs strictly in memory — zero API credits used, zero emails sent, and no saved data modified.', 'small')
+      create('p', 'Verify discovered businesses transition cleanly from initial business research through all 7 agents, QA gates, and dry-run email dispatch. Runs strictly in memory — zero API credits used, zero emails sent, and no saved data modified.', 'small')
     );
     const leadOpts = { '': 'Synthetic sample (Northstar Dental Studio)' };
     for (const lead of leads.slice(0, 100)) {
@@ -6372,6 +6430,7 @@ async function renderAgentStudio() {
 
   renderSimulationControls();
   syncTabVisibility();
+  if(selectedAgentTab==='scheduled')void renderResearchQueue(scheduledPanel);
 
   function summarizeTaskOutput(task) {
     const out = task?.output;
@@ -6463,7 +6522,7 @@ async function renderAgentStudio() {
         const titleLine = create('div', '', 'agent-history-title-line');
         titleLine.append(
           create('span', run.business?.name || 'Business investigation', 'agent-history-name'),
-          create('span', run.status, `pill agent-status-${run.status}`)
+          create('span', run.status === 'complete' && run.progress?.partial ? 'Complete with limitations' : run.status, `pill agent-status-${run.status}`)
         );
         if (run.draftStatus === 'sent') {
           const sentBadge = create('span', '', 'agent-email-badge sent');
@@ -6561,6 +6620,7 @@ async function renderAgentStudio() {
       if (!detailCard.isConnected || currentUser?.id !== ownerId) return;
       lastRunFetchAt.set(runId, Date.now());
       const { run, tasks = [], activity = [], messages = [], audit = null, evidence = [], dossier, opportunities = [], draft } = info;
+      const partialAudit = tasks.find(task => task.task_key==='website_audit' && task.output?.partial)?.output;
       const completedSteps = tasks.filter(task => task.status === 'complete').length;
       const totalSteps = tasks.length || 7;
       const pct = totalSteps ? Math.round((completedSteps / totalSteps) * 100) : 0;
@@ -6689,7 +6749,7 @@ async function renderAgentStudio() {
         }
       }, 'agent-export-btn', 14);
       exportCsvBtn.type = 'button';
-      const statusBadge = create('span', run.status, `pill agent-status-${run.status}`);
+      const statusBadge = create('span', run.status === 'complete' && run.progress?.partial ? 'Complete with limitations' : run.status, `pill agent-status-${run.status}`);
       navRight.append(exportCsvBtn, statusBadge);
       topNav.append(backBtn, navRight);
 
@@ -6793,7 +6853,7 @@ async function renderAgentStudio() {
               : failedTask
                 ? `Stopped at step ${tasks.indexOf(failedTask) + 1}: ${focusLabel}`
                 : run.status === 'complete'
-                  ? `All ${totalSteps} investigation steps completed`
+                  ? (partialAudit ? 'Investigation finished with limitations' : `All ${totalSteps} investigation steps completed`)
                   : run.status === 'queued' && focusTask
                     ? `Queued — next up: ${focusLabel}`
                     : focusTask
@@ -6812,7 +6872,7 @@ async function renderAgentStudio() {
               : failedTask
                 ? (formatTaskError(failedTask.last_error) || 'Click the failed step to inspect error details and retry.')
                 : run.status === 'complete'
-                  ? 'Click any stage below to review collected findings, sources, and step logs.'
+                  ? (partialAudit ? partialAudit.summary+' Collected evidence is ready for review; no audited findings or sendable draft.' : 'Click any stage below to review collected findings, sources, and step logs.')
                   : 'Click any stage below to inspect what it does and check live progress.';
       liveCopy.append(
         create('strong', liveTitleText, 'agent-live-title'),
@@ -6860,8 +6920,8 @@ async function renderAgentStudio() {
         // Interactive rail segment
         const railBtn = create('button', '', `agent-stage-seg is-${task.status}${isExpanded ? ' is-selected' : ''}`);
         railBtn.type = 'button';
-        railBtn.title = `${idx + 1}. ${label} — ${formatStepState(task.status)}`;
-        railBtn.setAttribute('aria-label', `Inspect step ${idx + 1}: ${label} (${formatStepState(task.status)})`);
+        railBtn.title = `${idx + 1}. ${label} — ${(task.output?.partial ? 'Unavailable' : formatStepState(task.status))}`;
+        railBtn.setAttribute('aria-label', `Inspect step ${idx + 1}: ${label} (${(task.output?.partial ? 'Unavailable' : formatStepState(task.status))})`);
         if (task.status === 'running') railBtn.setAttribute('aria-current', 'step');
         const railBar = create('span', '', 'agent-stage-bar');
         railBar.append(create('span', '', 'agent-stage-bar-fill'));
@@ -6913,7 +6973,7 @@ async function renderAgentStudio() {
         titleCol.append(subEl);
 
         const stateCol = create('span', '', 'agent-task-state-col');
-        stateCol.append(create('span', formatStepState(task.status), 'agent-task-state'));
+        stateCol.append(create('span', (task.output?.partial ? 'Unavailable' : formatStepState(task.status)), 'agent-task-state'));
         const attempts = Number(task.attempts) || 0;
         const maxAttempts = Number(task.max_attempts) || 3;
         if (attempts > 1 || task.status === 'retrying' || task.status === 'failed') {
@@ -7110,6 +7170,7 @@ async function renderAgentStudio() {
         const latestCrawlMsg = crawlProgressEvents[crawlProgressEvents.length - 1]?.message || '';
 
         const stageStateFromTask = (task, doneCondition = false) => {
+          if (task?.output?.partial) return 'unavailable';
           if (doneCondition) return 'complete';
           if (!task) return 'pending';
           if (task.status === 'complete') return 'complete';
@@ -7227,6 +7288,7 @@ async function renderAgentStudio() {
         ];
 
         const stageStatusLabel = st => {
+          if (st.state === 'unavailable') return 'Unavailable';
           if (st.state === 'complete') return 'Complete';
           if (st.state === 'running') return `${st.activeVerb || 'Running'}…`;
           if (st.state === 'retrying') return 'Retrying';
@@ -7300,6 +7362,14 @@ async function renderAgentStudio() {
       const hasFailedTask = tasks.some(task => task.status === 'failed' || task.status === 'cancelled' || task.status === 'skipped');
       let performSendEmail = null;
       const isDraftSent = draftRow?.status === 'sent';
+      if (run.status==='failed' && tasks.some(t=>t.task_key==='website_audit' && t.status==='failed' && /Could not reach the business website/i.test(t.last_error||'')) &&
+          tasks.some(t=>t.task_key==='business_research' && t.status==='complete') && tasks.some(t=>t.task_key==='competitor_intelligence' && t.status==='complete')) {
+        acts.append(button('Finish with limitations',async ev=>{
+          const btn=ev.currentTarget;btn.disabled=true;
+          try {await api('/api/agents/runs/'+encodeURIComponent(run.id),{action:'finish_partial'});report('Queued existing evidence for partial completion without retrying the website.');await load();}
+          catch(error){report(error.message,true);}finally{btn.disabled=false;}
+        },'btn-soft'));
+      }
       if (run.status !== 'complete' && run.status !== 'cancelled') {
         const continueLabel = run.status === 'paused' ? 'Resume' : (completedSteps > 0 ? 'Continue' : 'Start / Continue');
         const continueBtn = btnWithIcon('play', continueLabel, async ev => {
@@ -7313,7 +7383,9 @@ async function renderAgentStudio() {
                 ? 'Investigation marked complete.'
                 : res.outcome === 'deferred_daily_cap'
                   ? `Daily run cap (${res.dailyRunLimit}) reached — queued to resume automatically.`
-                  : res.outcome === 'retrying'
+                  : res.outcome === 'deferred_concurrency'
+                    ? `Investigation queued: ${res.concurrencyLimit} active slots are occupied.`
+                    : res.outcome === 'retrying'
                     ? `${res.task?.task_key || 'Step'} failed and is scheduled to retry.`
                     : res.outcome === 'queued'
                       ? 'Investigation resumed and queued to continue from where it stopped.'
@@ -7364,7 +7436,9 @@ async function renderAgentStudio() {
                 ? `${res.task?.task_key || 'Step'} completed on retry.`
                 : res.outcome === 'complete'
                   ? 'Investigation marked complete.'
-                  : res.outcome === 'retrying'
+                  : res.outcome === 'deferred_concurrency'
+                    ? `Investigation queued: ${res.concurrencyLimit} active slots are occupied.`
+                    : res.outcome === 'retrying'
                     ? `${res.task?.task_key || 'Step'} failed again and is scheduled to retry.`
                     : res.outcome === 'queued'
                       ? 'Failed step reset and queued for retry.'
@@ -7424,6 +7498,7 @@ async function renderAgentStudio() {
       if (dossier) {
         const summary = create('section', '', 'agent-result-section stack');
         summary.append(create('h3', 'Business intelligence dossier'), create('p', dossier.research?.summary || 'Research completed.'));
+        if (dossier.audit?.websiteAuditStatus==='unavailable') summary.append(create('p', 'Website audit unavailable. No website health score was calculated; review collected evidence.', 'small'));
         if (dossier.audit?.auditReport?.overallScore !== undefined) summary.append(create('p', `Website health ${dossier.audit.auditReport.overallScore}/100 · ${dossier.audit.auditReport.findings?.length || 0} findings`, 'small'));
         if (dossier.marketing?.gaps?.length) summary.append(create('p', `Marketing signals: ${dossier.marketing.gaps.slice(0, 4).join(' · ')}`, 'small'));
         resultsPanel.append(summary);
@@ -7491,7 +7566,7 @@ async function renderAgentStudio() {
             });
             await workspaceWrite;
             const researchFingerprint = info.tasks.find(task => task.task_key === 'business_research')?.output?.fingerprint;
-            if (!researchFingerprint) throw new Error('This investigation has no sendable Research Queue draft.');
+            if (!researchFingerprint) throw new Error('This investigation has no sendable draft yet.');
             const sent = await api('/api/send', {
               to: targetTo, subject: targetSubj, body: targetBody,
               leadId: run.business.id, researchFingerprint,
@@ -7537,7 +7612,7 @@ async function renderAgentStudio() {
             await api(`/api/agents/runs/${encodeURIComponent(run.id)}`, {
               action: 'save_draft', to: toField.lastChild.value, subject: subjectInput.lastChild.value, body: bodyInput.lastChild.value
             });
-            sendStatus.textContent = 'Draft saved and available in Research Queue → Drafts to review.';
+            sendStatus.textContent = 'Draft saved and available in Scheduled research → Drafts to review.';
             await load(false);
           } catch (error) { sendStatus.textContent = error.message; }
           finally { if (btn) btn.disabled = false; }
@@ -7997,29 +8072,9 @@ let discoverTelemetry = null;
 function renderDiscoverTelemetryStrip() {
   const el = $('#discover-telemetry-strip');
   if (!el) return;
-  if (!discoverTelemetry) {
-    el.hidden = true;
-    return;
-  }
-  const t = discoverTelemetry;
-  const providersText = Array.isArray(t.providersUsed) && t.providersUsed.length ? t.providersUsed.join(', ') : 'Routing…';
-  el.hidden = false;
-  el.replaceChildren(
-    ...[
-      ['Queries', t.queriesGenerated || 0],
-      ['Providers', providersText],
-      ['Discovered', t.websitesDiscovered || results.length],
-      ['Inspected', t.websitesInspected || 0],
-      ['Platforms', t.platformsDetected || 0],
-      ['Verified', t.businessesVerified || 0],
-      ['Dupes Removed', t.duplicatesRemoved || 0],
-      ['Skipped/Err', t.errorsSkipped || 0]
-    ].map(([k, v]) => {
-      const pill = create('span', '', 'telemetry-pill');
-      pill.append(create('small', k), create('strong', String(v)));
-      return pill;
-    })
-  );
+  // Keep telemetry in discovery state for persistence and diagnostics, not customer UI.
+  el.hidden = true;
+  el.replaceChildren();
 }
 
 /* ---------------- FIND BUSINESSES (Figma Table + Pagination) ---------------- */
@@ -8037,6 +8092,13 @@ function getVisibleSearchResults() {
   } else if (mode === 'low') list = list.filter(item => (item.searchRank || 0) >= 21 || (item.searchPage || 0) >= 3);
   else if (mode === 'ultra_low') list = list.filter(item => (item.searchRank || 0) >= 81 || (item.searchPage || 0) >= 9);
 
+  const industryFilter = ($('#results-industry-filter')?.value || '').trim().toLowerCase();
+  const locationFilter = ($('#results-location-filter')?.value || '').trim().toLowerCase();
+  if (industryFilter) list = list.filter(item => String(item.industry || '').toLowerCase().includes(industryFilter));
+  if (locationFilter) {
+    list = list.filter(item => [item.city, item.state, item.country, item.address, item.registeredLocation]
+      .some(location => typeof location === 'string' && location.toLowerCase().includes(locationFilter)));
+  }
   const platFilter = ($('#results-platform-filter')?.value || '').trim().toLowerCase();
   if (platFilter) {
     list = list.filter(item =>
@@ -8212,12 +8274,15 @@ function saveDiscoverySession() {
     results: cleanItems,
     resultsPage,
     resultsFilter: $('#results-filter')?.value || '',
+    industryFilter: $('#results-industry-filter')?.value || '',
+    locationFilter: $('#results-location-filter')?.value || '',
     resultsQuickTagFilter,
     resultsQuickStatusFilter,
     activeSearchFolder: activeSearchFolder || '',
     formState: {
       industry: $('#industry-input')?.value || '',
       city: $('#city-input')?.value || '',
+      country: $('#country-input')?.value || '',
       rankMode: $('#rank-mode')?.value || 'all',
       ecommerceRootMode: $('#ecommerce-root-mode')?.value || 'root_only'
     },
@@ -8266,6 +8331,10 @@ function renderEmptyDiscoverState() {
 }
 
 function restoreDiscoverySession(userId) {
+  for (const id of ['#results-industry-filter', '#results-location-filter']) {
+    const field = $(id);
+    if (field) field.value = '';
+  }
   if (!userId) {
     results = [];
     resultsPage = 1;
@@ -8304,6 +8373,7 @@ function restoreDiscoverySession(userId) {
     const fs = parsed.formState || {};
     if (fs.industry !== undefined && $('#industry-input')) $('#industry-input').value = fs.industry;
     if (fs.city !== undefined && $('#city-input')) $('#city-input').value = fs.city;
+    if (fs.country !== undefined && $('#country-input')) $('#country-input').value = fs.country;
     if (fs.rankMode && $('#rank-mode')) {
       const hasOpt = [...$('#rank-mode').options].some(o => o.value === fs.rankMode && !o.hidden);
       $('#rank-mode').value = hasOpt ? fs.rankMode : 'all';
@@ -8313,6 +8383,8 @@ function restoreDiscoverySession(userId) {
       $('#ecommerce-root-mode').value = hasEcomOpt ? fs.ecommerceRootMode : 'root_only';
     }
     if (parsed.resultsFilter !== undefined && $('#results-filter')) $('#results-filter').value = parsed.resultsFilter;
+    if ($('#results-industry-filter')) $('#results-industry-filter').value = parsed.industryFilter || '';
+    if ($('#results-location-filter')) $('#results-location-filter').value = parsed.locationFilter || '';
     resultsQuickTagFilter = typeof parsed.resultsQuickTagFilter === 'string' ? parsed.resultsQuickTagFilter : '';
     resultsQuickStatusFilter = typeof parsed.resultsQuickStatusFilter === 'string' ? parsed.resultsQuickStatusFilter : '';
 
@@ -8328,6 +8400,8 @@ function restoreDiscoverySession(userId) {
 }
 
 function cancelSearchWork() {
+  clearTimeout(backgroundSearchTimer);
+  activeBackgroundRunId=''; activeBackgroundOwner='';
   searchGeneration++;
   if (searchController) {
     searchController.abort();
@@ -8352,6 +8426,8 @@ function clearSearchResults() {
   if ($('#results-platform-filter')) $('#results-platform-filter').value = '';
   if ($('#results-confidence-filter')) $('#results-confidence-filter').value = '0';
   if ($('#results-contact-filter')) $('#results-contact-filter').value = '';
+  if ($('#results-industry-filter')) $('#results-industry-filter').value = '';
+  if ($('#results-location-filter')) $('#results-location-filter').value = '';
   discoverTelemetry = null;
   renderResultsQuickFilters();
   renderDiscoverTelemetryStrip();
@@ -8471,7 +8547,7 @@ function renderResults() {
   const countEl = $('#results-count');
   if (countEl) {
     countEl.textContent = results.length
-      ? `(${visibleResults.length} shown · ${shopifyCount} Shopify · ${withEmailCount} with email)`
+      ? visibleResults.length + ' of ' + results.length + ' businesses · ' + withEmailCount + ' with email'
       : '';
   }
 
@@ -8479,7 +8555,7 @@ function renderResults() {
   if (!visibleResults.length) {
     if (paginationEl) paginationEl.hidden = true;
     if (results.length) {
-      $('#results').replaceChildren(empty('search', 'No matching results for this filter', streamActive ? 'Still scanning websites in the background…' : 'Switch filter to view all scraped businesses.'));
+      $('#results').replaceChildren(empty('search', 'No matching results for this filter', streamActive ? 'More results may appear as the search continues.' : 'Change or clear your filters to see more businesses.'));
     }
     return;
   }
@@ -8493,7 +8569,7 @@ function renderResults() {
   const wrap = create('div', '', 'data-table-wrap');
   const table = create('table', '', 'data-table');
   const thead = create('thead');
-  thead.innerHTML = '<tr><th>Business</th><th>Industry &amp; Rank</th><th>Location</th><th>Website &amp; Email</th><th>Actions</th></tr>';
+  thead.innerHTML = '<tr><th>Business</th><th>Industry &amp; Platform</th><th>Location</th><th>Website &amp; Contact</th><th>Actions</th></tr>';
   const tbody = create('tbody');
   const mobResults = create('div', '', 'mob-result-cards');
 
@@ -8513,10 +8589,8 @@ function renderResults() {
     tdInd.append(create('div', item.industry || 'Business'));
     const badges = create('div', '', 'actions');
     if (Array.isArray(item.detectedPlatforms) && item.detectedPlatforms.length) {
-      for (const plat of item.detectedPlatforms.slice(0, 4)) {
-        const tone = plat.confidence >= 90 ? 'pill' : plat.confidence >= 75 ? 'pill' : 'pill wait';
-        const roleTag = plat.usageRole === 'embedded_form' ? ' · Form' : plat.usageRole === 'tracking_script' ? ' · Script' : plat.isCustomDomain ? ' · Custom' : '';
-        badges.append(create('span', `${plat.name} ${plat.confidence}%${roleTag}`, `${tone} platform-conf-pill`));
+      for (const plat of item.detectedPlatforms.slice(0, 2)) {
+        badges.append(create('span', plat.name, plat.confidence >= 75 ? 'pill' : 'pill wait'));
       }
     } else if (item.platform && item.platform !== 'Custom / Website') {
       badges.append(create('span', item.platform, 'pill'));
@@ -8527,42 +8601,21 @@ function renderResults() {
       const vLabel = item.verificationStatus === 'strongly_verified' ? 'Strongly Verified' : item.verificationStatus === 'verified' ? 'Verified' : 'Possible';
       badges.append(create('span', vLabel, item.verificationStatus === 'possible' ? 'pill wait' : 'verify-pill verified'));
     }
-    if (Array.isArray(item.pageTypes) && item.pageTypes.length) {
-      const primaryType = item.pageTypes.find(t => t !== 'main_website') || item.pageTypes[0];
-      if (primaryType) badges.append(create('span', primaryType.replace(/_/g, ' '), 'pill neutral'));
-    }
-    if (item.searchRank) badges.append(create('span', `Rank #${item.searchRank}`, item.searchRank >= 21 ? 'pill wait' : 'pill neutral'));
-    if (item.isEcommerceSite) badges.append(create('span', 'E-commerce Root', 'pill neutral'));
-    if (item.rootFooterCombed || item.rootContactCombed) badges.append(create('span', 'Footer/Contact Combed', 'pill'));
-    if (item.redditMeta?.intentType) badges.append(create('span', item.redditMeta.intentType, 'pill'));
-    if (item.discoveryProvider) badges.append(create('span', item.discoveryProvider, 'pill neutral'));
+    // Detailed page, provider, rank and crawl diagnostics remain available in the underlying business record.
     tdInd.append(badges);
 
     const locText = [item.registeredLocation || item.city || item.state, item.country, item.address].filter(Boolean).join(' · ') || '—';
     const tdLoc = create('td');
     tdLoc.append(create('div', locText));
-    if (item.locationConfidence) {
-      tdLoc.append(create('small', `Location confidence ${item.locationConfidence}%`, 'small'));
-    }
+
 
     const tdWeb = create('td');
     if (item.website) tdWeb.append(website(item.website, item.website.replace(/^https?:\/\/(www\.)?/, '').slice(0, 34)));
     else if (item.redditMeta?.permalink) tdWeb.append(website(item.redditMeta.permalink, `reddit.com/r/${item.redditMeta.subreddit}`));
     else tdWeb.append(create('span', 'No website', 'small'));
-    const domainTrail = buildDomainResolutionTrail(item, { mode: 'compact' });
-    if (domainTrail) tdWeb.append(domainTrail);
-    const extraPages = [...(item.detectedLandingPages || []), ...(item.detectedNewsletterPages || [])].slice(0, 2);
-    if (extraPages.length) {
-      const lpRow = create('div', '', 'actions');
-      for (const lp of extraPages) {
-        const lLink = website(lp, lp.replace(/^https?:\/\/(www\.)?/, '').slice(0, 26));
-        if (lLink) lpRow.append(lLink);
-      }
-      tdWeb.append(lpRow);
-    }
     const emailRow = create('div');
     if (item.email) emailRow.append(create('span', item.email, 'pill'));
-    else if (item.scanning) emailRow.append(create('span', 'Scanning…', 'pill wait'));
+    else if (item.scanning) emailRow.append(create('span', 'Checking details…', 'pill wait'));
     else emailRow.append(create('span', 'Needs email', 'pill wait'));
     tdWeb.append(emailRow);
 
@@ -8573,7 +8626,7 @@ function renderResults() {
     const agentBtn = button('Agent Studio', event => sendToAgentStudio(item, event.currentTarget), true);
     actGroup.append(viewBtn, agentBtn);
     if (!item.email && item.website && !item.scanning && !item.scanned) {
-      actGroup.append(button(item.websiteScanError ? 'Retry scan' : 'Comb', event => enrichItemEmail(item, event.currentTarget), true));
+      actGroup.append(button(item.websiteScanError ? 'Retry' : 'Find email', event => enrichItemEmail(item, event.currentTarget), true));
     }
     tdAct.append(actGroup);
 
@@ -8593,9 +8646,8 @@ function renderResults() {
 
     const rPills = create('div', '', 'mob-result-pills');
     if (Array.isArray(item.detectedPlatforms) && item.detectedPlatforms.length) {
-      for (const plat of item.detectedPlatforms.slice(0, 3)) {
-        const tone = plat.confidence >= 75 ? 'pill' : 'pill wait';
-        rPills.append(create('span', `${plat.name} ${plat.confidence}%`, `${tone} platform-conf-pill`));
+      for (const plat of item.detectedPlatforms.slice(0, 2)) {
+        rPills.append(create('span', plat.name, plat.confidence >= 75 ? 'pill' : 'pill wait'));
       }
     } else if (item.platform && item.platform !== 'Custom / Website') {
       rPills.append(create('span', item.platform, 'pill'));
@@ -8606,9 +8658,8 @@ function renderResults() {
       const vLabel = item.verificationStatus === 'strongly_verified' ? 'Strongly Verified' : item.verificationStatus === 'verified' ? 'Verified' : 'Possible';
       rPills.append(create('span', vLabel, item.verificationStatus === 'possible' ? 'pill wait' : 'verify-pill verified'));
     }
-    if (item.searchRank) rPills.append(create('span', `Rank #${item.searchRank}`, item.searchRank >= 21 ? 'pill wait' : 'pill neutral'));
     if (item.email) rPills.append(create('span', item.email, 'pill'));
-    else if (item.scanning) rPills.append(create('span', 'Scanning…', 'pill wait'));
+    else if (item.scanning) rPills.append(create('span', 'Checking details…', 'pill wait'));
     else rPills.append(create('span', 'Needs email', 'pill wait'));
 
     const rDetails = create('div', '', 'mob-result-details');
@@ -8633,8 +8684,6 @@ function renderResults() {
     }
     rDetails.append(rWebLine);
 
-    const mobDomainTrail = buildDomainResolutionTrail(item, { mode: 'compact' });
-    if (mobDomainTrail) rDetails.append(mobDomainTrail);
 
     const rActs = create('div', '', 'mob-result-actions');
     rActs.onclick = e => e.stopPropagation();
@@ -8643,7 +8692,7 @@ function renderResults() {
       button('Agent Studio', event => sendToAgentStudio(item, event.currentTarget), true)
     );
     if (!item.email && item.website && !item.scanning && !item.scanned) {
-      rActs.append(button(item.websiteScanError ? 'Retry scan' : 'Comb', event => enrichItemEmail(item, event.currentTarget), 'mob-result-comb'));
+      rActs.append(button(item.websiteScanError ? 'Retry' : 'Find email', event => enrichItemEmail(item, event.currentTarget), 'mob-result-comb'));
     }
 
     rCard.append(rHead, rPills, rDetails, rActs);
@@ -8722,7 +8771,7 @@ function openColdCallCockpit(lead, onAfterCall = null) {
     create('div', lead.phone ? `Direct Business Phone: ${lead.phone}` : 'No phone number saved yet — add phone in Edit Lead or check website.', 'small')
   );
   const dialActs = create('div', '', 'actions');
-  if (lead.phone) {
+  if (callContactAllowed(lead, blocked)) {
     const telHref = 'tel:' + lead.phone.replace(/[^\d+]/g, '');
     const telBtn = create('a', '', 'btn-soft');
     telBtn.href = telHref;
@@ -8734,8 +8783,9 @@ function openColdCallCockpit(lead, onAfterCall = null) {
       const b = e.currentTarget;
       b.disabled = true;
       try {
-        await api('/api/calls/twilio-dial', { toPhone: lead.phone });
-        report(`Twilio is ringing your phone now to bridge ${lead.name}!`);
+        if (!window.confirm(`Dial the saved business number for ${lead.name} using your Twilio configuration? Call charges may apply.`)) return;
+        await api('/api/calls/twilio-dial', { leadId: lead.id });
+        report(`Twilio accepted the call request for ${lead.name}. Log the actual outcome after the call.`);
       } catch (err) {
         report(err.message, true);
       } finally {
@@ -8776,29 +8826,37 @@ function openColdCallCockpit(lead, onAfterCall = null) {
     ['no_answer', 'No Answer', true],
     ['wrong_number', 'Wrong Number', 'danger']
   ];
+  let loggingCall = false;
+  const callRequestIds = new Map();
   for (const [code, lbl, styleCls] of outcomes) {
-    outcomeBar.append(button(lbl, async () => {
-      if (!Array.isArray(lead.callHistory)) lead.callHistory = [];
-      lead.callHistory.unshift({
-        outcome: code,
-        label: lbl,
-        notes: notesIn.lastChild.value.trim(),
-        time: new Date().toISOString()
-      });
-      if (code === 'booked_meeting') lead.classification = 'interested';
-      if (code === 'wrong_number') lead.phoneStatus = 'invalid_phone';
-      else if (code === 'booked_meeting' || code === 'connected_followup') lead.phoneStatus = 'verified_phone';
-      await api('/api/calls/log', {
-        outcome: code,
-        phone: lead.phone || '',
-        website: lead.website || '',
-        name: lead.name || ''
-      }).catch(() => {});
-      persist();
-      dialog.close();
-      if (onAfterCall) onAfterCall(code);
-      report(`Logged call outcome (${lbl}) for ${lead.name}.`);
-    }, styleCls));
+    const outcomeBtn = button(lbl, async () => {
+      if (loggingCall || !validCallPhone(lead.phone)) return;
+      loggingCall = true;
+      for (const b of outcomeBar.querySelectorAll('button')) b.disabled = true;
+      try {
+        // Ensure the lead is saved before the owner-scoped API logs the result.
+        await syncWorkspaceToServer();
+        const notes = notesIn.lastChild.value.trim().slice(0, 1000);
+        const requestKey = JSON.stringify([code, notes]);
+        const requestId = callRequestIds.get(requestKey) || crypto.randomUUID();
+        callRequestIds.set(requestKey, requestId);
+        const result = await api('/api/calls/log', { leadId: lead.id, outcome: code, notes, requestId });
+        lead.callHistory = Array.isArray(result.callHistory) ? result.callHistory : lead.callHistory || [];
+        if (result.phoneStatus) lead.phoneStatus = result.phoneStatus;
+        if (code === 'booked_meeting' && !['declined', 'unsubscribe', 'bounced'].includes(lead.classification)) lead.classification = 'interested';
+        await persist();
+        dialog.close();
+        if (onAfterCall) onAfterCall(code);
+        report(`Logged call outcome (${lbl}) for ${lead.name}.`);
+      } catch (err) {
+        report('Call result could not be confirmed: ' + err.message, true);
+      } finally {
+        loggingCall = false;
+        for (const b of outcomeBar.querySelectorAll('button')) b.disabled = !validCallPhone(lead.phone);
+      }
+    }, styleCls);
+    outcomeBtn.disabled = !validCallPhone(lead.phone);
+    outcomeBar.append(outcomeBtn);
   }
 
   box.append(dialBar, scriptBox, objTitle, objGrid, logTitle, notesIn, outcomeBar);
@@ -9559,21 +9617,20 @@ function renderLeads() {
   const kpiGrid = $('#leads-kpi-grid');
   if (kpiGrid) {
     const withEmail = leads.filter(l => l.email).length;
-    const verifiedPct = leads.length ? Math.round((withEmail / leads.length) * 100) : 0;
+    const replyVerified = leads.filter(l => l.email && l.emailStatus === 'verified_active' && l.classification !== 'bounced' && l.classification !== 'unsubscribe').length;
     const inPipeline = leads.filter(l => (l.threads?.length || 0) > 0 || l.replied).length;
-    const makeKpi = (icoName, val, lbl, filterVal, amber = false) => {
+    const makeKpi = (icoName, val, lbl, amber = false) => {
       const card = create('article', '', 'surface kpi-card');
       const ico = create('div', '', 'kpi-ico' + (amber ? ' amber' : ''));
-      ico.append(iconEl(icoName, 24));
+      ico.append(iconEl(icoName, 20));
       card.append(ico, create('strong', String(val)), create('small', lbl));
-      card.onclick = () => { $('#filter-status').value = filterVal; leadsPage = 1; renderLeads(); };
       return card;
     };
     kpiGrid.replaceChildren(
-      makeKpi('users', leads.length, 'Total Saved', ''),
-      makeKpi('star', `${verifiedPct}%`, 'Verified Rate', 'New', true),
-      makeKpi('mail', withEmail, 'With Email', 'New'),
-      makeKpi('folder', inPipeline, 'In Pipeline', 'Contacted')
+      makeKpi('users', leads.length, 'Total Saved'),
+      makeKpi('mail', withEmail, 'With Email'),
+      makeKpi('star', replyVerified, 'Reply Verified', true),
+      makeKpi('folder', inPipeline, 'In Pipeline')
     );
   }
 
@@ -9583,8 +9640,10 @@ function renderLeads() {
     const folderMap = new Map();
     for (const l of leads) {
       const fName = (l.folder || '').trim() || 'General / Manual';
-      const entry = folderMap.get(fName) || { name: fName, count: 0, latest: 0 };
+      const entry = folderMap.get(fName) || { name: fName, count: 0, latest: 0, emails: 0, contacted: 0 };
       entry.count++;
+      if (l.email) entry.emails++;
+      if (l.threads?.length || l.replied) entry.contacted++;
       entry.latest = Math.max(entry.latest, Number(l.savedAt) || 0);
       folderMap.set(fName, entry);
     }
@@ -9663,11 +9722,11 @@ function renderLeads() {
         chip.setAttribute('aria-selected', isActive ? 'true' : 'false');
         chip.dataset.folderName = f.name.toLowerCase();
         chip.title = `${f.name} (${f.count} lead${f.count === 1 ? '' : 's'})`;
-        chip.append(
-          iconEl(isLockedFolder ? 'lock' : 'folder', 13),
-          create('span', f.name + (isLockedFolder ? ' [Starter+]' : ''), 'folder-name'),
-          create('span', String(f.count), 'folder-cnt')
-        );
+        const folderName = create('span', f.name, 'folder-name');
+        const folderMeta = create('span', isLockedFolder ? 'Starter plan required' : f.count + ' saved · ' + f.emails + ' with email', 'folder-card-meta');
+        const folderCopy = create('span', '', 'folder-card-copy');
+        folderCopy.append(folderName, folderMeta);
+        chip.append(iconEl(isLockedFolder ? 'lock' : 'folder', 17), folderCopy);
         chip.onclick = () => selectFolder(f.name);
         if (isActive) activeChipEl = chip;
         chipEls.push(chip);
@@ -9872,16 +9931,22 @@ function renderLeads() {
       popover.append(searchWrap, metaRow, listEl);
       browseWrap.append(browseBtn, popover);
 
-      const researchBtn = create('button', '', 'btn-soft folder-research-btn');
-      researchBtn.type = 'button';
-      researchBtn.title = selectedLeadFolder ? `Research "${selectedLeadFolder}"` : 'Research a folder…';
-      researchBtn.append(iconEl('sparkles', 13), create('span', 'Research', 'btn-label-desk'));
-      researchBtn.onclick = () => openFolderResearchModal(selectedLeadFolder || folderList[0]?.name || '');
-
-      actionsWrap.append(browseWrap, researchBtn);
+      actionsWrap.append(browseWrap);
       const railRow = create('div', '', 'folders-row');
       railRow.append(allChip, railWrap, actionsWrap);
-      foldersEl.replaceChildren(quickBar, railRow);
+      const folderHeader = create('div', '', 'folder-workspace-head');
+      folderHeader.append(create('h2', 'Saved folders'), create('small','Choose a niche or search to view its businesses.'));
+      foldersEl.replaceChildren(folderHeader, quickBar, railRow);
+      if (selectedLeadFolder) {
+        const f = folderMap.get(selectedLeadFolder);
+        const scope = create('div', '', 'folder-scope');
+        const name = create('div');
+        name.append(create('strong', f.name), create('small', f.count + ' businesses in this folder'));
+        const facts=create('div','', 'folder-scope-facts');
+        facts.append(create('span', f.emails+' with email'),create('span', f.contacted+' contacted'));
+        scope.append(name, facts);
+        foldersEl.append(scope);
+      }
       applyQuickFilter();
 
       requestAnimationFrame(() => {
@@ -10003,6 +10068,8 @@ function renderLeads() {
         button('All Folders', () => { selectedLeadFolder = ''; leadsPage = 1; renderLeads(); }, true),
         button('Delete Folder', () => {
           const toDelete = selectedLeadFolder;
+          const count = leads.filter(l => ((l.folder || '').trim() || 'General / Manual') === toDelete).length;
+          if (!window.confirm('Delete the folder and its ' + count + ' saved businesses? This removes the lead records, not just the folder label.')) return;
           const before = leads.length;
           leads = leads.filter(l => ((l.folder || '').trim() || 'General / Manual') !== toDelete);
           const removed = before - leads.length;
@@ -10045,22 +10112,17 @@ function renderLeads() {
     const matchInfo = smartMatchScoresById.get(String(lead.id));
 
     const row = create('article', '', 'lead-row-card' + (matchInfo ? ' is-matched' : ''));
-    row.tabIndex = 0;
-    row.setAttribute('role', 'button');
-    row.setAttribute('aria-label', `Open dossier for ${lead.name}`);
-    row.onclick = () => openBusinessPage(lead);
-    row.onkeydown = e => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        openBusinessPage(lead);
-      }
-    };
+    row.onclick = e => { if (!e.target.closest('button, a, summary, details, input, select')) openBusinessPage(lead); };
 
     // Column 1: Business identity, contact metadata, folder, and custom tags
     const mainCol = create('div', '', 'lead-row-main');
     const bizText = create('div', '', 'lead-row-identity');
     const nameLine = create('div', '', 'lead-row-title-line');
-    nameLine.append(create('strong', lead.name, 'lead-row-name'));
+    const nameButton = create('button', lead.name, 'lead-row-name lead-name-button');
+    nameButton.type = 'button';
+    nameButton.setAttribute('aria-label', 'Open dossier for ' + lead.name);
+    nameButton.onclick = e => { e.stopPropagation(); openBusinessPage(lead); };
+    nameLine.append(nameButton);
     if (lead.industry) {
       nameLine.append(create('span', lead.industry, 'lead-row-industry'));
     }
@@ -10108,17 +10170,14 @@ function renderLeads() {
       signalCol.append(create('span', 'No Website', 'pill warn'));
     }
     if (lead.website && (activeModules.has('web_tech') || activeModules.has('ecommerce_cro') || activeModules.has('seo_local'))) {
-      const labelPrefix = lead.auditReport ? 'Audit' : 'Est.';
-      signalCol.append(create('span', `${labelPrefix} ${perfScore}/100`, scoreClass));
-      if (activeModules.has('web_tech') && lead.auditReport?.ttfbMs > 800) {
-        signalCol.append(create('span', `Slow ${lead.auditReport.ttfbMs}ms`, 'pill warn'));
-      }
+      if (lead.auditReport?.overallScore != null) signalCol.append(create('span', 'Audit ' + perfScore + '/100', scoreClass));
+      else signalCol.append(create('span', 'Not audited', 'pill neutral'));
     }
     if (scoreObj.intent.surgeLevel !== 'Baseline') {
       signalCol.append(create('span', scoreObj.intent.signals[0]?.label || scoreObj.intent.surgeLevel, 'intent-pill'));
     }
     if (lead.emailStatus === 'verified_active') signalCol.append(create('span', 'Reply-Verified', 'verify-pill verified'));
-    else if (lead.mxValid || lead.emailStatus === 'mx_valid') signalCol.append(create('span', 'MX Valid', 'verify-pill verified'));
+    else if (lead.mxValid || lead.emailStatus === 'mx_valid') signalCol.append(create('span', 'Mail domain valid', 'verify-pill verified'));
     else if (lead.emailStatus === 'bounced' || lead.classification === 'bounced') signalCol.append(create('span', 'Bounced', 'verify-pill bounced'));
     if (lead.jobChangeAlert) signalCol.append(create('span', 'Job Change Alert', 'verify-pill bounced'));
     if (lead.aiBrief) {
@@ -10143,8 +10202,8 @@ function renderLeads() {
 
     const primaryActs = create('div', '', 'lead-row-primary-acts');
     primaryActs.append(
-      btnWithIcon('mail', 'Email', () => compose(lead), 'lead-act-btn', 14),
-      btnWithIcon('eye', 'View', () => openBusinessPage(lead), 'btn-soft lead-act-btn', 14)
+      btnWithIcon('eye', 'View', () => openBusinessPage(lead), 'lead-act-btn', 14),
+      btnWithIcon('mail', 'Draft email', () => compose(lead), 'btn-soft lead-act-btn', 14)
     );
 
     const secondaryActs = create('div', '', 'lead-row-secondary-acts');
@@ -10169,7 +10228,10 @@ function renderLeads() {
       makeIconBtn('trash', 'Delete', () => deleteLead(lead), 'danger')
     );
 
-    actCol.append(primaryActs, secondaryActs);
+    const more = create('details', '', 'lead-more-actions');
+    const moreSummary = create('summary', 'More actions');
+    more.append(moreSummary, secondaryActs);
+    actCol.append(primaryActs, more);
     row.append(mainCol, signalCol, actCol);
     listEl.append(row);
   }
@@ -10211,6 +10273,45 @@ function buildHealthRingSvg(score = 75) {
   return svg;
 }
 
+const dossierWebsiteReviews = new Map();
+async function runDossierWebsiteReview(lead,targetUrl) {
+  const owner=currentUser?.id;
+  const originalUrl=lead.website || '';
+  const key=owner+':'+lead.id;
+  if(!owner || dossierWebsiteReviews.get(key)?.busy) return false;
+  const state={busy:true,error:''};
+  dossierWebsiteReviews.set(key,state);
+  const visible=()=>currentUser?.id===owner && activeBusinessId===lead.id && location.hash==='#business';
+  if(visible()) renderBusinessPage();
+  try {
+    const payload={...lead}; delete payload.aiBrief; delete payload.solutionPack;
+    const found=await api('/api/audit',{website:selectAuditWebsite(lead,targetUrl),lead:payload,extraContext:lead.aiExtraContext||'',senderSettings:getPersonaSettingsPayload()});
+    if(currentUser?.id!==owner || !leads.includes(lead) || (lead.website||'')!==originalUrl) return false;
+    applyDossierReview(lead,found);
+    await persist();
+    if(currentUser?.id!==owner || !leads.includes(lead))return false;
+    pushNotification({icon:'checkCircle',tone:'blue',title:'Website review complete',sub:lead.name,targetHash:'#business'});
+    report('Website review completed and business details updated.');
+    return true;
+  } catch(error) {
+    state.error=error?.message || 'Could not complete the website review. Try again.';
+    if(visible()) report(state.error,true);
+    return false;
+  } finally {
+    state.busy=false;
+    if(visible())renderBusinessPage();
+  }
+}
+function dossierEvidenceFindings(lead, categories) {
+  const findings=(lead.auditReport?.findings||[]).filter(f=>categories.includes(f.category));
+  const card=create('article','','surface dossier-card full');
+  card.append(create('h2','Recorded issues & suggested improvements'));
+  if(!lead.auditReport)card.append(create('p','No website review yet. Review the website to identify actual issues.','small'),button('Review website',()=>{dossierTab='audit';renderBusinessPage();},'btn-soft'));
+  else if(!findings.length)card.append(create('p','No matching findings in your available review. This does not prove the website is issue-free.','small'));
+  else for(const f of findings){const row=create('div','','dossier-finding-row');row.append(create('strong',f.title),create('span',f.severity||'Finding','pill neutral'),create('p',f.recommendation||'Review this finding.','small'));if(f.businessImpact)row.append(create('small',f.businessImpact));card.append(row);}
+  return card;
+}
+
 function renderBusinessPage() {
   const container = $('#business-detail');
   if (!container) return;
@@ -10222,8 +10323,9 @@ function renderBusinessPage() {
     );
     return;
   }
-  const leadIndex = currentIndex !== -1 ? currentIndex : 0;
   activeBusinessId = lead.id;
+  const officialSite=confirmedAuditWebsite(lead);
+  const displayedWebsite=officialSite||lead.website||'';
 
   const status = leadStatus(lead);
   const navBar = create('div', '', 'heading dossier-desktop-nav');
@@ -10231,41 +10333,25 @@ function renderBusinessPage() {
   // Mobile Focused Sticky Dossier Top Bar (Screen 2)
   const mobDossierBar = create('div', '', 'mob-dossier-bar');
   const mobBarLeft = create('div', '', 'mob-dossier-bar-left');
-  const mobDossierBack = create('button', '', 'inbox-mob-back');
-  mobDossierBack.type = 'button';
-  mobDossierBack.setAttribute('aria-label', 'Back to Saved Leads');
-  mobDossierBack.append(iconEl('chevronLeft', 18));
-  mobDossierBack.onclick = () => { location.hash = '#leads'; };
   const mobBarTitle = create('div', '', 'mob-dossier-bar-title');
   mobBarTitle.append(
     create('strong', lead.name),
     create('small', [lead.industry, lead.city].filter(Boolean).join(' · ') || lead.email || 'Saved Lead')
   );
-  mobBarLeft.append(mobDossierBack, makeAvatar(lead), mobBarTitle);
+  mobBarLeft.append(makeAvatar(lead), mobBarTitle);
   const mobEmailBtn = button('Email', () => compose(lead), 'mob-email-btn');
   mobDossierBar.append(mobBarLeft, mobEmailBtn);
-  const queueLeft = create('div', '', 'actions');
-  const backBtn = btnWithIcon('chevronLeft', 'Saved Leads', () => { location.hash = '#leads'; }, true);
-  const prevBtn = button('Prev', () => { if (leadIndex > 0) { activeBusinessId = leads[leadIndex - 1].id; renderBusinessPage(); } }, true);
-  prevBtn.disabled = leadIndex <= 0;
-  const nextBtn = button(`Next (${leadIndex + 1}/${leads.length})`, () => { if (leadIndex < leads.length - 1) { activeBusinessId = leads[leadIndex + 1].id; renderBusinessPage(); } }, true);
-  nextBtn.disabled = leadIndex >= leads.length - 1;
-  queueLeft.append(backBtn, prevBtn, nextBtn);
-
-  const queueRight = create('div', '', 'actions');
-  if (lead.website) {
-    queueRight.append(
-      btnWithIcon('sparkles', 'Website Audit', () => { dossierTab = 'audit'; renderBusinessPage(); }, 'btn-soft'),
-      btnWithIcon('refresh', 'Comb Site', event => enrichItemEmail(lead, event.currentTarget), true)
-    );
-  }
+  const reviewState=dossierWebsiteReviews.get(currentUser?.id+':'+lead.id);
+  const queueRight=create('div','','actions dossier-primary-actions');
+  const reviewBtn=btnWithIcon('shieldCheck',reviewState?.busy?'Review in progress…':'Review website',()=>{dossierTab='audit';renderBusinessPage();},'btn-soft');
+  queueRight.append(reviewBtn);
   queueRight.append(
     btnWithIcon('bot', 'Send to Agent Studio', event => sendToAgentStudio(lead, event.currentTarget), 'btn-soft'),
     btnWithIcon('phone', 'Call & Script', () => openColdCallCockpit(lead), 'btn-soft'),
     btnWithIcon('mail', 'Draft Email', () => compose(lead)),
     button('Delete', () => deleteLead(lead), 'danger')
   );
-  navBar.append(queueLeft, queueRight);
+  navBar.append(queueRight);
 
   // Header Split Grid (Hero Card + Contact Info Card)
   const headerGrid = create('div', '', 'dossier-header-grid');
@@ -10276,7 +10362,6 @@ function renderBusinessPage() {
   pills.append(create('span', status, statusPillClass(status)));
   if (lead.platform && lead.platform !== 'Custom / Website') pills.append(create('span', lead.platform, 'pill'));
   if (lead.industry) pills.append(create('span', lead.industry, 'pill neutral'));
-  if (lead.searchRank) pills.append(create('span', `Bing Rank #${lead.searchRank}`, 'pill wait'));
   const h1 = create('h1', lead.name);
   h1.style.margin = '0';
   h1.style.fontSize = '24px';
@@ -10295,12 +10380,14 @@ function renderBusinessPage() {
     cList.append(row);
   };
   addContactLine('mail', lead.email || 'Needs email');
+  if(lead.email){const check=lead.emailVerification?.[String(lead.email).toLowerCase()];addContactLine('shieldCheck',lead.emailStatus==='verified_active'?'Reply-verified mailbox':check?.status==='null_mx'?'Domain explicitly rejects mail':check?.status==='no_mx'?'No MX record found; mailbox not confirmed':check?.mxValid||lead.mxValid?'Mail domain verified; mailbox not confirmed':'Email captured; delivery not verified');}
   addContactLine('phone', lead.phone || 'No phone listed');
   addContactLine('mapPin', [lead.address, lead.city].filter(Boolean).join(', ') || 'Location not listed');
-  addContactLine('globe', website(lead.website, lead.website) || 'No website listed');
+  addContactLine('globe', website(displayedWebsite, displayedWebsite) || 'No website listed');
+  if(lead.websiteBrandName && lead.websiteBrandName.toLowerCase()!==String(lead.name||'').toLowerCase())addContactLine('building','Website name: '+lead.websiteBrandName);
   contactCard.append(cList);
   headerGrid.append(heroCard, contactCard);
-  const dossierDomainTrail = buildDomainResolutionTrail(lead, { mode: 'dossier' });
+  const dossierDomainTrail = (lead.auditReport?.auditedWebsite || officialSite) ? (()=>{const bar=create('section','','dossier-resolution-summary');const reviewed=lead.auditReport?.auditedWebsite||officialSite;bar.append(create('small',lead.auditReport?.auditedWebsite?'Reviewed business website':'Official website found'),website(reviewed,reviewed));if(lead.discoveredUrl && lead.discoveredUrl!==reviewed)bar.append(create('small','Original discovery link'),website(lead.discoveredUrl,lead.discoveredUrl));return bar;})() : buildDomainResolutionTrail(lead, { mode: 'dossier' });
 
   // Quick Persona Bar inside Business Dossier
   const { persona: activePersona, addedTools: activeAddedTools, activeModuleKeys } = getCurrentPersonaState();
@@ -10318,7 +10405,7 @@ function renderBusinessPage() {
   }
   dossierPersonaSelect.onchange = () => {
     switchActivePersona(dossierPersonaSelect.value, { keepAddedTools: false });
-    lead.solutionPack = generateLeadSolutionPack(lead, settings, getUserTierLevel());
+    lead.solutionPack = buildEvidenceSolutionPack(lead, settings, getUserTierLevel(), lead.solutionPack);
     if (lead.auditReport) {
       lead.auditReport.outreach = generateClientOutreach(lead.auditReport, lead, settings, lead.aiExtraContext || '', getUserTierLevel());
     }
@@ -10336,7 +10423,7 @@ function renderBusinessPage() {
   const quickContactStrip = create('div', '', 'quick-contact-strip');
   if (lead.website) {
     const visitLink = create('a', '', 'quick-contact-chip');
-    visitLink.href = lead.website;
+    visitLink.href = displayedWebsite;
     visitLink.target = '_blank';
     visitLink.rel = 'noreferrer';
     visitLink.append(iconEl('globe', 14), document.createTextNode('Visit Website'), iconEl('externalLink', 12));
@@ -10476,7 +10563,7 @@ function renderBusinessPage() {
           ? create('span', `MX Verified (${lead.mxHost || 'Valid Mail Server'})`, 'verify-pill verified')
           : lead.emailStatus === 'bounced'
             ? create('span', 'Bounced / Invalid Email', 'verify-pill bounced')
-            : create('span', 'Email Unverified', 'pill neutral');
+            : create('span', lead.emailStatus==='null_mx'?'Domain does not accept mail':lead.emailStatus==='no_mx'?'No mail exchange found':'Mailbox unverified', 'pill neutral');
       sbActs.append(verBadge);
       sbActs.append(btnWithIcon('shieldCheck', 'Verify Email MX', async e => {
         const b = e.currentTarget; b.disabled = true;
@@ -10525,7 +10612,7 @@ function renderBusinessPage() {
     }
     if (metaPills.childNodes.length) ovCard.append(metaPills);
 
-    const aboutText = lead.aboutSummary || lead.about || 'Click "Comb Site" above to crawl this business website and extract positioning, tech stack, and email details.';
+    const aboutText = lead.aboutSummary || lead.about || 'Review the website to capture business details, technology and public contact information.';
     const aboutP = create('p', aboutText, 'small about-clamped');
     ovCard.append(aboutP);
     if (aboutText.length > 220) {
@@ -10539,29 +10626,29 @@ function renderBusinessPage() {
     }
 
     const insCard = create('article', '', 'surface dossier-card');
-    const scoreVal = getLeadPerformanceScore(lead);
+    const scoreVal = Number.isFinite(lead.auditReport?.overallScore) ? lead.auditReport.overallScore : null;
     const auditPill = create('span', '', scoreVal >= 80 ? 'pill' : scoreVal >= 55 ? 'pill wait' : 'pill warn');
-    auditPill.append(iconEl(scoreVal >= 80 ? 'shieldCheck' : 'shieldAlert', 12), document.createTextNode(lead.auditReport ? 'Audited' : 'Estimated'));
+    auditPill.append(iconEl(scoreVal >= 80 ? 'shieldCheck' : 'shieldAlert', 12), document.createTextNode(scoreVal!==null ? 'Reviewed' : 'Not reviewed'));
     insCard.append(makeCardHead('shieldCheck', 'Website Health', scoreVal < 60 ? 'amber' : '', auditPill));
 
     const ringRow = create('div', '', 'health-ring-row');
     const ringMeta = create('div', '', 'health-ring-meta');
     ringMeta.append(
-      create('strong', `${scoreVal}/100 Health Score`),
+      create('strong', scoreVal===null?'Not audited':scoreVal+'/100 health score'),
       create('span', lead.auditReport
         ? `${lead.auditReport.counts?.critical || 0} Critical · ${lead.auditReport.counts?.warning || 0} Warnings${lead.auditReport.ttfbMs ? ` · ${lead.auditReport.ttfbMs}ms` : ''}`
-        : 'Run Website Audit for deep 4-layer diagnostics.', 'small')
+        : 'Review the website to see recorded findings.', 'small')
     );
-    ringRow.append(buildHealthRingSvg(scoreVal), ringMeta);
+    if(scoreVal!==null)ringRow.append(buildHealthRingSvg(scoreVal));ringRow.append(ringMeta);
     insCard.append(ringRow);
 
     const sig = lead.signals || {};
     const insBadges = create('div', '', 'actions');
     const hasSsl = lead.website ? (sig.https ?? lead.website.startsWith('https://')) : false;
     const sslPill = create('span', '', hasSsl ? 'pill' : 'pill warn');
-    sslPill.append(iconEl(hasSsl ? 'lock' : 'shieldAlert', 12), document.createTextNode(lead.website ? (hasSsl ? 'SSL Active' : 'No HTTPS') : 'No Website'));
+    sslPill.append(iconEl(hasSsl ? 'lock' : 'shieldAlert', 12), document.createTextNode(lead.website ? (sig.https===true?'HTTPS observed':sig.https===false?'HTTP observed':'HTTPS not checked'):'Website not captured'));
     const platPill = create('span', '', 'pill neutral');
-    platPill.append(iconEl('code', 12), document.createTextNode(lead.platform || 'Not combed'));
+    platPill.append(iconEl('code', 12), document.createTextNode(lead.platform || 'Not checked'));
     const appsPill = create('span', '', 'pill info');
     appsPill.append(iconEl('layers', 12), document.createTextNode(`${lead.techStack?.length || 0} Tech Apps`));
     insBadges.append(sslPill, platPill, appsPill);
@@ -10569,12 +10656,12 @@ function renderBusinessPage() {
 
     const aiCard = create('article', '', 'surface dossier-card');
     const oppPill = create('span', '', 'pill');
-    oppPill.append(iconEl('star', 12), document.createTextNode(lead.aiBrief ? 'High Opportunity' : 'Ready for AI'));
+    oppPill.append(iconEl('star', 12), document.createTextNode(lead.aiBrief ? 'Draft available' : 'Not generated'));
     aiCard.append(makeCardHead('sparkles', 'AI Lead Intelligence', 'blue', oppPill));
     const aiBullets = create('ul', '', 'check-list');
     const points = lead.aiBrief?.gaps?.slice(0, 3) || [
-      !lead.email ? 'No public email extracted yet — comb site to uncover contacts.' : 'Verified email contact ready for 1-to-1 outreach.',
-      lead.searchRank >= 21 ? `Low search rank (#${lead.searchRank}) — strong SEO & conversion pitch.` : 'Active local listing — tailor pitch to their website gaps.',
+      !lead.email ? 'Public email not captured.' : lead.emailStatus==='verified_active'?'Reply-verified email recorded.':'Email captured; delivery not verified.',
+      lead.auditReport ? 'Website findings available for review.' : 'Website has not been audited yet.',
       'Click "AI Analysis" tab to generate a full custom brief.'
     ];
     points.forEach(p => {
@@ -10629,55 +10716,32 @@ function renderBusinessPage() {
       const auditCard = create('article', '', 'surface dossier-card full');
       const topRow = create('div', '', 'heading');
       topRow.style.margin = '0';
-      const titleBox = create('div');
-      titleBox.append(
-        create('h2', 'Passive Website Audit & Client Lead Generator'),
-        create('p', 'Non-intrusive technical, SEO, performance & security hygiene audit with tailored client outreach variants.', 'small')
-      );
+      const titleBox=create('div');
+      titleBox.append(create('h2','Website review'),create('p','Find the official business website, refresh its profile and audit the available pages.','small'));
       topRow.append(titleBox);
-
-      const urlForm = create('form', '', 'inline-bar');
-      const urlInput = field('Target Website URL to Audit', 'auditUrl', lead.website || '', {
-        type: 'url',
-        required: true,
-        placeholder: 'https://example.com'
-      });
-      const runBtn = create('button', '');
-      runBtn.type = 'submit';
-      runBtn.append(iconEl('sparkles', 15), document.createTextNode(lead.auditReport ? 'Re-Run Full Audit' : 'Run Website Audit'));
-      urlForm.append(urlInput, runBtn);
-      urlForm.onsubmit = async e => {
-        e.preventDefault();
-        let targetUrl = urlInput.lastChild.value.trim();
-        if (!targetUrl) return;
-        if (!/^https?:\/\//i.test(targetUrl)) targetUrl = 'https://' + targetUrl;
-        lead.website = targetUrl;
-        runBtn.disabled = true;
-        runBtn.textContent = 'Running multi-layer audit…';
-        try {
-          const res = await api('/api/audit', { website: targetUrl, lead, extraContext: lead.aiExtraContext || '', senderSettings: getPersonaSettingsPayload() });
-          lead.scanned = true;
-          applyEnrichmentToItem(lead, res);
-          persist();
-          pushNotification({
-            icon: 'sparkles',
-            tone: 'blue',
-            title: `Audited ${lead.name} (${res.auditReport?.overallScore ?? 0}/100)`,
-            sub: `${res.auditReport?.counts?.total || 0} findings across Bugs, SEO, Speed & Security`,
-            targetHash: '#business'
-          });
-          report(`Completed website audit for ${lead.name}: Health Score ${res.auditReport?.overallScore ?? 0}/100.`);
-        } catch (err) {
-          report(err.message, true);
-          runBtn.disabled = false;
-          runBtn.replaceChildren(iconEl('sparkles', 15), document.createTextNode('Run Website Audit'));
-        }
-      };
-      auditCard.append(topRow, urlForm);
+      const status=create('div','','dossier-review-status');
+      status.setAttribute('role','status');
+      if(reviewState?.busy)status.append(create('strong','Checking the business website…'),create('p','Finding the official site and gathering evidence. You can switch sections while this runs.','small'));
+      else if(reviewState?.error){status.classList.add('error');status.append(create('strong','Website review needs attention'),create('p',reviewState.error,'small'));}
+      else if(lead.auditReport){status.append(create('strong','Last review completed'),create('p',lead.auditReport.auditedWebsite||lead.website,'small'));if(lead.auditReport.auditedAt||lead.serverMeta?.auditedAt)status.append(create('small',new Date(lead.auditReport.auditedAt||lead.serverMeta.auditedAt).toLocaleString()));}
+      else status.hidden=true;
+      const urlForm=create('form','','inline-bar dossier-review-form');
+      const urlInput=field('Business website or listing URL','auditUrl',selectAuditWebsite(lead),{type:'url',required:true,placeholder:'https://example.com'});
+      const runBtn=create('button',reviewState?.busy?'Reviewing…':lead.auditReport?'Refresh review':'Run website review');
+      runBtn.type='submit';runBtn.disabled=Boolean(reviewState?.busy);urlInput.lastChild.disabled=Boolean(reviewState?.busy);
+      urlForm.append(urlInput,runBtn);
+      urlForm.onsubmit=async e=>{e.preventDefault();const url=urlInput.lastChild.value.trim();if(url)await runDossierWebsiteReview(lead,url);};
+      auditCard.append(topRow,urlForm,status);
+      if(confirmedAuditWebsite(lead))auditCard.append(create('p','Official website found: the review will audit '+confirmedAuditWebsite(lead)+', not the campaign link.','small'));
+      if(lead.discoveredUrl && lead.discoveredUrl!==lead.website && lead.auditReport){
+        const trace=create('div','','dossier-resolution-summary');
+        trace.append(create('small','Original discovery link'),website(lead.discoveredUrl,lead.discoveredUrl),create('small','Reviewed business website'),website(lead.website,lead.website));
+        auditCard.append(trace);
+      }
 
       const reportData = lead.auditReport;
       if (!reportData) {
-        auditCard.append(empty('sparkles', 'No website audit run yet', 'Enter or confirm the business website URL above and click "Run Website Audit" to inspect Bugs, SEO, Performance, and Security Hygiene.'));
+        auditCard.append(empty('sparkles', 'No website audit run yet', 'Run a website review to capture the available evidence and identify issues.'));
       } else {
         const scoreTone = s => (s >= 80 ? 'good' : s >= 55 ? 'warn' : 'bad');
         const scoreGrid = create('div', '', 'audit-score-grid');
@@ -10691,17 +10755,17 @@ function renderBusinessPage() {
         scoreGrid.append(heroScore);
 
         const catDefs = [
-          ['bugs', 'Bugs & UX', reportData.scores?.bugs ?? 80],
-          ['seo', 'SEO & AI Readability', reportData.scores?.seo ?? 80],
-          ['performance', 'Performance & CWV', reportData.scores?.performance ?? 80],
-          ['security', 'Security Hygiene', reportData.scores?.security ?? 80]
+          ['bugs', 'Bugs & UX', reportData.scores?.bugs ?? null],
+          ['seo', 'SEO & AI Readability', reportData.scores?.seo ?? null],
+          ['performance', 'Performance & CWV', reportData.scores?.performance ?? null],
+          ['security', 'Security Hygiene', reportData.scores?.security ?? null]
         ];
         for (const [cKey, cLabel, cScore] of catDefs) {
           const sc = create('div', '', 'audit-score-card');
           const cCount = (reportData.findings || []).filter(f => f.category === cKey).length;
           sc.append(
             create('small', cLabel, 'small'),
-            create('div', `${cScore}/100`, `audit-score-num ${scoreTone(cScore)}`),
+            create('div', cScore==null?'Not rated':cScore+'/100', 'audit-score-num '+(cScore==null?'':scoreTone(cScore))),
             create('small', `${cCount} finding${cCount === 1 ? '' : 's'}`, 'small')
           );
           sc.style.cursor = 'pointer';
@@ -10828,7 +10892,7 @@ function renderBusinessPage() {
             fh.append(ft, addIssueBtn);
 
             const fm = create('div', '', 'finding-meta');
-            const dRow = create('div'); dRow.append(create('strong', 'Technical Detail: '), document.createTextNode(f.detail));
+            const dRow = create('div'); dRow.append(create('strong', 'Technical Detail: '), document.createTextNode(f.detail || f.evidence || 'See recorded review evidence.'));
             const iRow = create('div'); iRow.append(create('strong', 'Business Impact: '), document.createTextNode(f.businessImpact));
             const rRow = create('div'); rRow.append(create('strong', 'Fix Recommendation: '), document.createTextNode(f.recommendation));
             fm.append(dRow, iRow, rRow);
@@ -10912,8 +10976,8 @@ function renderBusinessPage() {
       }
       tabBody.append(auditCard);
     } else if (dossierTab === 'solution') {
-      if (isSolutionPackStale(lead.solutionPack, activePersona, activeAddedTools)) {
-        lead.solutionPack = generateLeadSolutionPack(lead, settings, getUserTierLevel());
+      if ((isSolutionPackStale(lead.solutionPack, activePersona, activeAddedTools) || lead.solutionPack?.evidenceSignature!==evidenceSolutionSignature(lead))) {
+        lead.solutionPack = buildEvidenceSolutionPack(lead, settings, getUserTierLevel(), lead.solutionPack);
       }
       const pack = lead.solutionPack;
       const allTasks = (pack.phases || []).flatMap(p => p.tasks || []);
@@ -10924,15 +10988,15 @@ function renderBusinessPage() {
       solHead.style.margin = '0';
       const solTitleWrap = create('div');
       solTitleWrap.append(
-        create('h2', `Client Solution Pack & 4-Phase Roadmap for ${lead.name}`),
-        create('p', 'Ready-to-send phased implementation plan and problem-to-solution breakdown for when this client replies.', 'small')
+        create('h2', `Evidence-based solution plan for ${lead.name}`),
+        create('p', 'A practical roadmap built from recorded audit findings and your own observations.', 'small')
       );
       const solTopActs = create('div', '', 'actions sol-top-actions');
       const progPill = create('span', `${doneTasks}/${allTasks.length} tasks done`, 'pill');
       const regenPackBtn = btnWithIcon('refresh', `Rebuild for ${activePersona.label}`, () => {
-        lead.solutionPack = generateLeadSolutionPack(lead, settings, getUserTierLevel());
+        lead.solutionPack = buildEvidenceSolutionPack(lead, settings, getUserTierLevel(), lead.solutionPack);
         persist();
-        report(`Rebuilt 4-phase ${activePersona.label} Solution Pack for ${lead.name}.`);
+        report(`Rebuilt evidence-based ${activePersona.label} Solution Pack for ${lead.name}.`);
       }, 'btn-soft');
       const solTierLevel = getUserTierLevel();
       const downloadPackBtn = btnWithIcon('fileText', `Download Solution Pack (.html)${solTierLevel < 4 ? ' [Agency+]' : ''}`, () => {
@@ -10949,6 +11013,7 @@ function renderBusinessPage() {
         URL.revokeObjectURL(url);
         report(`Downloaded ${slug}-solution-pack.html.`);
       }, true);
+      downloadPackBtn.disabled=!pack.matrix.length;
       solTopActs.append(progPill, regenPackBtn, downloadPackBtn);
       solHead.append(solTitleWrap, solTopActs);
 
@@ -11012,7 +11077,7 @@ function renderBusinessPage() {
 
       // 2. Problem -> Solution -> Expected Client ROI Matrix (Desktop Table + Mobile Cards)
       const matrixSec = create('div', '', 'ai-section stack');
-      matrixSec.append(create('h3', `2. Discovered Problems → Solutions → Expected ROI (${pack.matrix?.length || 0} items)`));
+      matrixSec.append(create('h3', `2. Discovered Problems → Solutions → Expected outcome (${pack.matrix?.length || 0} items)`));
       const mWrap = create('div', '', 'data-table-wrap sol-matrix-table');
       const mTable = create('table', '', 'data-table');
       const mHead = create('thead');
@@ -11035,7 +11100,7 @@ function renderBusinessPage() {
           mcTop,
           create('strong', row.problem),
           create('p', row.solution),
-          create('div', `Expected ROI: ${row.expectedOutcome}`, 'sol-matrix-roi')
+          create('div', `Expected outcome: ${row.expectedOutcome}`, 'sol-matrix-roi')
         );
         mCards.append(mc);
       }
@@ -11086,50 +11151,21 @@ function renderBusinessPage() {
       );
       propSec.append(propHead, propSubj, propBody, propActs);
 
-      solCard.append(solHead, phasesSec, matrixSec, propSec);
+      if(!pack.matrix.length){solCard.append(solHead,empty('shieldCheck','No recorded issues to plan yet','Review the business website or add a confirmed observation in AI Analysis.'),button('Review website',()=>{dossierTab='audit';renderBusinessPage();},'btn-soft'));} else solCard.append(solHead, phasesSec, matrixSec, propSec);
       tabBody.append(solCard);
     } else if (dossierTab === 'tech') {
-      const platCard = create('article', '', 'surface dossier-card');
-      platCard.append(create('h2', 'Platform & Tech Stack'));
-      platCard.append(
-        kvItem('Detected Platform', lead.platform || 'Not scanned yet'),
-        kvItem('Installed Apps & Pixels', lead.techStack?.length ? lead.techStack.join(' • ') : 'None detected yet')
-      );
-      if (lead.shopifyMeta) {
-        platCard.append(kvItem('Shopify Store Details', [
-          lead.shopifyMeta.myshopifyDomain,
-          lead.shopifyMeta.themeName && `Theme: ${lead.shopifyMeta.themeName}`,
-          lead.shopifyMeta.currency && `Currency: ${lead.shopifyMeta.currency}`
-        ].filter(Boolean).join(' · ')));
-      }
-
-      const prodCard = create('article', '', 'surface dossier-card');
-      prodCard.append(create('h2', 'Shopify Product Catalog Sample'));
-      if (lead.shopifyProducts?.length) {
-        const list = create('ul');
-        for (const p of lead.shopifyProducts) {
-          list.append(create('li', `${p.title}${p.type ? ` (${p.type})` : ''}${p.price ? ` — $${p.price}` : ''}`));
-        }
-        prodCard.append(list);
-      } else {
-        prodCard.append(create('p', 'No Shopify /products.json catalog found (or website not combed yet).', 'small'));
-      }
-      tabBody.append(platCard, prodCard);
+      const platCard=create('article','','surface dossier-card full');
+      platCard.append(create('h2','Detected technology'),create('p','Evidence from the reviewed public website. Absence of a detection is not proof that the tool is absent.','small'));
+      const rows=create('div','','dossier-tech-grid');
+      for(const [label,value] of [['Website platform',lead.platform],['Detected tools',(lead.techStack||[]).join(', ')],['Email & CRM',lead.emailMarketingCrm],['E-commerce',lead.ecommercePlatform],['Newsletter',lead.newsletterPlatform],['Forms',(lead.forms||[]).length?String(lead.forms.length)+' detected':'']])rows.append(kvItem(label,value||'Not detected'));
+      platCard.append(rows);
+      if(lead.shopifyMeta)platCard.append(kvItem('Store details',[lead.shopifyMeta.myshopifyDomain,lead.shopifyMeta.themeName,lead.shopifyMeta.currency].filter(Boolean).join(' · ')||'Not detected'));
+      tabBody.append(platCard,dossierEvidenceFindings(lead,['bugs','performance','security','seo']));
     } else if (dossierTab === 'socials') {
       const webCard = create('article', '', 'surface dossier-card');
-      webCard.append(create('h2', 'Website & Social Media Combing'));
-      const webUrlForm = create('form', '', 'inline-bar');
-      const webInput = field('Business Website URL', 'websiteUrl', lead.website, { type: 'url', placeholder: 'https://example.com' });
-      const combBtn = create('button', lead.website ? 'Deep Scan Website' : 'Save & Deep Scan');
-      webUrlForm.append(webInput, combBtn);
-      webUrlForm.onsubmit = async event => {
-        event.preventDefault();
-        let urlVal = webInput.lastChild.value.trim();
-        if (urlVal && !/^https?:\/\//i.test(urlVal)) urlVal = 'https://' + urlVal;
-        lead.website = urlVal;
-        persist();
-        if (urlVal) await enrichItemEmail(lead, combBtn);
-      };
+      webCard.append(create('h2','Social profiles'),create('p','Public profiles linked from the reviewed website. Links not detected may still exist.','small'));
+      const reviewLink=button('Review website',()=>{dossierTab='audit';renderBusinessPage();},'btn-soft');
+      webCard.append(reviewLink);
       const socialDefs = [
         ['instagram', 'Instagram', lead.instagram],
         ['facebook', 'Facebook', lead.facebook],
@@ -11153,11 +11189,10 @@ function renderBusinessPage() {
           const div = create('div', '', 'social-brand-card missing');
           const left = create('span', '', 'social-brand-left');
           left.append(iconEl(icoKey, 16), document.createTextNode(label));
-          div.append(left, create('span', 'Missing', 'pill wait'));
+          div.append(left, create('span', lead.auditReport?'Not detected':'Not checked', 'pill neutral'));
           socialsGrid.append(div);
         }
       }
-      webCard.append(webUrlForm);
       const emailSource = lead.emailSources?.[lead.email];
       if (lead.email && /^https?:\/\//i.test(emailSource || '')) {
         const proof = create('a', `Source for ${lead.email}`, 'small');
@@ -11166,7 +11201,7 @@ function renderBusinessPage() {
         proof.rel = 'noopener noreferrer';
         webCard.append(proof);
       }
-      webCard.append(create('small', 'SOCIAL MEDIA PROFILES (LINKED VS. MISSING)', 'small'), socialsGrid);
+      webCard.append(create('small', 'Public social profiles', 'small'), socialsGrid);
 
       const sigCard = create('article', '', 'surface dossier-card');
       sigCard.append(create('h2', 'Digital Presence Signals & Missing Gaps'));
@@ -11175,7 +11210,7 @@ function renderBusinessPage() {
       const addSig = (label, ok) => {
         if (ok === undefined) return;
         const p = create('span', '', ok ? 'pill' : 'pill warn');
-        p.append(iconEl(ok ? 'check' : 'x', 13), document.createTextNode(ok ? label : `Missing: ${label}`));
+        p.append(iconEl(ok ? 'check' : 'x', 13), document.createTextNode(ok ? label : `Not detected: ${label}`));
         signalList.append(p);
       };
       if (lead.website) {
@@ -11190,14 +11225,14 @@ function renderBusinessPage() {
       }
       if (!lead.email) addSig('Public Email', false);
       sigCard.append(signalList);
+      sigCard.append(create('p','If a relevant profile or contact route is not linked, verify whether it exists before recommending it. Connecting existing channels can make it easier for customers to reach the business.','small'));
       tabBody.append(webCard, sigCard);
     } else if (dossierTab === 'insights') {
       const metaCard = create('article', '', 'surface dossier-card');
-      metaCard.append(create('h2', 'Scraped Listing Metadata'));
+      metaCard.append(create('h2', 'Business information'));
       const kv = create('div', '', 'kv-grid');
       kv.append(
         kvItem('Star Rating & Reviews', [lead.rating && `${lead.rating} / 5`, lead.ratingInfo].filter(Boolean).join(' · ') || 'None'),
-        kvItem('Bing Search Rank', lead.searchRank ? `Rank #${lead.searchRank} (Page ${lead.searchPage || 1})` : 'Direct / Manual'),
         kvItem('Operating Hours', lead.openHours || 'Not listed'),
         kvItem('Coordinates', (lead.latitude && lead.longitude) ? `${lead.latitude}, ${lead.longitude}` : 'Not listed'),
         kvItem('All Discovered Emails', [...new Set([lead.email, ...(lead.emails || [])].filter(Boolean))].join(', ') || 'None'),
@@ -11262,53 +11297,21 @@ function renderBusinessPage() {
         renderBusinessPage();
       };
 
-      const timeline = create('ol', '', 'lead-activity-timeline');
-      const events = [];
-      for (const conversation of lead.threads || []) {
-        events.push({
-          type: 'sent',
-          at: Number(conversation.time) || Date.parse(conversation.time) || 0,
-          title: 'Email sent',
-          detail: [conversation.subject || 'Outreach email', conversation.to || lead.email].filter(Boolean).join(' · '),
-          id: `sent:${conversation.id || conversation.time}`
-        });
-      }
-      for (const item of lead.touchpoints || []) {
-        const at = Number(item.created_at) || Date.parse(item.created_at || '') || Number(item.time) || Date.parse(item.time || '') || 0;
-        if (item.type === 'reply') {
-          events.push({ type: 'reply', at, title: 'Reply received', detail: [item.from, item.subject, item.snippet].filter(Boolean).join(' · '), id: item.id || item.messageId || `reply:${at}` });
-        } else if (item.type === 'note') {
-          events.push({ type: 'note', at, title: 'Note added', detail: item.text || item.notes || '', id: item.id || `note:${at}` });
-        }
-      }
-      for (const call of lead.callHistory || []) {
-        const at = Number(call.time) || Date.parse(call.time || '') || 0;
-        events.push({ type: 'note', at, title: call.label || 'Call logged', detail: call.notes || '', id: `call:${call.time}:${call.outcome}` });
-      }
-      if (lead.notes) {
-        events.push({ type: 'note', at: 0, title: 'Existing note · date not recorded', detail: lead.notes, id: `legacy-note:${lead.id}` });
-      }
-      events.sort((a, b) => b.at - a.at);
-      if (!events.length) {
-        timeline.append(empty('clock', 'No activity recorded yet', 'Emails sent, replies synced from Gmail, and notes added will appear here.'));
-      } else {
-        for (const item of events.slice(0, 100)) {
-          const row = create('li', '', `lead-activity-event is-${item.type}`);
-          const marker = create('span', '', 'lead-activity-marker');
-          marker.setAttribute('aria-hidden', 'true');
-          const copy = create('div', '', 'lead-activity-copy');
-          copy.append(create('strong', item.title));
-          if (item.detail) copy.append(create('p', item.detail));
-          const date = item.at ? new Date(item.at).toLocaleString() : 'Date not recorded';
-          row.append(marker, copy, create('time', date, 'small'));
-          timeline.append(row);
-        }
+      const timeline=create('ol','','lead-activity-timeline');
+      const events=buildLeadTimeline(lead,{threadMessages:(lead.threads||[]).map(thread=>({thread,messages:messages.get(threadKey(thread))||[]}))});
+      if(!events.length)timeline.append(empty('clock','No activity recorded yet','Website reviews, AI analysis, notes and outreach will appear here.'));
+      else for(const item of events.slice(0,100)){
+        const row=create('li','','lead-activity-event is-'+item.type);
+        const marker=create('span','','lead-activity-marker');marker.setAttribute('aria-hidden','true');
+        const copy=create('div','','lead-activity-copy');
+        copy.append(create('strong',item.title));if(item.detail)copy.append(create('p',item.detail));
+        row.append(marker,copy,create('time',item.timestamp?new Date(item.timestamp).toLocaleString():'Date not recorded','small'));timeline.append(row);
       }
       activityCard.append(
         activityHead,
         create('p', account.mailbox
-          ? 'A chronological record of outreach, replies, and lead notes.'
-          : 'Sent emails and notes are shown here. Connect Gmail to sync replies.', 'small'),
+          ? 'A chronological record of website reviews, research, outreach and notes.'
+          : 'Website reviews, research and notes appear here. Connect Gmail to sync replies.', 'small'),
         noteForm,
         timeline
       );
@@ -11355,6 +11358,7 @@ function renderBusinessPage() {
       if (flow.busy) notice.append(iconEl('refresh', 16), create('span', { scan: 'Scanning available website pages', generate: 'Preparing your analysis and draft', refine: 'Refining your edited email' }[flow.busy] + '…'));
       else if (flow.error) { notice.classList.add('error'); notice.setAttribute('role','alert'); notice.append(iconEl('alertCircle',16),create('span',flow.error)); }
       else if (lead.aiBrief?.analysisState === 'fallback') { notice.classList.add('warning'); notice.append(iconEl('alertCircle',16),create('span',lead.aiBrief.analysisNote || 'Rule-based draft. Review the evidence and claims before sending.')); }
+      else if (hasDraft && lead.aiBrief.evidenceSignature!==evidenceSolutionSignature(lead)) { notice.classList.add('warning'); notice.append(iconEl('alertCircle',16),create('span','Website research may have changed since this draft. Review the latest evidence or generate an updated analysis.')); }
       else if (hasDraft) notice.append(iconEl('checkCircle',16),create('span',lead.aiBrief?.analysisNote || 'Draft ready for your review.'));
       else notice.hidden = true;
       const saveStatus = create('small', flow.saveState, 'ai-save-status');
@@ -11399,15 +11403,13 @@ function renderBusinessPage() {
       }
       if (flow.stage === 'research') {
         heading.textContent = '1. Check your research';
-        pane.append(heading, create('p', 'Start with what Jobhunta actually knows. Scan the website if you want more evidence, or continue using the saved lead.', 'small'));
+        pane.append(heading, create('p', 'Use the latest website review, captured evidence and saved lead details. Unknown information is not proof of a problem.', 'small'));
         manualEvidence.append(metric('Website', lead.website ? (scanCompleted ? 'Scanned' : 'Not checked') : 'Not captured', scanCompleted ? `${lead.crawledPages.length} captured page(s)` : 'Do not treat missing data as a confirmed problem.'), metric('Website audit', lead.auditReport?.overallScore != null ? `${lead.auditReport.overallScore}/100` : 'Not available', 'Audit findings are included when present.'), metric('Email contact', lead.email ? (lead.mxValid ? 'Domain verified' : 'Captured') : 'Not captured', 'A verified mail domain does not guarantee delivery.'));
         pane.append(manualEvidence);
-        const scan = btnWithIcon('refresh',scanCompleted ? 'Refresh website research' : 'Scan website', () => runJob('scan',async () => {
-          const found = await api('/api/enrich', emailEnrichmentPayload(lead));
-          if (!stillOwned()) return;
-          lead.scanned = true; delete lead.websiteScanError; applyEnrichmentToItem(lead, found); await saveAi();
+        const scan=btnWithIcon('shieldCheck',scanCompleted?'Refresh website review':'Review website',()=>runJob('scan',async()=>{
+          if(!await runDossierWebsiteReview(lead,lead.website))throw new Error('Website review could not finish. Open Website Audit to correct the URL or retry.');
         }),'btn-soft');
-        scan.disabled = !lead.website || Boolean(flow.busy);
+        scan.disabled=!lead.website||Boolean(flow.busy)||Boolean(reviewState?.busy);
         const actions = stepActions(null,'analyze','Continue to analysis'); actions.prepend(scan);
         if (flow.busy) for (const btn of actions.querySelectorAll('button')) btn.disabled = true;
         pane.append(actions,proofDetails());
@@ -11444,7 +11446,8 @@ function renderBusinessPage() {
             if (!result?.pitchBody || !result?.pitchSubject) throw new Error('Analysis returned no usable email draft. Try again.');
             if (result.enrichedData && result.enrichedData.websiteScanStatus !== 'unavailable') applyEnrichmentToItem(lead,result.enrichedData);
             if (result.auditReport && !lead.auditReport) lead.auditReport=result.auditReport;
-            lead.aiBrief={...result,...(previous ? {previousDraft:previous}: {})};
+            lead.aiBrief={...result,evidenceSignature:evidenceSolutionSignature(lead),...(previous ? {previousDraft:previous}: {})};
+            logDossierEvent(lead,'research_completed','AI analysis prepared',result.analysisState==='fallback'?'Rule-based draft prepared for review.':'Business evidence and outreach draft prepared.');
             flow.stage='draft'; await saveAi();
           });
         });
@@ -11509,7 +11512,7 @@ function renderBusinessPage() {
         const composer=btnWithIcon('mail','Open email composer',()=>compose(lead,null,null,{subject:lead.aiBrief.pitchSubject,body:lead.aiBrief.pitchBody}));composer.disabled=!valid;
         const bundle=btnWithIcon('fileText','Open composer with evidence',e=>launchComposeWithFullAiBundle(lead,e.currentTarget,{subject:lead.aiBrief.pitchSubject,body:lead.aiBrief.pitchBody}),'btn-soft');bundle.disabled=!valid;
         const copy=btnWithIcon('copy','Copy draft',async()=>{try{await navigator.clipboard.writeText(`${lead.aiBrief.pitchSubject}\n\n${lead.aiBrief.pitchBody}`);report('Draft copied.');}catch{}},true);
-        const pack=btnWithIcon('folder','Build solution pack',()=>{lead.solutionPack=generateLeadSolutionPack(lead,settings,getUserTierLevel());dossierTab='solution';persist();},true);
+        const pack=btnWithIcon('folder','Build solution pack',()=>{lead.solutionPack=buildEvidenceSolutionPack(lead,settings,getUserTierLevel(),lead.solutionPack);dossierTab='solution';persist();},true);
         const actions=stepActions('draft',null);actions.append(composer,bundle,copy,pack);pane.append(actions);
       }
       aiCard.append(top,steps,notice,pane);tabBody.append(aiCard);
@@ -11532,8 +11535,8 @@ function renderBusinessPage() {
       const tHead = create('div', '', 'dossier-timeline-head');
       const tTitle = create('div', '', 'stack-xs');
       tTitle.append(
-        create('h2', 'Activity & Touchpoint Timeline'),
-        create('p', 'Chronological history of emails sent, replies received, and notes added for this lead.', 'small')
+        create('h2', 'Business journey'),
+        create('p', 'See when this business was saved, reviewed, researched and contacted.', 'small')
       );
       const tControls = create('div', '', 'actions');
       const sortBtn = button(dossierTimelineSort === 'desc' ? 'Order: Newest first' : 'Order: Oldest first', () => {
@@ -11593,6 +11596,8 @@ function renderBusinessPage() {
         sort: dossierTimelineSort
       });
 
+      const summaryRow=create('div','','dossier-timeline-summary');
+      for(const [label,types] of [['Website reviews',['audit_completed']],['Research',['research_completed']],['Outreach',['email_sent','reply_received','email_bounced']],['Notes',['note']]])summaryRow.append(kvItem(label,String(events.filter(e=>types.includes(e.type)).length)));
       const listEl = create('ol', '', 'lead-timeline-list');
       if (!events.length) {
         listEl.append(create('p', 'No activity yet. Send an email or add your first note above to start tracking touchpoints.', 'small'));
@@ -11602,7 +11607,7 @@ function renderBusinessPage() {
           reply_received: 'messageCircle',
           email_bounced: 'alertTriangle',
           note: 'fileText',
-          lead_saved: 'bookmark'
+          lead_saved: 'bookmark', audit_completed:'shieldCheck', website_resolved:'globe', research_completed:'sparkles', call_logged:'phone'
         };
         for (const evt of events) {
           const item = create('li', '', `lead-timeline-item is-${evt.type}`);
@@ -11650,7 +11655,7 @@ function renderBusinessPage() {
         }
       }
 
-      timelineCard.append(tHead, noteForm, listEl);
+      timelineCard.append(tHead, summaryRow, noteForm, listEl);
       tabBody.append(timelineCard);
     }
     contentWrap.append(tabBody);
@@ -11659,9 +11664,9 @@ function renderBusinessPage() {
   // Mobile Docked Bottom Dual CTA Bar (Screen 2)
   const mobDossierCta = create('div', '', 'mob-dossier-cta');
   mobDossierCta.append(
-    button('4-Phase Pack', () => {
-      if (isSolutionPackStale(lead.solutionPack, activePersona, activeAddedTools)) {
-        lead.solutionPack = generateLeadSolutionPack(lead, settings, getUserTierLevel());
+    button('Solution plan', () => {
+      if ((isSolutionPackStale(lead.solutionPack, activePersona, activeAddedTools) || lead.solutionPack?.evidenceSignature!==evidenceSolutionSignature(lead))) {
+        lead.solutionPack = buildEvidenceSolutionPack(lead, settings, getUserTierLevel(), lead.solutionPack);
       }
       dossierTab = 'solution';
       renderBusinessPage();
@@ -11769,10 +11774,7 @@ function renderChannelOriginBanner(lead) {
   return banner;
 }
 function getBroadcastAudienceLeads(type) {
-  if (type === 'new') return leads.filter(l => l.email && !blocked(l.email) && !(l.threads?.length));
-  if (type === 'due') return leads.filter(l => l.email && !blocked(l.email) && leadStatus(l) === 'Follow-up due');
-  if (type === 'shopify') return leads.filter(l => l.email && !blocked(l.email) && l.platform === 'Shopify');
-  return leads.filter(l => l.email && !blocked(l.email));
+  return campaignAudience(leads, type, blocked, leadStatus);
 }
 
 function editTemplateModal(tpl = null) {
@@ -11806,6 +11808,7 @@ function editTemplateModal(tpl = null) {
     if (!values.name || !values.subject || !values.body) return;
     if (tpl) {
       Object.assign(tpl, values);
+      campaignDrafts.delete(campaignDraftKey(currentUser?.id, tpl.id));
       report(`Updated template "${tpl.name}".`);
     } else {
       const created = { id: crypto.randomUUID(), ...values };
@@ -11823,7 +11826,8 @@ function enrollLeadsIntoSequence(seqId, targetLeads) {
   if (!Array.isArray(settings.sequences)) settings.sequences = [];
   let added = 0;
   for (const l of targetLeads) {
-    if (!l?.id) continue;
+    if (!sequenceEligible(l, blocked)) continue;
+    if (settings.sequences.length >= 100) break;
     if (settings.sequences.some(e => e.leadId === l.id && e.seqId === seqId && e.status === 'active')) continue;
     settings.sequences.unshift({
       id: crypto.randomUUID(),
@@ -11840,7 +11844,14 @@ function enrollLeadsIntoSequence(seqId, targetLeads) {
   return added;
 }
 
-function advanceSequenceEnrollment(enrollment, seq) {
+function advanceSequenceEnrollment(enrollment, seq, expectedStep = enrollment.currentStep) {
+  if (enrollment.status !== 'active' || enrollment.currentStep !== expectedStep) return false;
+  const lead = leads.find(l => l.id === enrollment.leadId);
+  if (!sequenceEligible(lead, blocked)) {
+    enrollment.status = 'paused_outcome';
+    persist().catch(err => report(err.message, true));
+    return false;
+  }
   const nextStepNum = (enrollment.currentStep || 1) + 1;
   const nextStepObj = seq.steps.find(s => s.step === nextStepNum);
   const prevStepObj = seq.steps.find(s => s.step === enrollment.currentStep);
@@ -11852,7 +11863,8 @@ function advanceSequenceEnrollment(enrollment, seq) {
     enrollment.currentStep = nextStepNum;
     enrollment.nextDueAt = Date.now() + dayDiff * 86400000;
   }
-  persist();
+  persist().catch(err => report(err.message, true));
+  return true;
 }
 
 function renderBroadcast() {
@@ -11862,8 +11874,8 @@ function renderBroadcast() {
   const top = create('div', '', 'heading section-title');
   const titleWrap = create('div');
   titleWrap.append(
-    create('h1', 'Multichannel Campaigns, Sequences & Cold Calls'),
-    create('p', 'Plan personalized email sequences, cold calls, and social follow-ups from one campaign workspace.')
+    create('h1', 'Campaigns & Calls'),
+    create('p', 'Plan outreach, review due actions and log calls. Nothing is sent or dialed automatically from this workspace.')
   );
   const topActs = create('div', '', 'actions');
   topActs.append(
@@ -11878,9 +11890,9 @@ function renderBroadcast() {
 
   const viewTabs = create('div', '', 'seq-tabs');
   for (const [vKey, ico, lbl] of [
-    ['sequences', 'layers', '5 Multichannel Sequences (Email + Call + DM)'],
-    ['broadcast', 'send', '1-Click Email Broadcast'],
-    ['playbook', 'sparkles', 'Cold Email & Cold Call Playbook']
+    ['sequences', 'layers', 'Sequences'],
+    ['broadcast', 'send', 'Email campaigns'],
+    ['playbook', 'sparkles', 'Call playbook']
   ]) {
     const b = btnWithIcon(ico, lbl, () => { campaignView = vKey; renderBroadcast(); }, campaignView === vKey ? '' : 'btn-soft', 14);
     viewTabs.append(b);
@@ -11891,14 +11903,19 @@ function renderBroadcast() {
 
     // Left: 5 Pre-Built Multichannel Sequences
     const seqCatalogCard = create('article', '', 'surface card-pad stack');
-    seqCatalogCard.append(create('h2', '5 Proven Multichannel Sequences'), create('p', 'Select a sequence, choose a target audience or folder, and enroll prospects.', 'small'));
+    seqCatalogCard.append(create('h2', 'Sequence templates'), create('p', 'Select a sequence, choose a target audience or folder, and enroll prospects.', 'small'));
     const currentSeq = SALES_SEQUENCES_CATALOG.find(s => s.id === selectedSeqId) || SALES_SEQUENCES_CATALOG[0];
     selectedSeqId = currentSeq.id;
 
     for (const seq of SALES_SEQUENCES_CATALOG) {
       const active = seq.id === selectedSeqId;
       const card = create('div', '', 'tpl-card' + (active ? ' active' : ''));
-      card.onclick = () => { selectedSeqId = seq.id; renderBroadcast(); };
+      card.setAttribute('role', 'button');
+      card.tabIndex = 0;
+      card.setAttribute('aria-pressed', String(active));
+      const choose = () => { selectedSeqId = seq.id; renderBroadcast(); };
+      card.onclick = choose;
+      card.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); choose(); } };
       const h = create('div', '', 'heading');
       h.style.margin = '0 0 6px';
       h.append(create('strong', seq.name), create('span', seq.badge, 'pill'));
@@ -11924,13 +11941,13 @@ function renderBroadcast() {
     const enrollCard = create('article', '', 'surface card-pad stack');
     enrollCard.append(create('h2', `Enroll Leads in "${currentSeq.name}"`));
 
-    const hotLeads = leads.filter(l => scoreLead(l, settings, getUserTierLevel()).score >= 68 && l.classification !== 'bounced' && l.classification !== 'unsubscribe');
-    const allContactable = leads.filter(l => (l.email || l.phone) && l.classification !== 'bounced' && l.classification !== 'unsubscribe');
+    const allContactable = leads.filter(l => sequenceEligible(l, blocked));
+    const hotLeads = allContactable.filter(l => scoreLead(l, settings, getUserTierLevel()).score >= 68);
     const folderNames = [...new Set(leads.map(l => (l.folder || '').trim()).filter(Boolean))];
     const audOpts = {
       hot: `Hot & Warm Leads — AI Score 68+ (${hotLeads.length})`,
       all_contactable: `All Contactable Leads — Email or Phone (${allContactable.length})`,
-      ...Object.fromEntries(folderNames.map(f => [`folder:${f}`, `Folder: ${f} (${leads.filter(l => (l.folder || '').trim() === f).length})`]))
+      ...Object.fromEntries(folderNames.map(f => [`folder:${f}`, `Folder: ${f} (${allContactable.filter(l => (l.folder || '').trim() === f).length})`]))
     };
     const audSel = selectField('Target Prospect List', 'seqAud', audOpts, 'hot');
     const enrollBtn = btnWithIcon('zap', 'Enroll Prospects into Sequence', () => {
@@ -11940,32 +11957,32 @@ function renderBroadcast() {
         ? hotLeads
         : val === 'all_contactable'
           ? allContactable
-          : leads.filter(l => (l.folder || '').trim() === val.slice(7));
+          : allContactable.filter(l => (l.folder || '').trim() === val.slice(7));
       if (!chosen.length) { report('No eligible leads in the selected list.', true); return; }
       const count = enrollLeadsIntoSequence(currentSeq.id, chosen);
       renderBroadcast();
-      report(count ? `Enrolled ${count} prospect(s) into "${currentSeq.name}"!` : 'Selected prospects are already active in this sequence.');
+      report(count ? `Enrolled ${count} prospect(s) into "${currentSeq.name}". Review each due step manually.` : 'No new enrollments: selected prospects are already active or the 100-record sequence limit was reached.');
     });
     enrollCard.append(audSel, enrollBtn);
 
     // Active Touchpoint Execution Queue
     const queueCard = create('article', '', 'surface card-pad stack');
     const activeEnrollments = (settings.sequences || []).filter(e => e.status === 'active');
-    const dueEnrollments = activeEnrollments.filter(item => !item.nextDueAt || item.nextDueAt <= Date.now());
+    const eligibleEnrollments = activeEnrollments.filter(e => !sequencePauseReason(leads.find(l => l.id === e.leadId), blocked));
+    const dueEnrollments = eligibleEnrollments.filter(item => !item.nextDueAt || item.nextDueAt <= Date.now());
+    const heldCount = activeEnrollments.length - eligibleEnrollments.length;
     queueCard.append(
       create('h2', `Due Touchpoints (${dueEnrollments.length})`),
-      create('p', 'Execute email, phone call, and DM steps. Sequences automatically pause when a lead replies or bounces.', 'small')
+      create('p', 'Review each email, phone call or DM step. Leads with replies, declined requests or invalid contacts are held back.', 'small'),
+      ...(heldCount ? [create('p', `${heldCount} enrollment(s) held because the lead is unavailable or outreach has stopped.`, 'small')] : [])
     );
     if (dueEnrollments.length) {
       const qWrap = create('div', '', 'stack');
       for (const enr of dueEnrollments.slice(0, 25)) {
         const lead = leads.find(l => l.id === enr.leadId);
         const seq = SALES_SEQUENCES_CATALOG.find(s => s.id === enr.seqId) || SALES_SEQUENCES_CATALOG[0];
-        if (!lead) continue;
-        if (lead.replied || ['interested', 'bounced', 'unsubscribe', 'declined'].includes(lead.classification)) {
-          enr.status = 'paused_outcome';
-          continue;
-        }
+        if (!lead || !sequenceEligible(lead, blocked)) continue;
+        const expectedStep = enr.currentStep;
         const stepObj = seq.steps.find(s => s.step === enr.currentStep) || seq.steps[0];
         const row = create('div', '', 'seq-step-row');
         row.style.justifyContent = 'space-between';
@@ -11977,7 +11994,10 @@ function renderBroadcast() {
         );
         const acts = create('div', '', 'actions');
         if (stepObj.channel === 'email') {
-          acts.append(btnWithIcon('mail', 'Send Email', () => {
+          const emailAction = btnWithIcon('mail', 'Review email', () => {
+            if (!sequenceEligible(lead, blocked) || !campaignAudience([lead], 'contactable', blocked, leadStatus).length || !account.mailbox) {
+              report('A usable saved email and connected Gmail account are required.', true); return;
+            }
             const step = enr.currentStep;
             compose(lead, null, null, {
               subject: interpolateTemplate(stepObj.subject || '', lead),
@@ -11986,30 +12006,41 @@ function renderBroadcast() {
                 if (enr.status === 'active' && enr.currentStep === step) advanceSequenceEnrollment(enr, seq);
               }
             });
-          }, 'btn-soft', 13));
+          }, 'btn-soft', 13);
+          emailAction.disabled = !account.mailbox || !campaignAudience([lead], 'contactable', blocked, leadStatus).length;
+          acts.append(emailAction);
         } else if (stepObj.channel === 'call') {
-          acts.append(btnWithIcon('phone', 'Call & Script', () => {
-            openColdCallCockpit(lead, () => {
-              advanceSequenceEnrollment(enr, seq);
+          const callAction = btnWithIcon('phone', 'Call & Script', () => {
+            openColdCallCockpit(lead, code => {
+              if (code === 'booked_meeting' || code === 'wrong_number' || code === 'connected_followup') {
+                enr.status = 'paused_outcome';
+                persist().catch(err => report(err.message, true));
+              } else advanceSequenceEnrollment(enr, seq, expectedStep);
               renderBroadcast();
             });
-          }, '', 13));
+          }, '', 13);
+          callAction.disabled = !validCallPhone(lead.phone) || lead.phoneStatus === 'invalid_phone';
+          acts.append(callAction);
         } else {
-          acts.append(btnWithIcon('copy', 'Copy DM & Complete', async () => {
+          acts.append(btnWithIcon('copy', 'Copy DM', async () => {
             try { await navigator.clipboard.writeText(interpolateTemplate(stepObj.body || '', lead)); }
             catch { report('Could not copy the message.', true); return; }
-            advanceSequenceEnrollment(enr, seq);
-            renderBroadcast();
-            report(`Copied DM message for ${lead.name} & advanced sequence!`);
+            report(`Draft copied for ${lead.name}. Mark sent only after you send it yourself.`);
           }, 'btn-soft', 13));
+          acts.append(button('Mark DM sent', () => {
+            if (!window.confirm('Confirm you sent this DM to the selected business.')) return;
+            advanceSequenceEnrollment(enr, seq, expectedStep); renderBroadcast();
+          }, true));
         }
-        acts.append(button('Skip', () => { advanceSequenceEnrollment(enr, seq); renderBroadcast(); }, true));
+        acts.append(button('Skip step', () => { if (window.confirm('Skip this touchpoint without contacting the business?')) { advanceSequenceEnrollment(enr, seq, expectedStep); renderBroadcast(); } }, true));
         row.append(info, acts);
         qWrap.append(row);
       }
       queueCard.append(qWrap);
-    } else if (activeEnrollments.length) {
-      queueCard.append(create('p', 'Your remaining touchpoints are scheduled for a later date.', 'small'));
+    } else if (eligibleEnrollments.length) {
+      queueCard.append(create('p', 'Your remaining eligible touchpoints are scheduled for a later date.', 'small'));
+    } else if (heldCount) {
+      queueCard.append(create('p', 'No eligible touchpoints are due. Held leads will not be contacted from this queue.', 'small'));
     } else {
       queueCard.append(empty('layers', 'No active sequence touchpoints yet', 'Enroll a folder or your Hot AI-Scored leads above to start booking meetings.'));
     }
@@ -12064,6 +12095,12 @@ function renderBroadcast() {
 
   const tplList = create('div', '', 'stack');
   const currentTpl = settings.templates.find(t => t.id === selectedBroadcastTplId) || settings.templates[0];
+  if (!currentTpl) {
+    leftCard.append(empty('mail', 'No templates', 'Create a template before preparing a campaign.'));
+    grid.append(leftCard);
+    container.replaceChildren(top, viewTabs, grid);
+    return;
+  }
   selectedBroadcastTplId = currentTpl.id;
   const tplStyles = [
     ['fileText', 'mint'],
@@ -12103,7 +12140,9 @@ function renderBroadcast() {
     );
     if (settings.templates.length > 1) {
       footActs.append(button('Delete', () => {
+        if (!window.confirm(`Delete the template "${tpl.name}"?`)) return;
         settings.templates.splice(idx, 1);
+        campaignDrafts.delete(campaignDraftKey(currentUser?.id, tpl.id));
         if (selectedBroadcastTplId === tpl.id) selectedBroadcastTplId = settings.templates[0]?.id || '';
         persist();
         report(`Deleted template "${tpl.name}".`);
@@ -12129,7 +12168,7 @@ function renderBroadcast() {
   const shopifyOnly = getBroadcastAudienceLeads('shopify');
 
   const audSelect = selectField('Recipients', 'audience', {
-    verified: `All Verified Leads (${allVerified.length})`,
+    verified: `Mail-domain or reply verified (${allVerified.length})`,
     new: `Ready to Email / Not Contacted (${newOnly.length})`,
     due: `Follow-up Due Leads (${dueOnly.length})`,
     shopify: `Shopify Stores with Email (${shopifyOnly.length})`
@@ -12137,12 +12176,22 @@ function renderBroadcast() {
   audSelect.lastChild.onchange = e => { broadcastAudience = e.target.value; renderBroadcast(); };
 
   const targetLeads = getBroadcastAudienceLeads(broadcastAudience);
-  const sampleLead = targetLeads[0] || { name: 'TechCorp Solutions', city: 'Lagos', industry: 'Technology' };
-
-  const subjectInput = field('Subject Preview', 'subj', interpolateTemplate(currentTpl.subject, sampleLead));
-  const bodyInput = field('Message Template', 'body', interpolateTemplate(currentTpl.body, { name: '{{business_name}}', city: '{{city}}', industry: '{{industry}}' }), { type: 'textarea' });
+  const draftKey = campaignDraftKey(currentUser?.id, currentTpl.id);
+  const draft = campaignDrafts.get(draftKey) || { subject: currentTpl.subject, body: currentTpl.body, attachments: [] };
+  campaignDrafts.set(draftKey, draft);
+  const subjectInput = field('Subject template', 'subj', draft.subject);
+  const bodyInput = field('Message template', 'body', draft.body, { type: 'textarea', maxLength: 16000 });
+  subjectInput.lastChild.oninput = e => { draft.subject = e.target.value; };
+  bodyInput.lastChild.oninput = e => { draft.body = e.target.value; };
   bodyInput.lastChild.style.minHeight = '140px';
-  const broadcastAtts = createAttachmentPicker();
+  const broadcastAtts = createAttachmentPicker(draft.attachments || (draft.attachments = []));
+  const consentLabel = create('label', '', 'small');
+  consentLabel.style.cssText = 'display:flex;align-items:flex-start;gap:8px;cursor:pointer';
+  const consentCheck = create('input');
+  consentCheck.type = 'checkbox';
+  consentCheck.style.cssText = 'width:auto;flex:0 0 auto;margin-top:3px';
+  consentLabel.append(consentCheck, document.createTextNode(' I confirm these recipients have given permission to receive this campaign.'));
+  const templateHint = create('p', 'Use {{business_name}}, {{city}}, {{industry}}, {{your_name}} and {{your_service}} for recipient-specific content.', 'small');
 
   const progressText = create('p', '', 'small');
   const activeBroadcastTier = getActiveTier();
@@ -12169,24 +12218,46 @@ function renderBroadcast() {
       ? 'Sending Campaign…'
       : `Send Campaign (${cappedLeads.length} of ${targetLeads.length})${activeBroadcastTier.level < 3 ? ' · Pro+' : ''}`,
     async () => {
+      if (broadcastSending) return;
       if (!requireTier(3, 'Email Broadcast Campaigns', 'Send personalized multi-recipient Gmail broadcast campaigns on Gold (Pro) and above.')) return;
       if (!account.mailbox) { report('Connect your Gmail account in Settings first.', true); return; }
-      if (!cappedLeads.length) { report('No eligible recipients with verified emails in this audience.', true); return; }
+      if (!cappedLeads.length) { report('No eligible recipients in this audience.', true); return; }
+      if (!consentCheck.checked) { report('Confirm that each recipient has given permission before sending.', true); return; }
       const rawSubj = subjectInput.lastChild.value.trim();
       const rawBody = bodyInput.lastChild.value.trim();
       if (!rawSubj || !rawBody) { report('Enter a campaign subject and message.', true); return; }
-
+      if (!window.confirm(`Send this campaign to ${cappedLeads.length} recipients using ${account.mailbox}? Only proceed for authorized recipients.`)) return;
+      const runOwner = currentUser?.id;
+      const runMailbox = account.mailbox;
+      const runAudience = broadcastAudience;
       broadcastSending = true;
       sendBtn.disabled = true;
       let sentCount = 0;
       let failedCount = 0;
       let limitStopped = false;
+      let pausedReason = '';
+      let unknownCount = 0;
+      const setProgress = text => {
+        broadcastProgress = { userId: runOwner, text };
+        progressText.textContent = text;
+        const connectedProgress = $('#broadcast-content .campaign-progress');
+        if (connectedProgress) connectedProgress.textContent = text;
+      };
       const attachments = broadcastAtts.getAttachments();
 
       for (let i = 0; i < cappedLeads.length; i++) {
+        if (currentUser?.id !== runOwner || account.mailbox !== runMailbox) {
+          pausedReason = 'The active mailbox or workspace changed.';
+          break;
+        }
         const lead = cappedLeads[i];
-        progressText.textContent = `Sending ${i + 1} of ${cappedLeads.length}: ${lead.name} (${lead.email})…`;
-        const finalSubj = interpolateTemplate(currentTpl.subject, lead);
+        // Check eligibility again before a network operation; a reply or suppression may have arrived.
+        if (!campaignAudience([lead], runAudience, blocked, leadStatus).length) {
+          failedCount++;
+          continue;
+        }
+        setProgress(`Sending ${i + 1} of ${cappedLeads.length}: ${lead.name}.`);
+        const finalSubj = interpolateTemplate(rawSubj, lead);
         const finalBody = interpolateTemplate(rawBody, lead)
           .replace(/\[your name\]/gi, settings.senderName || 'Team')
           .replace(/\[your service\]/gi, settings.senderService || 'our services')
@@ -12199,47 +12270,58 @@ function renderBroadcast() {
             body: finalBody,
             attachments,
             templateName: currentTpl.name,
+            campaign: true,
+            consentConfirmed: true,
             requestId: crypto.randomUUID()
           });
+          if (currentUser?.id !== runOwner || account.mailbox !== runMailbox) {
+            pausedReason = 'The active mailbox or workspace changed. Review Gmail Sent before continuing.';
+            unknownCount++;
+            break;
+          }
           if (!lead.threads) lead.threads = [];
           lead.threads.push({ id: sent.threadId, mailbox: account.mailbox, subject: finalSubj, time: Date.now(), to: lead.email });
           if (!lead.due && settings.defaultFollowUpDays > 0) lead.due = futureDateString(settings.defaultFollowUpDays);
           if (currentUser?.usage) currentUser.usage.emailsToday = (currentUser.usage.emailsToday || 0) + 1;
           sentCount++;
         } catch (err) {
-          failedCount++;
-          if (err.message.includes('limit')) {
+          const msg = String(err?.message || '');
+          if (/limit|allowance|quota/i.test(msg)) {
             limitStopped = true;
-            progressText.textContent = `Stopped at your plan’s daily email cap. ${cappedLeads.length - i} recipients were not sent; try them after the allowance resets.`;
-            report(err.message, true);
+            pausedReason = 'Daily email allowance reached.';
             break;
           }
+          // Never equate a transport/unknown provider response with a failed delivery.
+          unknownCount++;
+          pausedReason = 'A send could not be confirmed. Review Gmail Sent and Settings before retrying.';
+          report(msg || pausedReason, true);
+          break;
         }
       }
       broadcastSending = false;
       broadcastAtts.clear();
-      persist();
-      pushNotification({
-        icon: 'megaphone',
-        tone: failedCount ? 'amber' : 'blue',
-        title: `${limitStopped ? 'Broadcast paused at plan limit' : 'Broadcast campaign complete'} (${sentCount} sent)`,
-        sub: `${currentTpl.name} · ${sentCount} delivered${failedCount ? `, ${failedCount} failed` : ''}${limitStopped ? ` · ${cappedLeads.length - sentCount} not sent` : ''}`,
-        targetHash: '#inbox'
-      });
-      if (!limitStopped) {
-        progressText.textContent = cappedForPlan
-          ? `Campaign sent ${sentCount}${failedCount ? `; ${failedCount} failed` : ''}. ${targetLeads.length - cappedLeads.length} recipients were held by the plan/settings cap.`
-          : `Campaign sent ${sentCount}${failedCount ? `; ${failedCount} failed` : ''}.`;
-        report(`Campaign finished: ${sentCount} sent, ${failedCount} failed${cappedForPlan ? `; ${targetLeads.length - cappedLeads.length} were held by the plan/settings cap` : ''}.`);
-      }
+      if (currentUser?.id !== runOwner) return;
+      const remaining = Math.max(0, cappedLeads.length - sentCount - failedCount - unknownCount);
+      const summary = `Campaign: ${sentCount} accepted by Gmail${failedCount ? `, ${failedCount} skipped` : ''}${unknownCount ? `, ${unknownCount} unconfirmed` : ''}${remaining ? `, ${remaining} not attempted` : ''}${cappedForPlan ? `, ${targetLeads.length - cappedLeads.length} held by plan/settings` : ''}.${pausedReason ? ' ' + pausedReason : ''}`;
+      setProgress(summary);
+      persist().catch(err => report('Campaign records were saved locally but sync failed: ' + err.message, true));
+      pushNotification({icon: 'megaphone', tone: pausedReason || failedCount ? 'amber' : 'blue',
+        title: limitStopped ? 'Campaign paused at plan limit' : pausedReason ? 'Campaign paused' : 'Campaign complete',
+        sub: summary, targetHash: '#inbox'});
+      report(summary, Boolean(pausedReason));
     }
   );
-  sendBtn.disabled = broadcastSending || !cappedLeads.length;
+  progressText.classList.add('campaign-progress');
+  progressText.setAttribute('aria-live', 'polite');
+  if (broadcastProgress?.userId === currentUser?.id) progressText.textContent = broadcastProgress.text;
+  sendBtn.disabled = broadcastSending || !cappedLeads.length || !account.mailbox || activeBroadcastTier.level < 3 || !consentCheck.checked;
+  consentCheck.onchange = () => { sendBtn.disabled = broadcastSending || !cappedLeads.length || !account.mailbox || activeBroadcastTier.level < 3 || !consentCheck.checked; };
   if (!account.mailbox) {
     progressText.textContent = 'Connect your Gmail account in Settings to send campaigns.';
   }
 
-  rightCard.append(tplSelect, audSelect, subjectInput, bodyInput, broadcastAtts.el, progressText, sendBtn);
+  if (activeBroadcastTier.level < 3) rightCard.append(create('p', 'Email campaigns require the Gold (Pro) plan.', 'small'));
+  rightCard.append(tplSelect, audSelect, subjectInput, bodyInput, templateHint, broadcastAtts.el, consentLabel, progressText, sendBtn);
   grid.append(leftCard, rightCard);
   container.replaceChildren(top, viewTabs, grid);
 }
@@ -12253,7 +12335,7 @@ function getInboxGroups() {
   const allItems = outgoing().filter(item => item.conversation.mailbox === account.mailbox);
   const byEmail = new Map();
   for (const entry of allItems) {
-    const emailAddr = norm(entry.conversation.to || entry.lead.email) || threadKey(entry.conversation);
+    const emailAddr = inboxGroupKey(entry.conversation, entry.lead);
     let group = byEmail.get(emailAddr);
     if (!group) {
       group = {
@@ -12264,6 +12346,10 @@ function getInboxGroups() {
         latestTime: 0,
         latestEntry: entry,
         hasReply: false,
+        hasAutomatic: false,
+        hasBounce: false,
+        hasReview: false,
+        sentCount: 0,
         unread: false,
         messages: []
       };
@@ -12278,8 +12364,13 @@ function getInboxGroups() {
       group.latestEntry = entry;
       group.lead = entry.lead;
     }
-    if (entry.conversation.unread) group.unread = true;
-    if (tMsgs.some(m => !m.sent) || entry.lead.replied) group.hasReply = true;
+    const flags = messages.has(threadKey(entry.conversation)) ? inboxThreadFlags(tMsgs) : (entry.conversation.inboxFlags || {});
+    if (entry.conversation.unread && flags.hasReply) group.unread = true;
+    group.hasReply ||= Boolean(flags.hasReply);
+    group.hasAutomatic ||= Boolean(flags.hasAutomatic);
+    group.hasBounce ||= Boolean(flags.hasBounce);
+    group.hasReview ||= Boolean(flags.hasReview);
+    group.sentCount += flags.sentCount ?? 1;
   }
 
   // Merge and chronologically sort all messages per email address
@@ -12305,6 +12396,9 @@ function renderInbox() {
   const container = $('#inbox-content');
   if (!container) return;
 
+  const focusedReply = document.activeElement?.matches('#inbox-content .reply-input-row textarea') ? document.activeElement : null;
+  const focusedDraftKey = focusedReply?.dataset.inboxDraftKey;
+  const selection = focusedReply ? [focusedReply.selectionStart, focusedReply.selectionEnd, focusedReply.scrollTop] : null;
   const top = create('div', '', 'heading section-title inbox-page-header');
   const titleWrap = create('div');
   const statusPill = create('span', '', account.mailbox ? 'pill' : 'pill wait');
@@ -12325,8 +12419,19 @@ function renderInbox() {
   top.append(titleWrap, topActions);
 
   if (!account.mailbox) {
-    container.replaceChildren(top, empty('mail', 'Connect your Gmail account', 'Go to Settings to connect your Gmail account and view replies here.'));
+    container.classList.remove('mob-thread-active');
+    for (const action of topActions.querySelectorAll('button')) action.disabled = true;
+    const disconnected = empty('mail', 'Connect your Gmail account', 'Connect Gmail to view conversations, send emails and receive replies.');
+    disconnected.append(btnWithIcon('settings', 'Connect Gmail in Settings', () => { settingsTab = 'integrations'; location.hash = '#settings'; }, 'btn-soft'));
+    container.replaceChildren(top, disconnected);
     return;
+  }
+  if (refreshing) topActions.lastElementChild.disabled = true;
+  if (inboxRefreshError) {
+    const alert = create('p', inboxRefreshError, 'small');
+    alert.setAttribute('role', 'status');
+    alert.style.cssText = 'color:var(--muted);margin:0';
+    titleWrap.append(alert);
   }
 
   const allGroups = getInboxGroups();
@@ -12347,11 +12452,13 @@ function renderInbox() {
     return true;
   });
 
-  // Resolve selected group (accepts either email key or legacy threadKey)
-  let activeGroup = allGroups.find(g => g.key === selectedInboxKey || g.entries.some(e => threadKey(e.conversation) === selectedInboxKey));
-  if (!activeGroup && filteredGroups[0]) {
-    activeGroup = filteredGroups[0];
-    selectedInboxKey = activeGroup.key;
+  // Resolve only visible groups. Never leave a composer attached to a hidden search result.
+  const activeGroup = resolveInboxSelection(allGroups, filteredGroups, selectedInboxKey, inboxFilter === 'all' && !searchTerm);
+  if (activeGroup) selectedInboxKey = activeGroup.key;
+  else if (selectedInboxKey) {
+    selectedInboxKey = null;
+    mobileInboxView = 'list';
+    mobileContextOpen = false;
   }
 
   const isThreadActive = mobileInboxView === 'thread' && Boolean(activeGroup);
@@ -12408,9 +12515,12 @@ function renderInbox() {
 
       const rBadges = create('div', '', 'actions');
       rBadges.style.marginTop = '5px';
-      if (group.unread) rBadges.append(create('span', 'New Reply', 'pill'));
+      if (group.unread) rBadges.append(create('span', 'New reply', 'pill'));
       else if (group.hasReply) rBadges.append(create('span', 'Replied', 'pill'));
-      else rBadges.append(create('span', `${Math.max(1, group.messages.length)} sent`, 'pill neutral'));
+      if (group.hasBounce) rBadges.append(create('span', 'Delivery failure', 'pill warn'));
+      if (group.hasAutomatic) rBadges.append(create('span', 'Automatic reply', 'pill neutral'));
+      if (group.hasReview) rBadges.append(create('span', 'Unverified sender', 'pill wait'));
+      if (!group.hasReply && !group.hasBounce && !group.hasAutomatic && !group.hasReview) rBadges.append(create('span', String(Math.max(1, group.sentCount)) + ' sent', 'pill neutral'));
       if (lead.platform && lead.platform !== 'Custom / Website') {
         rBadges.append(create('span', lead.platform, 'pill neutral'));
       }
@@ -12418,6 +12528,10 @@ function renderInbox() {
 
       body.append(rTop, rSub, rPrev, rBadges);
       rowEl.append(makeAvatar(lead), body);
+      rowEl.setAttribute('role', 'button');
+      rowEl.tabIndex = 0;
+      rowEl.setAttribute('aria-pressed', String(Boolean(isSelected)));
+      rowEl.onkeydown = ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); rowEl.click(); } };
       rowEl.onclick = async () => {
         selectedInboxKey = group.key;
         mobileInboxView = 'thread';
@@ -12428,10 +12542,13 @@ function renderInbox() {
         }
         if (clearedUnread) persist();
         renderInbox();
-        try {
-          await Promise.allSettled(group.entries.map(e => syncThread(e.lead, e.conversation)));
-          renderInbox();
-        } catch {}
+        const userId = currentUser?.id, mailbox = account.mailbox;
+        const results = await Promise.allSettled(group.entries.map(e => syncThread(e.lead, e.conversation)));
+        if (!sameInboxContext(currentUser?.id, account.mailbox, userId, mailbox)) return;
+        if (results.some(result => result.status === 'rejected')) {
+          inboxRefreshError = 'Could not refresh all messages. Check Gmail and retry.';
+        }
+        renderInbox();
       };
       itemsWrap.append(rowEl);
     }
@@ -12497,8 +12614,9 @@ function renderInbox() {
     const mobStrip = create('div', '', 'inbox-mob-strip');
     const mobStripPills = create('div', '', 'inbox-mob-strip-pills');
     if (lead.website) {
-      const perfScore = getLeadPerformanceScore(lead);
-      mobStripPills.append(create('span', `Audit ${perfScore}/100`, perfScore < 60 ? 'pill warn' : perfScore < 78 ? 'pill wait' : 'pill'));
+      const perfScore = inboxAuditScore(lead);
+      if (perfScore === null) mobStripPills.append(create('span', 'Not audited', 'pill neutral'));
+      else mobStripPills.append(create('span', `Audit ${perfScore}/100`, perfScore < 60 ? 'pill warn' : perfScore < 78 ? 'pill wait' : 'pill'));
     } else {
       mobStripPills.append(create('span', 'No Website', 'pill warn'));
     }
@@ -12533,7 +12651,7 @@ function renderInbox() {
         mSender.append(senderMeta);
         mHead.append(mSender);
         if (!m.sent) {
-          mHead.append(create('span', 'Client Reply', 'pill'));
+          mHead.append(create('span', inboxMessageLabel(m), m.kind === 'bounce' ? 'pill warn' : m.kind === 'reply' ? 'pill' : 'pill neutral'));
         }
         mail.append(mHead, create('p', m.body));
         msgsWrap.append(mail);
@@ -12553,7 +12671,9 @@ function renderInbox() {
     }
 
     const replyForm = create('form', '', 'reply-box-wrap');
-    const replyAtts = createAttachmentPicker();
+    const draftStoreKey = inboxDraftKey(currentUser?.id, account.mailbox, activeGroup.key);
+    const draft = getInboxDraft(inboxDrafts, draftStoreKey);
+    const replyAtts = createAttachmentPicker(draft.attachments, () => { draft.requestId = null; draft.error = ''; });
     const attBar = replyAtts.el.querySelector('.attach-bar');
     const attBtn = attBar?.querySelector('button');
     const attInput = attBar?.querySelector('input[type="file"]');
@@ -12571,17 +12691,20 @@ function renderInbox() {
       if (isSolutionPackStale(lead.solutionPack, activePersona, activeAddedTools)) {
         lead.solutionPack = generateLeadSolutionPack(lead, settings, getUserTierLevel());
       }
+      if (draft.sending || (replyBox.value.trim() && !confirm('Replace the current reply with the proposal?'))) return;
       replyBox.value = lead.solutionPack.replyProposalBody;
+      updateInboxDraft(draft, replyBox.value, { usedCopilot: false });
       replyBox.focus();
       report(`Loaded 4-phase Solution Pack proposal for ${lead.name} into reply box.`);
     }, 'btn-soft', 13);
     const attachProofBtn = btnWithIcon('fileText', 'Attach Research Proof', () => {
       if (!requireTier(2, 'Attach Visual Research Evidence Report', 'Attach visual research reports and files directly in Gmail on Silver (Starter) and above.')) return;
       const att = makeResearchHtmlAttachment(lead);
-      replyAtts.addFilePayload(att);
+      if (draft.sending || !replyAtts.addFilePayload(att)) return;
       if (!replyBox.value.trim()) {
         replyBox.value = `Hi ${lead.name} team,\n\nI’ve attached our visual Research & Audit Evidence report (${att.filename}) showing the exact pages, links, and visuals we reviewed on your site.\n\nLet me know if you have any questions!\n\nBest,\n${settings.senderName || currentUser?.name || ''}`;
       }
+      updateInboxDraft(draft, replyBox.value);
       replyBox.focus();
       report(`Attached ${att.filename} to reply.`);
     }, 'btn-soft', 13);
@@ -12592,15 +12715,24 @@ function renderInbox() {
     replyBox.placeholder = `Write a reply…`;
     replyBox.required = true;
     const latestMessage = unifiedMsgs.at(-1);
-    const replyConversation = latestMessage?._conversation || conversation;
-    const draftKey = JSON.stringify([threadKey(replyConversation), latestMessage?.id]);
-    replyBox.value = inboxCopilotDrafts.get(draftKey) || '';
-    replyBox.addEventListener('input', () => {
-      if (inboxCopilotDrafts.has(draftKey)) inboxCopilotDrafts.set(draftKey, replyBox.value);
-    });
+    const replyConversation = unifiedMsgs.findLast(m => m.kind === 'reply' || (m.sent && m.kind === 'sent'))?._conversation || conversation;
+    const draftKey = JSON.stringify([threadKey(replyConversation), latestMessage?.id]); // Copilot metrics are message-scoped.
+    replyBox.dataset.inboxDraftKey = draftStoreKey;
+    replyBox.setAttribute('aria-label', 'Write a reply');
+    replyBox.value = draft.text;
+    replyBox.disabled = draft.sending;
+    replyBox.addEventListener('input', () => { updateInboxDraft(draft, replyBox.value); });
     const sendReplyBtn = create('button', '', 'reply-send-btn');
     sendReplyBtn.type = 'submit';
-    sendReplyBtn.append(iconEl('send', 14), document.createTextNode('Send'));
+    sendReplyBtn.disabled = draft.sending;
+    sendReplyBtn.append(iconEl('send', 14), document.createTextNode(draft.sending ? 'Sending…' : 'Send'));
+    if (draft.sending) {
+      loadSolutionBtn.disabled = true;
+      attachProofBtn.disabled = true;
+      if (attBtn) attBtn.disabled = true;
+      if (attInput) attInput.disabled = true;
+      for (const b of attChips?.querySelectorAll('button') || []) b.disabled = true;
+    }
     inputRow.append(replyBox, sendReplyBtn);
 
     if (latestMessage?.kind === 'reply' && !latestMessage.sent && latestMessage.body?.trim()) {
@@ -12618,8 +12750,9 @@ function renderInbox() {
           preview.append(create('summary', 'Preview suggested reply'), create('p', suggestion.draft));
           output.append(preview, button('Use suggested reply', () => {
             if (replyBox.value.trim() && !confirm('Replace the current reply with this suggestion?')) return;
+            if (draft.sending) return;
             replyBox.value = suggestion.draft;
-            inboxCopilotDrafts.set(draftKey, replyBox.value);
+            updateInboxDraft(draft, replyBox.value, { usedCopilot: true });
             replyBox.focus();
           }, true));
         }
@@ -12679,49 +12812,54 @@ function renderInbox() {
     replyForm.append(chipsRow);
     if (attChips) replyForm.append(attChips);
     replyForm.append(inputRow);
+    if (draft.error) { const notice = create('p', draft.error, 'small'); notice.setAttribute('role', 'alert'); replyForm.append(notice); }
 
     replyForm.onsubmit = async event => {
       event.preventDefault();
-      const text = replyBox.value.trim();
+      const userId = currentUser?.id, mailbox = account.mailbox;
+      if (!replyForm.isConnected || selectedInboxKey !== activeGroup.key || draft.sending || !mailbox || location.hash !== '#inbox') return;
+      updateInboxDraft(draft, replyBox.value);
+      const text = draft.text.trim();
       if (!text) return;
-      const targetConv = unifiedMsgs.at(-1)?._conversation || conversation;
+      const targetConv = replyConversation;
       const targetThreadMsgs = messages.get(threadKey(targetConv)) || [];
-      const lastIncoming = targetThreadMsgs.findLast(m => m.kind === 'reply');
-      const replyTarget = lastIncoming || targetThreadMsgs.at(-1);
+      const replyTarget = targetThreadMsgs.findLast(m => m.kind === 'reply' || (m.sent && m.kind === 'sent'));
       if (blocked(targetConv.to || activeGroup.email)) {
         report('Outreach is stopped for this email address.', true);
         return;
       }
-      sendReplyBtn.disabled = true;
-      sendReplyBtn.textContent = 'Sending…';
+      draft.sending = true;
+      draft.error = '';
+      const usedCopilot = draft.usedCopilot;
+      const attachments = replyAtts.getAttachments();
+      draft.requestId ||= crypto.randomUUID();
+      renderInbox();
       try {
-        const usedCopilot = Boolean(inboxCopilotDrafts.get(draftKey));
         await api('/api/send', {
           to: targetConv.to || activeGroup.email,
           subject: targetConv.subject,
           body: text,
-          attachments: replyAtts.getAttachments(),
-          requestId: crypto.randomUUID(),
+          attachments,
+          requestId: draft.requestId,
           threadId: targetConv.id,
           parentId: replyTarget?.id
         });
+        if (!sameInboxContext(currentUser?.id, account.mailbox, userId, mailbox)) return;
         if (latestMessage?.kind === 'reply' && Number(latestMessage.time) > 0) {
           recordInboxActivity(draftKey, { responseMs: Math.max(0, Date.now() - Number(latestMessage.time)), used: usedCopilot });
         }
-        inboxCopilotDrafts.delete(draftKey);
-        replyBox.value = '';
-        replyAtts.clear();
+        clearInboxDraft(draft);
         if (lead.due && lead.due <= new Date().toLocaleDateString('en-CA')) lead.due = '';
         if (currentUser?.usage) currentUser.usage.emailsToday = (currentUser.usage.emailsToday || 0) + 1;
         persist();
-        await syncThread(lead, targetConv).catch(() => {});
-        renderInbox();
-        report(`Reply sent to ${lead.name}.`);
+        await syncThread(lead, targetConv).catch(() => { inboxRefreshError = 'Reply sent, but the conversation could not refresh yet.'; });
+        if (sameInboxContext(currentUser?.id, account.mailbox, userId, mailbox)) report(`Reply sent to ${lead.name}.`);
       } catch (err) {
-        report(err.message, true);
+        draft.error = err?.message || 'Could not send this reply. Your draft is retained.';
+        if (sameInboxContext(currentUser?.id, account.mailbox, userId, mailbox)) report(draft.error, true);
       } finally {
-        sendReplyBtn.disabled = false;
-        sendReplyBtn.replaceChildren(iconEl('send', 14), document.createTextNode('Send Reply'));
+        draft.sending = false;
+        if (sameInboxContext(currentUser?.id, account.mailbox, userId, mailbox)) renderInbox();
       }
     };
 
@@ -12742,8 +12880,9 @@ function renderInbox() {
 
     const ctxPills = create('div', '', 'inbox-ctx-pills');
     if (lead.website) {
-      const perfScore = getLeadPerformanceScore(lead);
-      ctxPills.append(create('span', `Audit ${perfScore}/100`, perfScore < 60 ? 'pill warn' : perfScore < 78 ? 'pill wait' : 'pill'));
+      const perfScore = inboxAuditScore(lead);
+      if (perfScore === null) ctxPills.append(create('span', 'Not audited', 'pill neutral'));
+      else ctxPills.append(create('span', `Audit ${perfScore}/100`, perfScore < 60 ? 'pill warn' : perfScore < 78 ? 'pill wait' : 'pill'));
     } else {
       ctxPills.append(create('span', 'No Website', 'pill warn'));
     }
@@ -12812,6 +12951,12 @@ function renderInbox() {
 
   shell.append(listPane, threadPane, contextPane);
   container.replaceChildren(top, shell);
+  const nextReply = container.querySelector('.reply-input-row textarea');
+  if (focusedDraftKey && selection && nextReply?.dataset.inboxDraftKey === focusedDraftKey && !nextReply.disabled && location.hash === '#inbox') {
+    nextReply.focus({ preventScroll: true });
+    nextReply.setSelectionRange(selection[0], selection[1]);
+    nextReply.scrollTop = selection[2];
+  }
 }
 
 function classify(lead, conversation) {
@@ -12837,9 +12982,15 @@ function classify(lead, conversation) {
 }
 
 async function syncThread(lead, conversation) {
+  const userId = currentUser?.id, mailbox = account.mailbox;
   const key = threadKey(conversation);
   const thread = await api('/api/thread', { id: conversation.id, mailbox: conversation.mailbox });
+  if (!sameInboxContext(currentUser?.id, account.mailbox, userId, mailbox)) return [];
+  if (!Array.isArray(thread)) throw new Error('Gmail returned an invalid conversation.');
   messages.set(key, thread);
+  const flags = inboxThreadFlags(thread);
+  const flagsChanged = JSON.stringify(conversation.inboxFlags) !== JSON.stringify(flags);
+  conversation.inboxFlags = flags;
   const incoming = thread.filter(message => !message.sent);
   const seen = new Set(conversation.seen || []);
   const newBounce = incoming.some(m => m.kind === 'bounce' && !seen.has(m.id));
@@ -12848,26 +12999,20 @@ async function syncThread(lead, conversation) {
     if (lead.classification !== 'unsubscribe') lead.classification = 'bounced';
     lead.suppressed = [...new Set([...(lead.suppressed || []), norm(conversation.to || lead.email)])];
     lead.due = '';
-    if (Array.isArray(settings.sequences)) {
-      for (const enr of settings.sequences) {
-        if (enr.leadId === lead.id && enr.status === 'active') enr.status = 'bounced_stopped';
-      }
+    for (const enr of settings.sequences || []) {
+      if (enr.leadId === lead.id && enr.status === 'active') enr.status = 'bounced_stopped';
     }
   }
-  const newestReply = incoming.findLast(message => message.kind === 'reply' && !seen.has(message.id));
   const unseenReplies = incoming.filter(message => message.kind === 'reply' && !seen.has(message.id));
+  const newestReply = unseenReplies.at(-1);
   if (unseenReplies.length) {
     lead.touchpoints ||= [];
     for (const message of unseenReplies) {
-      const messageId = String(message.id || `${conversation.id}:${message.time || Date.now()}`);
+      const messageId = String(message.id || (conversation.id + ':' + (message.time || Date.now())));
       if (lead.touchpoints.some(item => item.type === 'reply' && String(item.messageId || item.id) === messageId)) continue;
       lead.touchpoints.push({
-        id: `reply:${messageId}`,
-        messageId,
-        type: 'reply',
-        from: message.from || '',
-        subject: conversation.subject || '',
-        snippet: String(message.body || '').replace(/\s+/g, ' ').trim().slice(0, 280),
+        id: 'reply:' + messageId, messageId, type: 'reply', from: message.from || '',
+        subject: conversation.subject || '', snippet: String(message.body || '').replace(/\s+/g, ' ').trim().slice(0, 280),
         created_at: message.time || new Date().toISOString()
       });
     }
@@ -12875,95 +13020,87 @@ async function syncThread(lead, conversation) {
   }
   if (newestReply) {
     if (!newBounce && lead.emailStatus !== 'bounced') lead.emailStatus = 'verified_active';
-    if (newestReply?.signatureMeta) {
+    if (newestReply.signatureMeta) {
       if (newestReply.signatureMeta.roleTitle && !lead.roleTitle) lead.roleTitle = newestReply.signatureMeta.roleTitle;
       if (newestReply.signatureMeta.businessPhone && !lead.phone) lead.phone = newestReply.signatureMeta.businessPhone;
-      if (newestReply.signatureMeta.jobChangeDetected) {
-        lead.jobChangeAlert = newestReply.signatureMeta.jobChangeSnippet || 'Contact changed jobs';
-      }
+      if (newestReply.signatureMeta.jobChangeDetected) lead.jobChangeAlert = newestReply.signatureMeta.jobChangeSnippet || 'Contact changed jobs';
     }
-    if (Array.isArray(settings.sequences)) {
-      for (const enr of settings.sequences) if (enr.leadId === lead.id && enr.status === 'active') enr.status = 'replied_paused';
-    }
+    for (const enr of settings.sequences || []) if (enr.leadId === lead.id && enr.status === 'active') enr.status = 'replied_paused';
     lead.replied = true;
     lead.due = '';
-    if (selectedInboxKey !== key || location.hash !== '#inbox') {
-      conversation.unread = true;
-    }
+    const viewing = location.hash === '#inbox' &&
+      (selectedInboxKey === key || selectedInboxKey === inboxGroupKey(conversation,lead)) &&
+      (mobileInboxView === 'thread' || window.innerWidth > 860);
+    conversation.unread = !viewing;
     dismissedNotifs.delete('replied');
     pushNotification({
-      icon: 'mail',
-      tone: '',
-      title: `New reply from ${lead.name}`,
-      sub: (newestReply?.body || conversation.subject || 'Open Inbox to view message').replace(/\s+/g, ' ').slice(0, 90),
-      targetHash: '#inbox',
-      inboxKey: norm(conversation.to || lead.email)
+      icon: 'mail', tone: '', title: 'New reply from ' + lead.name,
+      sub: (newestReply.body || conversation.subject || 'Open Inbox to view message').replace(/\s+/g, ' ').slice(0, 90),
+      targetHash: '#inbox', inboxKey: inboxGroupKey(conversation, lead)
     });
-    report(`New reply received from ${lead.name}! Open Inbox to read and follow up.`);
+    report('New reply received from ' + lead.name + '! Open Inbox to read and follow up.');
   }
-  if (newBounce || newestReply) {
-    conversation.seen = incoming.map(message => message.id);
-    persist();
-  }
+  if (!flags.hasReply && conversation.unread) conversation.unread = false;
+  const allSeen = incoming.map(message => message.id).filter(Boolean);
+  const seenChanged = allSeen.some(id => !seen.has(id));
+  conversation.seen = [...new Set([...(conversation.seen || []), ...allSeen])];
+  if (newBounce || newestReply || flagsChanged || seenChanged) persist();
   return thread;
 }
 
 async function refresh(manual = false) {
   if (!account.mailbox || refreshing) return;
+  const userId = currentUser?.id, mailbox = account.mailbox;
+  const stillCurrent = () => sameInboxContext(currentUser?.id, account.mailbox, userId, mailbox);
   refreshing = true;
   inboxRefreshError = '';
   renderInbox();
-  let failed = 0;
+  let failed = 0, hydrationFailed = false;
   try {
-    // Hydrate any registered outreach threads from server (including direct/test emails or other devices)
     try {
       const serverOutreach = await api('/api/outreach');
+      if (!stillCurrent()) return;
+      if (!Array.isArray(serverOutreach)) throw new Error('Invalid outreach response.');
       let hydratedNew = false;
-      if (Array.isArray(serverOutreach)) {
-        for (const item of serverOutreach) {
-          if (!item?.id || item.mailbox !== account.mailbox) continue;
-          const alreadyTracked = leads.some(l => (l.threads || []).some(t => t.id === item.id && t.mailbox === item.mailbox));
-          if (alreadyTracked) continue;
-          let targetLead = leads.find(l => (item.leadId && l.id === item.leadId) || (item.to && norm(l.email) === norm(item.to)));
-          if (!targetLead) {
-            targetLead = {
-              id: crypto.randomUUID(),
-              name: (item.to || 'Direct Contact').split('@')[0],
-              email: item.to || '',
-              folder: 'Direct Emails',
-              savedAt: Number(item.time) || Date.now(),
-              threads: []
-            };
-            leads.unshift(targetLead);
-          }
-          if (!targetLead.threads) targetLead.threads = [];
-          targetLead.threads.push({
-            id: item.id,
-            mailbox: item.mailbox,
-            subject: item.subject || '(No subject)',
-            time: Number(item.time) || Date.now(),
-            to: item.to || targetLead.email
-          });
-          hydratedNew = true;
+      for (const item of serverOutreach) {
+        if (!item?.id || item.mailbox !== mailbox) continue;
+        const alreadyTracked = leads.some(l => (l.threads || []).some(t => t.id === item.id && t.mailbox === item.mailbox));
+        if (alreadyTracked) continue;
+        let targetLead = leads.find(l => (item.leadId && l.id === item.leadId) || (item.to && norm(l.email) === norm(item.to)));
+        if (!targetLead) {
+          targetLead = {
+            id: crypto.randomUUID(), name: (item.to || 'Direct Contact').split('@')[0],
+            email: item.to || '', folder: 'Direct Emails', savedAt: Number(item.time) || Date.now(), threads: []
+          };
+          leads.unshift(targetLead);
         }
-        if (hydratedNew) persist();
+        targetLead.threads ||= [];
+        targetLead.threads.push({ id: item.id, mailbox: item.mailbox, subject: item.subject || '(No subject)',
+          time: Number(item.time) || Date.now(), to: item.to || targetLead.email });
+        hydratedNew = true;
       }
-    } catch {}
-
-    const list = outgoing().filter(item => item.conversation.mailbox === account.mailbox);
-    for (let index = 0; index < list.length; index += 4) {
-      const batch = await Promise.allSettled(list.slice(index, index + 4)
-        .map(({ lead, conversation }) => syncThread(lead, conversation)));
+      if (hydratedNew) persist();
+    } catch { hydrationFailed = true; }
+    if (!stillCurrent()) return;
+    const list = outgoing().filter(item => item.conversation.mailbox === mailbox);
+    for (let index = 0; index < list.length && stillCurrent(); index += 4) {
+      const batch = await Promise.allSettled(list.slice(index, index + 4).map(({ lead, conversation }) => syncThread(lead, conversation)));
       failed += batch.filter(result => result.status === 'rejected').length;
     }
-    if (failed) report('Could not refresh ' + failed + ' conversation(s). Check Gmail or reconnect.', true);
+    if (!stillCurrent()) return;
+    const issues = [];
+    if (hydrationFailed) issues.push('Could not load newly registered conversations.');
+    if (failed) issues.push('Could not refresh ' + failed + ' conversation(s).');
+    inboxRefreshError = issues.length ? issues.join(' ') + ' Check Gmail and retry.' : '';
+    if (issues.length && manual) report(inboxRefreshError, true);
     else if (manual) report(list.length ? 'Inbox is up to date.' : 'There are no outreach conversations to refresh.');
-    inboxRefreshError = failed ? `Gmail could not refresh ${failed} conversation${failed === 1 ? '' : 's'}. Check the connection and retry.` : '';
   } catch (error) {
+    if (!stillCurrent()) return;
     inboxRefreshError = error?.message || 'Gmail could not refresh this inbox. Try again.';
-    report(inboxRefreshError, true);
+    if (manual) report(inboxRefreshError, true);
   } finally {
     refreshing = false;
+    if (!account.mailbox || !currentUser) inboxRefreshError = '';
     renderInbox();
   }
 }
@@ -12972,306 +13109,162 @@ async function refresh(manual = false) {
 function renderProfile() {
   const container = $('#profile-content');
   if (!container) return;
-
-  const tierList = TIER_CATALOG;
   const activeTier = getActiveTier();
-  const usage = currentUser?.usage || {
-    tier: activeTier.key,
-    label: activeTier.label,
-    dailySearchLimit: activeTier.dailySearchLimit,
-    dailyResultLimit: activeTier.dailyResultLimit,
-    dailyEmailLimit: activeTier.dailyEmailLimit,
-    searchesToday: 0,
-    resultsToday: 0,
-    emailsToday: 0,
-    usageDate: new Date().toISOString().slice(0, 10)
-  };
-  const withEmailCount = leads.filter(l => l.email).length;
-  const contactedCount = leads.filter(l => (l.threads?.length || 0) > 0).length;
-  const totalEmailsSent = leads.reduce((sum, l) => sum + (l.threads?.length || 0), 0);
-  const repliedCount = leads.filter(l => l.replied || l.classification === 'interested').length;
-  const responseRate = contactedCount ? Math.round((repliedCount / contactedCount) * 100) : 0;
-  const shopifyCount = leads.filter(l => l.platform === 'Shopify').length;
-  const aiBriefCount = leads.filter(l => l.aiBrief).length;
-  const cityCounts = new Map();
-  for (const l of leads) {
-    if (l.city) cityCounts.set(l.city, (cityCounts.get(l.city) || 0) + 1);
-  }
-  const topCities = [...cityCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([c]) => c).join(', ') || 'None yet';
+  const usage = currentUser?.usage || {};
   const memberSince = currentUser?.createdAt
-    ? new Date(currentUser.createdAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
-    : 'Active Member';
-  const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-
-  const now = new Date();
-  const nextMidnightUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
-  const minsLeft = Math.max(1, Math.round((nextMidnightUtc - Date.now()) / 60000));
-  const resetCountdown = `${Math.floor(minsLeft / 60)}h ${minsLeft % 60}m left`;
-
-  // 1. Modern Emerald Hero Banner (with Editable Profile Picture Upload)
-  const hero = create('section', '', 'profile-hero');
-  const heroLeft = create('div', '', 'profile-hero-left');
-  const avatarBtn = create('button', '', 'profile-avatar-btn');
-  avatarBtn.type = 'button';
-  avatarBtn.title = 'Click to upload or change your profile picture';
-  avatarBtn.setAttribute('aria-label', 'Upload profile picture');
+    ? new Date(currentUser.createdAt).toLocaleDateString(undefined, { month: 'long', year: 'numeric' })
+    : null;
+  const wrap = create('div', '', 'account-page');
+  const pageTitle = create('h1', 'Profile & Usage', 'account-page-title');
+  const header = create('header', '', 'account-page-head surface');
+  const avatar = create('button', '', 'account-avatar');
+  avatar.type = 'button';
+  avatar.setAttribute('aria-label', 'Change profile photo');
   if (settings.avatarUrl) {
     const img = create('img');
-    img.src = settings.avatarUrl;
-    img.alt = currentUser?.name || 'Profile photo';
-    avatarBtn.append(img);
-  } else {
-    avatarBtn.append(document.createTextNode(getInitials(currentUser?.name || currentUser?.email || 'U')));
-  }
-  const camBadge = create('span', '', 'profile-avatar-cam');
-  camBadge.append(iconEl('camera', 11), document.createTextNode('Edit'));
-  avatarBtn.append(camBadge);
-  avatarBtn.onclick = triggerProfilePhotoUpload;
-  const heroText = create('div');
-  const heroPills = create('div', '', 'profile-hero-pills');
-  const tierGlass = create('span', '', 'hero-glass-pill emerald');
-  tierGlass.append(planBadgeEl(activeTier.key, 24), document.createTextNode(`${activeTier.displayLabel} Plan`));
-  const memberGlass = create('span', `Joined ${memberSince}`, 'hero-glass-pill');
-  const idGlass = create('button', '', 'hero-glass-pill');
-  idGlass.type = 'button';
-  idGlass.style.cursor = 'pointer';
-  const shortId = String(currentUser?.id || 'local').slice(0, 8);
-  idGlass.append(iconEl('copy', 12), document.createTextNode(`ID: ${shortId}`));
-  idGlass.onclick = async () => {
-    try { await navigator.clipboard.writeText(currentUser?.id || ''); report('Copied Workspace ID to clipboard.'); } catch {}
-  };
-  heroPills.append(tierGlass, memberGlass, idGlass);
-  heroText.append(
-    create('h1', currentUser?.name || settings.senderName || 'Job Hunta User'),
-    create('p', currentUser?.email || 'Personal Workspace', 'profile-hero-email'),
-    heroPills
-  );
-  heroLeft.append(avatarBtn, heroText);
+    img.src = settings.avatarUrl; img.alt = '';
+    avatar.append(img);
+  } else avatar.textContent = getInitials(currentUser?.name || currentUser?.email || 'U');
+  avatar.onclick = triggerProfilePhotoUpload;
+  const identity = create('div', '', 'account-identity');
+  identity.append(create('h2', currentUser?.name || settings.senderName || 'Your account'),
+    create('p', currentUser?.email || 'Personal workspace'),
+    ...(memberSince ? [create('small', 'Member since ' + memberSince)] : []));
+  const profileActions = create('div', '', 'actions');
+  profileActions.append(button('Change photo', triggerProfilePhotoUpload, 'btn-soft'));
+  if (settings.avatarUrl) profileActions.append(button('Remove photo', () => {
+    settings.avatarUrl = ''; persist(); report('Profile photo removed.');
+  }, 'btn-soft'));
+  profileActions.append(btnWithIcon('settings', 'Account settings', () => {
+    settingsTab = 'account'; location.hash = '#settings';
+  }, 'btn-soft'));
+  header.append(avatar, identity, profileActions);
 
-  const heroActs = create('div', '', 'actions profile-hero-actions');
-  if (currentUser?.isAdmin) {
-    heroActs.append(
-      btnWithIcon('shieldCheck', 'Open Admin cPanel', () => { location.assign('/admin'); }, 'hero-btn-white')
-    );
-  }
-  heroActs.append(
-    btnWithIcon('camera', settings.avatarUrl ? 'Change Photo' : 'Upload Photo', triggerProfilePhotoUpload, 'hero-btn-ghost'),
-    ...(settings.avatarUrl ? [button('Remove Photo', () => {
-      settings.avatarUrl = '';
-      persist();
-      report('Removed profile picture.');
-    }, 'hero-btn-ghost')] : []),
-    btnWithIcon('settings', 'Edit Profile', () => { settingsTab = 'outreach'; location.hash = '#settings'; }, 'hero-btn-ghost'),
-    btnWithIcon('search', 'Find Businesses', () => { location.hash = '#discover'; }, currentUser?.isAdmin ? 'hero-btn-ghost' : 'hero-btn-white')
-  );
-  hero.append(heroLeft, heroActs);
+  const plan = create('section', '', 'surface account-plan');
+  const planHead = create('div', '', 'account-plan-head');
+  const planText = create('div', '', 'account-plan-title');
+  planText.append(create('h2', 'Current subscription'));
+  const planStatus = create('span', 'Current plan', 'pill account-plan-status');
+  planHead.append(planText, planStatus);
+  const tierLine = create('div', '', 'account-tier-line');
+  const tierCopy = create('div');
+  tierCopy.append(create('h3', activeTier.label || activeTier.displayLabel),create('p', activeTier.tagline || 'Your active workspace plan'));
+  const billingStatus = create('small', '', 'account-billing-state');
+  tierCopy.append(billingStatus);
+  tierLine.append(planBadgeEl(activeTier.key, 48),tierCopy);
+  const benefits = create('ul', '', 'account-benefits');
+  const benefitsForTier = [
+    'Business discovery and saved leads', 'Public website and contact research', 'Gmail outreach and AI pitch preparation',
+    ...(activeTier.level >= 2 ? ['More saved folders and detailed website audits'] : []),
+    ...(activeTier.level >= 3 ? ['Advanced audits and solution planning'] : [])
+  ];
+  benefitsForTier.forEach(text => { const li=create('li'); li.append(iconEl('check', 15), document.createTextNode(text)); benefits.append(li); });
+  plan.append(planHead, tierLine, benefits);
 
-  // 2. 4-Card Live Usage & Workspace KPI Strip
-  const kpiGrid = create('div', '', 'kpi-grid');
-  const makeProfileKpi = (icoName, value, label, sub, handler, amber = false) => {
-    const card = create('article', '', 'surface kpi-card');
-    const ico = create('div', '', 'kpi-ico' + (amber ? ' amber' : ''));
-    ico.append(iconEl(icoName, 24));
-    const foot = create('div', '', 'kpi-foot-row');
-    foot.append(create('small', label), create('span', sub, 'kpi-trend'));
-    card.append(ico, create('strong', String(value)), foot);
-    if (handler) card.onclick = handler;
-    return card;
-  };
-  const searchRemain = activeTier.dailySearchLimit == null ? 'Unlimited' : `${Math.max(0, activeTier.dailySearchLimit - (usage.searchesToday || 0))} left`;
-  const emailRemain = activeTier.dailyEmailLimit == null ? 'Unlimited' : `${Math.max(0, activeTier.dailyEmailLimit - (usage.emailsToday || 0))} left`;
-  kpiGrid.append(
-    makeProfileKpi('search', usage.searchesToday || 0, 'Searches Today', searchRemain, () => { location.hash = '#discover'; }),
-    makeProfileKpi('mail', usage.emailsToday || 0, 'Emails Sent Today', emailRemain, () => { location.hash = '#broadcast'; }),
-    makeProfileKpi('users', leads.length, 'Saved Leads', `${withEmailCount} with email`, () => { location.hash = '#leads'; }),
-    makeProfileKpi('refresh', '00:00 UTC', 'Daily Quota Reset', resetCountdown, null, true)
-  );
-
-  // 3. Detailed Profile Info Cards Row (3 Rich Information Cards)
-  const infoGrid = create('div', '', 'profile-info-grid');
-  const makeInfoCard = (icoName, tone, title, subtitle, rows, footerBtn = null) => {
-    const card = create('article', '', 'surface card-pad');
-    const head = create('div', '', 'setting-card-head');
-    const titleWrap = create('div', '', 'setting-card-title');
-    const ico = create('div', '', `setting-ico ${tone}`); ico.append(iconEl(icoName, 18));
-    const txt = create('div'); txt.append(create('h2', title), create('p', subtitle));
-    titleWrap.append(ico, txt);
-    head.append(titleWrap);
-    card.append(head);
-    const list = create('div', '', 'info-kv-list');
-    for (const [k, v] of rows) {
-      const r = create('div', '', 'info-kv-row');
-      r.append(create('span', k), create('strong', String(v || '—')));
-      list.append(r);
+  const history = create('section', '', 'surface account-history');
+  const historyHead = create('div', '', 'account-section-head');
+  const historyText = create('div');
+  historyText.append(create('h2', 'Payment history'), create('p', 'Payments and refunds recorded for your account.'));
+  const historyBody = create('div', '', 'account-history-body');
+  historyBody.setAttribute('aria-live', 'polite');
+  const reloadHistory = async () => {
+    const userId = currentUser?.id;
+    if (!userId) { historyBody.replaceChildren(create('p','Sign in to view your payment history.','small')); return; }
+    historyBody.replaceChildren(create('p', 'Loading payment history…', 'small'));
+    try {
+      const data = await api('/api/billing/history');
+      if (currentUser?.id !== userId || !historyBody.isConnected) return;
+      const stateLabels = { active:'Active', payment_failed:'Payment needs attention', disabled:'Inactive', not_renewing:'Not renewing' };
+      if (data.subscription?.billingType === 'trial') billingStatus.textContent = 'Trial';
+      else if (data.subscription?.billingType === 'paid') billingStatus.textContent = stateLabels[data.subscription.status] || 'Paid plan';
+      else if (data.subscription?.billingType === 'comped') billingStatus.textContent = 'Complimentary access';
+      else if (data.subscription?.billingType === 'free') billingStatus.textContent = 'Free plan';
+      const rows = Array.isArray(data.transactions) ? data.transactions : null;
+      if (!rows) throw new Error('Payment history unavailable.');
+      historyBody.replaceChildren();
+      if (!rows.length) { historyBody.append(create('p', 'No payments recorded yet.', 'account-empty')); return; }
+      const list = create('ul', '', 'account-payment-list');
+      rows.forEach(tx => {
+        const row = create('li', '', 'account-payment-row');
+        const content = create('div');
+        const day = tx.time && !Number.isNaN(Date.parse(tx.time)) ? new Date(tx.time).toLocaleDateString() : 'Date unavailable';
+        content.append(create('strong', tx.kind === 'refund' ? 'Refund' : 'Payment'),
+          create('small', [day, tx.tier, tx.provider].filter(Boolean).join(' · ')));
+        const amount = create('div', '', 'account-payment-amount');
+        amount.append(create('strong', tx.amountUsd == null ? 'Amount unavailable' : new Intl.NumberFormat(undefined,{style:'currency',currency:'USD'}).format(tx.amountUsd)),
+          create('small', tx.currency && tx.currency !== 'USD' ? 'USD equivalent · ' + tx.currency + ' charge' : 'USD'));
+        row.append(content, amount); list.append(row);
+      });
+      historyBody.append(list);
+      if (data.truncated) historyBody.append(create('p', 'Showing the most recent transactions available.', 'small'));
+    } catch {
+      if (currentUser?.id === userId && historyBody.isConnected) historyBody.replaceChildren(create('p','Payment history could not be loaded. Try refreshing.','account-empty'));
     }
-    card.append(list);
-    if (footerBtn) card.append(footerBtn);
-    return card;
   };
+  historyHead.append(historyText, btnWithIcon('refresh', 'Refresh', reloadHistory, 'btn-soft'));
+  history.append(historyHead, historyBody);
 
-  const personalInfoCard = makeInfoCard(
-    'user', '', 'Personal & Account Info', 'Your Job Hunta identity & workspace details',
-    [
-      ['Full Name', currentUser?.name || settings.senderName || 'Not set'],
-      ['Email Address', currentUser?.email || '—'],
-      ['Workspace ID', shortId + '…'],
-      ['Subscription Tier', `${activeTier.label} Tier`],
-      ['Member Since', memberSince],
-      ['Local Timezone', localTz]
-    ],
-    btnWithIcon('copy', 'Copy Full Workspace ID', async () => {
-      try { await navigator.clipboard.writeText(currentUser?.id || ''); report('Copied Workspace ID to clipboard.'); } catch {}
-    }, 'btn-soft', 14)
-  );
-
-  const outreachInfoCard = makeInfoCard(
-    'send', 'blue', 'Outreach & Sender Profile', 'Identity used in templates & AI pitches',
-    [
-      ['Sender Name', settings.senderName || currentUser?.name || 'Not set'],
-      ['Business / Company', settings.senderCompany || 'Not set'],
-      ['Core Service / Offer', settings.senderService || 'Not configured yet'],
-      ['Connected Gmail', account.mailbox || 'Not connected'],
-      ['Follow-up Cadence', settings.defaultFollowUpDays ? `Every ${settings.defaultFollowUpDays} days` : 'Off'],
-      ['Email Templates', `${settings.templates.length} template(s) ready`],
-      ['Daily Email Limit', activeTier.emails]
-    ],
-    btnWithIcon('settings', 'Edit Sender Identity', () => { settingsTab = 'outreach'; location.hash = '#settings'; }, 'btn-soft', 14)
-  );
-
-  const pipelineInfoCard = makeInfoCard(
-    'barChart', 'amber', 'Pipeline & Performance', 'All-time discovery & outreach metrics',
-    [
-      ['Total Emails Sent', `${totalEmailsSent} message(s)`],
-      ['Contacted Leads', `${contactedCount} business(es)`],
-      ['Warm Replies', `${repliedCount} (${responseRate}% rate)`],
-      ['Shopify Stores Found', `${shopifyCount} store(s)`],
-      ['AI Lead Briefs', `${aiBriefCount} generated`],
-      ['Top Target Cities', topCities]
-    ],
-    btnWithIcon('bookmark', 'View Saved Leads', () => { location.hash = '#leads'; }, 'btn-soft', 14)
-  );
-
-  infoGrid.append(personalInfoCard, outreachInfoCard, pipelineInfoCard);
-
-  // 4. 2-Column Split: Daily Usage Meters + Security & Integrations Card
-  const midGrid = create('div', '', 'profile-mid-grid');
-
-  const usageCard = create('article', '', 'surface card-pad');
-  const uHead = create('div', '', 'setting-card-head');
-  const uTitleWrap = create('div', '', 'setting-card-title');
-  const uIco = create('div', '', 'setting-ico'); uIco.append(iconEl('barChart', 19));
-  const uTitleTxt = create('div');
-  uTitleTxt.append(create('h2', 'Daily Quota & Activity'), create('p', `Live usage tracking for ${usage.usageDate || 'today'}`));
-  uTitleWrap.append(uIco, uTitleTxt);
-  uHead.append(uTitleWrap, create('span', activeTier.label, 'pill'));
-  usageCard.append(uHead);
-
-  const addMeter = (title, used, limit, suffix = '') => {
-    const wrap = create('div');
-    const isUnlimited = limit === null || limit === undefined;
-    const pct = isUnlimited ? 100 : Math.min(100, Math.round((used / Math.max(1, limit)) * 100));
-    const labelText = isUnlimited ? `${used} / Unlimited` : `${used} / ${limit}${suffix ? ' ' + suffix : ''} (${pct}%)`;
-    const rowTop = create('div', '', 'stat-row');
-    rowTop.style.border = '0'; rowTop.style.padding = '0';
-    rowTop.append(create('span', title), create('strong', labelText));
-    const meter = create('div', '', 'meter');
-    const fill = create('div', '', 'meter-fill');
-    fill.style.width = `${isUnlimited ? 100 : Math.max(pct, used > 0 ? 4 : 0)}%`;
-    if (!isUnlimited && pct >= 100) fill.style.background = '#b91c1c';
-    else if (!isUnlimited && pct >= 80) fill.style.background = '#d97706';
-    meter.append(fill);
-    wrap.append(rowTop, meter);
-    return wrap;
-  };
-  usageCard.append(
-    addMeter('Business Searches Used Today', usage.searchesToday || 0, activeTier.dailySearchLimit),
-    addMeter('Leads Discovered Today', usage.resultsToday || 0, activeTier.dailyResultLimit, 'leads'),
-    addMeter('Outreach Emails Sent Today', usage.emailsToday || 0, activeTier.dailyEmailLimit),
-    addMeter('Verified Email Coverage', withEmailCount, Math.max(1, leads.length), 'leads'),
-    addMeter('AI Brief Enrichment Coverage', aiBriefCount, Math.max(1, leads.length), 'leads')
-  );
-  const usageFoot = create('div', '', 'actions profile-usage-acts');
-  usageFoot.append(
-    btnWithIcon('search', 'New Search', () => { location.hash = '#discover'; }, 'btn-soft'),
-    btnWithIcon('send', 'Open Broadcast', () => { location.hash = '#broadcast'; }, true)
-  );
-  usageCard.append(usageFoot);
-
-  const detailsCard = create('article', '', 'surface card-pad');
-  const dHead = create('div', '', 'setting-card-head');
-  const dTitleWrap = create('div', '', 'setting-card-title');
-  const dIco = create('div', '', 'setting-ico slate'); dIco.append(iconEl('lock', 19));
-  const dTitleTxt = create('div');
-  dTitleTxt.append(create('h2', 'Security, Sync & Data'), create('p', 'Workspace protection, cloud sync, and session controls'));
-  dTitleWrap.append(dIco, dTitleTxt);
-  dHead.append(dTitleWrap);
-  detailsCard.append(dHead);
-
-  const addDetailRow = (title, sub, actionNode) => {
-    const r = create('div', '', 'setting-row');
-    const c = create('div', '', 'setting-row-copy');
-    c.append(create('strong', title), create('small', sub));
-    r.append(c, actionNode);
-    detailsCard.append(r);
-  };
-  const secBadge = create('span', '', 'pill');
-  secBadge.append(iconEl('check', 12), document.createTextNode('Encrypted'));
-  addDetailRow('Account Security', 'Salted scrypt password hash · HttpOnly AES-256 cookie', secBadge);
-  const sbBadge = create('span', '', account.supabase?.connected ? 'pill' : 'pill wait');
-  sbBadge.append(create('i', '', 'status-dot'), document.createTextNode(account.supabase?.connected ? 'Synced' : 'Local'));
-  addDetailRow('Supabase Cloud Sync', 'Isolated per-user Postgres workspace', sbBadge);
-  addDetailRow(
-    'Export Workspace Data',
-    `Download all ${leads.length} saved lead(s) as a CSV backup`,
-    btnWithIcon('fileText', 'Export CSV', exportLeads, 'btn-soft', 14)
-  );
-  addDetailRow(
-    'Active Session',
-    'Sign out of your Job Hunta account on this device',
-    btnWithIcon('logOut', 'Log Out', async () => {
-      try { await api('/api/auth/logout', {}); } catch {}
-      showAuthScreen();
-    }, 'danger')
-  );
-
-  midGrid.append(usageCard, detailsCard);
-
-  // 5. Full-Width 5-Tier Modern Plan Comparison Cards
-  const plansSection = create('section', '', 'surface card-pad');
-  const pHead = create('div', '', 'heading');
-  pHead.style.margin = '0';
-  const pHeadCopy = create('div');
-  pHeadCopy.append(
-    create('h2', 'Subscription Tiers, Doubled Daily Quotas & Feature Unlocks'),
-    create('p', 'Compare daily search, lead discovery, outreach email allowances, and unlocked diagnostic tools across all 5 plans.', 'small')
-  );
-  pHead.append(pHeadCopy, create('span', `Current: ${activeTier.displayLabel} (${activeTier.price})`, 'pill'));
+  // The reference keeps usage alongside the plan, with actual plan allowances.
+  const activity = create('section', '', 'surface account-usage-card');
+  const usageHeading = create('div','', 'account-section-head');
+  const usageHeadingText = create('div');
+  usageHeadingText.append(create('h2','Daily usage'),create('p','Track your activity today.'));
+  usageHeading.append(usageHeadingText);
+  activity.append(usageHeading);
+  const usageList = create('div', '', 'account-usage-list');
+  const allowance = (key, fallback) => Object.hasOwn(usage,key) ? usage[key] : fallback;
+  [['Business searches',usage.searchesToday,allowance('dailySearchLimit',activeTier.dailySearchLimit)],
+   ['Businesses found',usage.resultsToday,allowance('dailyResultLimit',activeTier.dailyResultLimit)],
+   ['Outreach emails',usage.emailsToday,allowance('dailyEmailLimit',activeTier.dailyEmailLimit)]].forEach(([label,used,limit]) => {
+    const count = Math.max(0,Number(used)||0);
+    const unlimited = limit == null;
+    const max = unlimited ? null : Math.max(0,Number(limit)||0);
+    const row = create('div','', 'account-usage-item');
+    const rowLabel=create('div','', 'account-usage-label');
+    rowLabel.append(create('span',label),create('strong',unlimited ? count + ' used · Unlimited' : count + ' / ' + max));
+    row.append(rowLabel);
+    if (!unlimited) {
+      const progress=create('progress','', 'account-usage-progress');
+      progress.max=Math.max(1,max);progress.value=Math.min(count,max);
+      progress.setAttribute('aria-label',label+' usage');
+      progress.setAttribute('aria-valuetext',count+' of '+max);
+      row.append(progress);
+    } else row.append(create('span','No daily limit','account-usage-unlimited'));
+    usageList.append(row);
+  });
+  const reset=create('p','','account-usage-reset');
+  reset.append(iconEl('clock',14),document.createTextNode('Resets at midnight UTC'));
+  activity.append(usageList,reset);
 
   let profileSeasonalBanner = null;
   const bannerCfg = account?.billing?.activePromoBanner;
-  const bannerDismissKey = bannerCfg?.code ? `jh_dismissed_promo_${bannerCfg.code}` : '';
+  const bannerDismissKey = bannerCfg?.code ? `jh_dismissed_promo_${bannerCfg.code}_${bannerCfg.endsAt || 'active'}` : '';
+  const endMs = Date.parse(bannerCfg?.endsAt || '');
+  const offerIsCurrent = !Number.isFinite(endMs) || endMs > Date.now();
   let bannerDismissed = false;
   if (bannerDismissKey) {
     try { bannerDismissed = localStorage.getItem(bannerDismissKey) === '1'; } catch {}
   }
-  if (bannerCfg?.enabled && bannerCfg?.code && !bannerDismissed) {
-    profileSeasonalBanner = create('div', '', 'promo-banner-app');
+  if (bannerCfg?.enabled && bannerCfg?.code && offerIsCurrent && !bannerDismissed) {
+    profileSeasonalBanner = create('aside', '', 'promo-banner-app profile-promo-ad');
     const bCopy = create('div', '', 'promo-banner-app-copy');
     bCopy.append(
       create('span', bannerCfg.badgeText || 'Seasonal Offer', 'pill'),
       create('strong', bannerCfg.headline || `${bannerCfg.discountPct}% off upgrade`),
       create('span', bannerCfg.code, 'promo-banner-app-code')
     );
+    if (Number.isFinite(endMs)) bCopy.append(create('small', 'Offer ends ' + new Date(endMs).toLocaleDateString(undefined, {month:'short', day:'numeric', year:'numeric'}), 'profile-promo-expiry'));
     const bActs = create('div', '', 'actions');
     const isApplied = activeCheckoutVoucher && activeCheckoutVoucher.code === bannerCfg.code;
     const applyBannerBtn = button(
       isApplied ? `Applied (${activeCheckoutVoucher.discountPct}% Off)` : `Apply ${bannerCfg.discountPct}% Off`,
-      async () => {
-        const res = await applyCheckoutVoucherCode(bannerCfg.code);
-        if (res.valid && !res.isTrialCode) {
-          report(`Voucher ${res.voucher.code} applied (${res.voucher.discountPct}% off Paystack checkout)!`);
-          renderProfile();
-        }
+      async ev => {
+        const btn = ev.currentTarget; btn.disabled = true;
+        try {
+          const res = await applyCheckoutVoucherCode(bannerCfg.code);
+          if (res.valid && !res.isTrialCode) { report('Promotion applied for your next eligible checkout.'); renderProfile(); }
+        } catch (error) { report(error.message, true); }
+        finally { if (btn.isConnected) btn.disabled = false; }
       },
       isApplied ? 'btn-soft' : ''
     );
@@ -13286,21 +13279,23 @@ function renderProfile() {
     profileSeasonalBanner.append(bCopy, bActs);
   }
 
-  const promoBar = create('div', '', 'promo-redeem-bar');
+  const promoBar = create('section', '', 'promo-redeem-bar profile-promo-code');
   const promoCopy = create('div');
   promoCopy.append(
-    create('strong', 'Have a Promo or Discount Voucher Code?'),
+    create('strong', 'Have a promo code?'),
     create(
       'div',
       activeCheckoutVoucher
         ? `Active Paystack voucher: ${activeCheckoutVoucher.code} (${activeCheckoutVoucher.discountPct}% off ${activeCheckoutVoucher.targetTier === 'all' ? 'all plans' : activeCheckoutVoucher.targetTier}).`
-        : 'Apply a discount voucher before Paystack checkout, or redeem a VIP trial code immediately.',
+        : 'Redeem a trial offer or save a discount for your next eligible checkout.',
       'small'
     )
   );
   const promoForm = create('form', '', 'promo-redeem-form');
   const promoInput = create('input');
-  promoInput.placeholder = 'Enter code…';
+  promoInput.placeholder = 'Enter promo code';
+  promoInput.setAttribute('aria-label', 'Promo code');
+  promoInput.autocomplete = 'off';
   promoInput.maxLength = 24;
   if (activeCheckoutVoucher?.code) promoInput.value = activeCheckoutVoucher.code;
   const promoBtn = btnWithIcon('sparkles', 'Apply / Redeem', null, 'btn-soft', 14);
@@ -13344,91 +13339,14 @@ function renderProfile() {
   };
   promoBar.append(promoCopy, promoForm);
 
-  const cycleBar = create('div', '', 'actions');
-  cycleBar.style.alignItems = 'center';
-  cycleBar.style.marginBottom = '12px';
-  const profMonthlyBtn = button('Monthly Billing', () => {
-    preferredBillingCycle = 'monthly';
-    renderProfile();
-  }, preferredBillingCycle === 'monthly' ? '' : 'btn-soft');
-  const profAnnualBtn = button('Annual Billing (Save 20%)', () => {
-    preferredBillingCycle = 'annual';
-    renderProfile();
-  }, preferredBillingCycle === 'annual' ? '' : 'btn-soft');
-  cycleBar.append(create('strong', 'Billing Frequency:'), profMonthlyBtn, profAnnualBtn);
+  const planGrid = create('div', '', 'account-overview-grid');
+  planGrid.append(plan, activity);
+  wrap.append(pageTitle, header);
+  if (profileSeasonalBanner) wrap.append(profileSeasonalBanner);
+  wrap.append(planGrid, history, promoBar);
+  container.replaceChildren(wrap);
+  if (location.hash === '#profile') void reloadHistory();
 
-  const cardsGrid = create('div', '', 'plan-cards-grid');
-  for (const t of getDynamicTierList()) {
-    const isCurrent = t.key === activeTier.key;
-    const tc = create('article', '', 'tier-card' + (isCurrent ? ' active' : ''));
-    if (isCurrent) tc.append(create('span', 'Current Plan', 'tier-card-badge'));
-
-    const medalRow = create('div', '', 'tier-card-medal-row');
-    const titleBlock = create('div');
-    const h3 = create('h3', t.displayLabel);
-    const activeCurr = getPaystackCheckoutCurrency();
-    const qInfo = computePlanCycleUsd(t, preferredBillingCycle);
-    const priceLabel = qInfo.monthlyUsd === 0
-      ? t.price
-      : (qInfo.cycle === 'annual'
-          ? `${formatUsdCompact(qInfo.effectiveMonthlyUsd)}/mo (${formatUsdCompact(qInfo.billingUsd)}/yr)`
-          : `${formatUsdCompact(qInfo.monthlyUsd)}/mo`);
-    const priceTag = create('small', priceLabel, 'small');
-    priceTag.style.fontWeight = '700';
-    priceTag.style.color = 'var(--green)';
-    titleBlock.append(h3, priceTag);
-    if (qInfo.billingUsd > 0 && activeCurr && activeCurr !== 'USD') {
-      const localSub = create('div', `≈ ${formatLocalConvertedPrice(qInfo.billingUsd, activeCurr)}/${qInfo.cycle === 'annual' ? 'yr' : 'mo'} (${account?.billing?.detectedCurrency === activeCurr ? 'Auto-detected' : 'Live rate'})`, 'small');
-      localSub.style.fontSize = '11.5px';
-      localSub.style.color = 'var(--muted)';
-      titleBlock.append(localSub);
-    }
-    medalRow.append(planBadgeEl(t.key, 48), titleBlock);
-    tc.append(medalRow, create('p', t.tagline, 'tier-tagline'));
-
-    const statBox = create('div', '', 'tier-stat-box');
-    const sRow = create('div', '', 'tier-stat-line');
-    sRow.append(create('span', 'Searches / day'), create('strong', t.searches));
-    const lRow = create('div', '', 'tier-stat-line');
-    lRow.append(create('span', 'Leads / day'), create('strong', t.leads));
-    const eRow = create('div', '', 'tier-stat-line');
-    eRow.append(create('span', 'Emails / day'), create('strong', t.emails));
-    statBox.append(sRow, lRow, eRow);
-
-    const feats = create('ul', '', 'tier-features');
-    (t.features || []).forEach(f => {
-      const li = create('li');
-      li.append(iconEl('check', 14), document.createTextNode(f));
-      feats.append(li);
-    });
-
-    const ctaWrap = create('div', '', 'tier-card-cta');
-    const checkoutHref = buildCheckoutHref(t.key);
-    if (isCurrent) {
-      const curBtn = button('Active Plan', null, 'btn-soft');
-      curBtn.disabled = true;
-      ctaWrap.append(curBtn);
-    } else if (t.level > activeTier.level) {
-      if (isPaystackCheckoutAvailable()) {
-        const payTierBtn = btnWithIcon('crown', `Pay with Paystack (${t.label}) →`, () => {
-          showUpgradeModal(t, `${t.displayLabel} Plan`, `Upgrade to ${t.displayLabel} (${priceLabel}) via Paystack card, bank transfer, or mobile money.`);
-        });
-        ctaWrap.append(payTierBtn);
-      } else if (checkoutHref) {
-        ctaWrap.append(btnWithIcon('crown', `Upgrade to ${t.label} →`, () => location.assign(checkoutHref)));
-      } else {
-        ctaWrap.append(btnWithIcon('crown', `Upgrade to ${t.label}`, () => showUpgradeModal(t, `${t.displayLabel} Plan`, `Upgrade to ${t.displayLabel} (${priceLabel}) or enter a promo code above.`)));
-      }
-    }
-
-    tc.append(statBox, feats, ctaWrap);
-    cardsGrid.append(tc);
-  }
-  if (profileSeasonalBanner) plansSection.append(pHead, profileSeasonalBanner, promoBar, cycleBar, cardsGrid);
-  else plansSection.append(pHead, promoBar, cycleBar, cardsGrid);
-
-  const personaSection = buildPersonaAndAddedToolsCard(() => renderProfile());
-  container.replaceChildren(hero, kpiGrid, personaSection, infoGrid, midGrid, plansSection);
 }
 
 /* ---------------- SETTINGS (Modern SaaS Categorized Settings, Auto-Saving) ---------------- */
@@ -13443,12 +13361,11 @@ function renderSettings() {
   const titleWrap = create('div');
   titleWrap.append(
     create('h1', 'Settings'),
-    create('p', 'Manage your integrations, sender identity, outreach automation, and workspace data.')
+    create('p', 'Manage the essentials for your workspace.')
   );
   const topActs = create('div', '', 'actions');
   topActs.append(
-    autoSaveBadge,
-    btnWithIcon('search', 'Find Businesses', () => { location.hash = '#discover'; }, 'btn-soft')
+    autoSaveBadge
   );
   topHeader.append(titleWrap, topActs);
 
@@ -13464,16 +13381,17 @@ function renderSettings() {
   const nav = create('nav', '', 'settings-nav');
   nav.setAttribute('aria-label', 'Settings sections');
   const sections = [
-    ['integrations', 'mail', 'Integrations'],
+    ['account', 'user', 'Account'],
+    ['integrations', 'mail', 'Connections'],
     ['outreach', 'sparkles', 'Sender & Outreach'],
-    ['research', 'search', 'Research & Queue'],
-    ['data', 'database', 'Data & Workspace'],
-    ['account', 'user', 'Account & Plan']
+    ['research', 'search', 'Research'],
+    ['data', 'database', 'Data']
   ];
   let activeSettingsTabEl = null;
   for (const [key, ico, lbl] of sections) {
     const b = create('button', '', 'settings-nav-btn' + (settingsTab === key ? ' active' : ''));
     b.type = 'button';
+    if (settingsTab === key) b.setAttribute('aria-current', 'page');
     b.append(iconEl(ico, 17), document.createTextNode(lbl));
     b.onclick = () => { settingsTab = key; renderSettings(); };
     if (settingsTab === key) activeSettingsTabEl = b;
@@ -13789,7 +13707,7 @@ function renderSettings() {
       ),
       geminiMetaLine
     );
-    api('/api/settings/gemini-validate').then(data => {
+    if (currentUser?.isAdmin) api('/api/settings/gemini-validate').then(data => {
       if (!geminiPill.isConnected) return;
       applyGeminiBadge(geminiPill, data);
       geminiMetaLine.textContent = `Active source: ${data.source || 'GEMINI_API_KEY'}${data.lastValidation?.checkedAt ? ` · Last validated ${new Date(data.lastValidation.checkedAt).toLocaleString()}` : ' · Click "Validate & View Status" to verify live.'}`;
@@ -13799,7 +13717,15 @@ function renderSettings() {
       geminiMetaLine.textContent = 'Could not reach server to check Gemini API status.';
     });
 
-    panel.append(gmailCard, sendRecoveryCard, geminiCard, sbCard, pixelCard, twilioCard);
+    panel.append(gmailCard, sendRecoveryCard);
+    const additional = create('details', '', 'account-disclosure settings-disclosure');
+    additional.append(create('summary', 'Additional connections'), pixelCard, twilioCard);
+    panel.append(additional);
+    if (currentUser?.isAdmin) {
+      const diagnostics = create('details', '', 'account-disclosure settings-disclosure');
+      diagnostics.append(create('summary', 'Administrator diagnostics'), geminiCard, sbCard);
+      panel.append(diagnostics);
+    }
   } else if (settingsTab === 'outreach') {
     // 1. Sender Identity Card
     const idCard = create('article', '', 'surface card-pad');
@@ -13956,7 +13882,7 @@ function renderSettings() {
       'clock',
       '',
       'Schedule & Daily Research Capacity',
-      'Control when background folder research runs, how many businesses drain per day (up to 4 jobs per worker tick), and pause/resume scheduling.',
+      'Control when background folder research runs, how many businesses drain per day (processing in batches), and pause/resume scheduling.',
       workerPill
     ));
 
@@ -14109,9 +14035,9 @@ function renderSettings() {
     retryCard.append(
       retryGrid,
       actionRow(
-        'Open Research Queue & Folder Batches',
+        'Open scheduled research & folder batches',
         'View live batch progress, tend to Needs Attention leads, and approve Gmail drafts.',
-        btnWithIcon('search', 'Open Research Queue', () => { location.hash = '#research'; }, 'btn-soft')
+        btnWithIcon('search', 'Open scheduled research', () => openResearchQueue(), 'btn-soft')
       )
     );
 
@@ -14132,6 +14058,19 @@ function renderSettings() {
     bulkInvestigationLimit.lastChild.min = '1';
     bulkInvestigationLimit.lastChild.max = '100';
     bulkInvestigationLimit.lastChild.onchange = () => saveAgentCfg({ bulkInvestigationLimit: Math.max(1, Math.min(100, Math.round(Number(bulkInvestigationLimit.lastChild.value) || 100))) }, true);
+    const agentConcurrency = selectField('Maximum active investigations', 'maxConcurrentRuns', {'1':'1 at a time','2':'2 at a time (recommended)','3':'3 at a time'}, String(agentCfg.maxConcurrentRuns || 2));
+    agentConcurrency.lastChild.onchange = async () => {
+      const previous = Number(settings.agentConfig?.maxConcurrentRuns) || 2;
+      agentConcurrency.lastChild.disabled = true;
+      try {
+        const res=await api('/api/agents/runs',{action:'set_concurrency',maxConcurrentRuns:Number(agentConcurrency.lastChild.value)});
+        settings.agentConfig={...defaultAgentConfig,...settings.agentConfig,maxConcurrentRuns:res.maxConcurrentRuns};
+        if (currentUser?.id) localStorage.setItem(userSettingsKey(currentUser.id),JSON.stringify(settings));
+        flashSaved();
+        renderSettings();
+      } catch(error) { agentConcurrency.lastChild.value=String(previous); report(error.message,true); }
+      finally { agentConcurrency.lastChild.disabled=false; }
+    };
     const bulkMailLimit = field('Maximum recipients per bulk campaign (1–1,000; plan cap applies)', 'bulkMailLimit', String(agentCfg.bulkMailLimit), { type: 'number' });
     bulkMailLimit.lastChild.min = '1';
     bulkMailLimit.lastChild.max = '1000';
@@ -14143,6 +14082,8 @@ function renderSettings() {
     agentCard.append(
       agentMode,
       agentLimit,
+      agentConcurrency,
+      create('small','New businesses wait for a free slot. Existing running investigations finish safely.'),
       bulkInvestigationLimit,
       bulkMailLimit,
       agentRetries,
@@ -14171,7 +14112,9 @@ function renderSettings() {
       actionRow('Open Agent Studio', 'Launch investigations and review completed dossiers and outreach drafts.', btnWithIcon('sparkles', 'Open Agent Studio', () => { location.hash = '#agents'; }, 'btn-soft'))
     );
 
-    panel.append(capCard, qualityCard, retryCard, agentCard);
+    const scheduled = create('details', '', 'account-disclosure settings-disclosure');
+    scheduled.append(create('summary', 'Scheduled research preferences'), capCard, qualityCard, retryCard);
+    panel.append(agentCard, scheduled);
   } else if (settingsTab === 'data') {
     const scraperCard = create('article', '', 'surface card-pad');
     const tierLevel = getUserTierLevel();
@@ -14235,6 +14178,7 @@ function renderSettings() {
     toolsCard.append(
       actionRow('Business Discovery', 'Jump straight to the multi-engine, store/ESP & Reddit scraper to find new leads.', btnWithIcon('search', 'Find Businesses', () => { location.hash = '#discover'; })),
       actionRow('Reset Local Browser Cache', 'Clears cached browser data and reloads your latest workspace from Supabase.', button('Clear Local Cache', () => {
+        if (!window.confirm('Clear the local browser cache? Unsynced changes may be lost.')) return;
         if (currentUser?.id) {
           localStorage.removeItem(userLeadsKey(currentUser.id));
           localStorage.removeItem(userSettingsKey(currentUser.id));
@@ -14290,19 +14234,20 @@ function renderSettings() {
       )
     );
 
-    panel.append(scraperCard, intentCard, dataCard, toolsCard);
+    const advanced = create('details', '', 'account-disclosure settings-disclosure');
+    advanced.append(create('summary', 'Advanced data tools'), intentCard, toolsCard);
+    panel.append(dataCard, advanced);
   } else if (settingsTab === 'account') {
     const tierLabel = currentUser?.usage?.label || 'Basic';
     const accCard = create('article', '', 'surface card-pad');
     const tierPill = create('span', '', 'pill');
     tierPill.append(planBadgeEl(getActiveTier().key, 24), document.createTextNode(`${tierLabel} Plan`));
-    accCard.append(cardHead('crown', 'amber', 'Account & Subscription', 'Your Job Hunta identity, unique workspace ID, and daily quota tier.', tierPill));
+    accCard.append(cardHead('crown', 'amber', 'Account & Subscription', 'Your account details and current plan.', tierPill));
 
     accCard.append(
       kvItem('Account Name', currentUser?.name || settings.senderName || 'Job Hunta User'),
       kvItem('Email Address', currentUser?.email || '—'),
-      kvItem('Unique Workspace ID', currentUser?.id || '—'),
-      actionRow('Usage & Tier Limits', 'Track your daily searches, email quota, and compare available plans.', btnWithIcon('barChart', 'Open Profile & Usage', () => { location.hash = '#profile'; }, 'btn-soft'))
+      actionRow('Subscription and payments', 'View your current plan and recorded payment history.', btnWithIcon('barChart', 'Open profile', () => { location.hash = '#profile'; }, 'btn-soft'))
     );
 
     const secCard = create('article', '', 'surface card-pad');
@@ -14314,7 +14259,9 @@ function renderSettings() {
       }, 'danger'))
     );
 
-    panel.append(accCard, secCard);
+    const support = create('details', '', 'account-disclosure');
+    support.append(create('summary', 'Support information'), kvItem('Workspace ID', currentUser?.id || '-'));
+    panel.append(accCard, secCard, support);
   }
 
   shell.append(navShell, panel);
@@ -14846,9 +14793,8 @@ async function compressImageIfNeeded(file, dataUrl) {
   return { dataUrl, mimeType: file.type || 'application/octet-stream', size: file.size, filename: file.name };
 }
 
-function createAttachmentPicker() {
+function createAttachmentPicker(attached = [], onChanged = () => {}) {
   const MAX_TOTAL_BYTES = 3 * 1024 * 1024; // Keeps base64 + JSON safely under Vercel's 4.5 MB limit
-  const attached = [];
   const box = create('div', '', 'attach-box');
   const bar = create('div', '', 'attach-bar');
   const input = create('input');
@@ -14882,7 +14828,7 @@ function createAttachmentPicker() {
       rm.type = 'button';
       rm.setAttribute('aria-label', `Remove ${item.filename}`);
       rm.append(iconEl('x', 13));
-      rm.onclick = () => { attached.splice(idx, 1); renderChips(); };
+      rm.onclick = () => { attached.splice(idx, 1); renderChips(); onChanged(); };
       chip.append(rm);
       chips.append(chip);
     });
@@ -14916,14 +14862,20 @@ function createAttachmentPicker() {
       });
     }
     renderChips();
+    onChanged();
   };
 
   box.append(bar, chips);
+  renderChips();
   return {
     el: box,
     getAttachments: () => attached.map(({ filename, mimeType, dataBase64 }) => ({ filename, mimeType, dataBase64 })),
     addFilePayload: ({ filename, mimeType, dataBase64, size }) => {
-      if (attached.length >= 5) return false;
+      const payloadSize = size || Math.round((dataBase64.length * 3) / 4);
+      if (attached.length >= 5 || attached.reduce((sum,a)=>sum+a.size,0) + payloadSize > MAX_TOTAL_BYTES) {
+        report('Attachment exceeds the 5-file / 3 MB total limit.', true);
+        return false;
+      }
       attached.push({
         filename,
         mimeType,
@@ -14932,9 +14884,10 @@ function createAttachmentPicker() {
         previewUrl: mimeType.startsWith('image/') ? `data:${mimeType};base64,${dataBase64}` : ''
       });
       renderChips();
+      onChanged();
       return true;
     },
-    clear: () => { attached.length = 0; renderChips(); }
+    clear: () => { attached.length = 0; renderChips(); onChanged(); }
   };
 }
 
@@ -15424,6 +15377,10 @@ for (const chip of document.querySelectorAll('.chip-pill')) {
 }
 
 function stopActiveSearch() {
+  if (activeBackgroundRunId && activeBackgroundOwner===currentUser?.id) {
+    api('/api/search/run',{id:activeBackgroundRunId,action:'cancel'}).then(()=>pollBackgroundSearch()).catch(error=>report(error.message||'Could not stop your search.',true));
+    return;
+  }
   searchGeneration++;
   if (searchController) { searchController.abort(); searchController = null; }
   streamActive = false;
@@ -15434,9 +15391,10 @@ function stopActiveSearch() {
   if (results.length) {
     scheduleAutoPersist(true);
     scheduleDiscoveryPersist(true);
-    report(`Stopped scraping — kept all ${results.length} discovered business${results.length === 1 ? '' : 'es'} in Saved Leads.`);
+    report('Search stopped. Kept ' + results.length + ' businesses in Saved Leads.');
   }
   renderResults();
+  if (!results.length) $('#results').replaceChildren(empty('search', 'Search stopped', 'Start a new search when you are ready.'));
   updateScrapeBanner();
 }
 
@@ -15647,34 +15605,22 @@ function initDiscoverControls() {
   }
   syncDiscoverTierControls();
   syncDiscoverModeUi();
+  loadPopularSearches();
+  setTimeout(resumeBackgroundSearch, 0);
 }
 
 function syncDiscoverTierControls() {
-  const activeTier = getActiveTier();
-  const tierLevel = getUserTierLevel();
-  const maxPages = activeTier.maxSearchPages || 8;
-  const rankSelect = $('#rank-mode');
-  if (rankSelect) {
-    for (const opt of rankSelect.options) {
-      if (opt.value === 'all') {
-        opt.textContent = tierLevel >= 5
-          ? `All Channels & Ranks (Pages 1–25+ · ${activeTier.label})`
-          : `All Channels & Ranks (Pages 1–${maxPages} · ${activeTier.label})`;
-        opt.hidden = false;
-        opt.disabled = false;
-      } else {
-        const reqLvl = Number(opt.dataset.minTier) || 1;
-        const allowed = tierLevel >= reqLvl;
-        opt.hidden = !allowed;
-        opt.disabled = !allowed;
-      }
-    }
-    const selectedOpt = rankSelect.selectedOptions?.[0];
-    if (selectedOpt && (selectedOpt.hidden || selectedOpt.disabled)) {
-      rankSelect.value = 'all';
-    }
+  const tier = getActiveTier();
+  const level = getUserTierLevel();
+  const coverage = level >= 4 ? 'Comprehensive' : level >= 2 ? 'Expanded' : 'Essential';
+  for (const card of document.querySelectorAll('[data-coverage]')) {
+    const current = card.dataset.coverage === coverage;
+    card.classList.toggle('active', current);
+    const state = card.querySelector('.coverage-state');
+    if (state) state.textContent = current ? 'Your coverage' : '';
   }
-
+  const note = $('#search-coverage-note');
+  if (note) note.textContent = tier.displayLabel + ' · ' + coverage + ' coverage. Search runs automatically within your daily allowance.';
 }
 
 function normalizeClientDomainKey(urlStr = '') {
@@ -15687,265 +15633,129 @@ function normalizeClientDomainKey(urlStr = '') {
   }
 }
 
-$('#search').onsubmit = async event => {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const submit = form.querySelector('#search-submit-btn') || form.querySelector('button[type="submit"]');
-  const formData = new FormData(form);
-  const chosenMode = String(formData.get('rankMode') || 'all');
-  const ecommerceRootMode = String(formData.get('ecommerceRootMode') || $('#ecommerce-root-mode')?.value || 'root_only');
-  const industryVal = String(formData.get('industry') || '').trim();
-  const nonStopEnabled = $('#nonstop-toggle') ? Boolean($('#nonstop-toggle').checked) : true;
-
-  if (searchController) searchController.abort();
-  searchController = new AbortController();
-  const generation = ++searchGeneration;
-  const countryVal = String(formData.get('country') || '').trim();
-  const stateOrCityVal = String(formData.get('city') || '').trim() || 'Online';
-  const cityVal = countryVal && !/^(online|global)/i.test(countryVal) && !stateOrCityVal.toLowerCase().includes(countryVal.toLowerCase())
-    ? `${stateOrCityVal}, ${countryVal}`
-    : stateOrCityVal;
-  const previousResults = results.slice();
-  const previousFolder = activeSearchFolder;
-  const previousPage = resultsPage;
-  activeSearchFolder = buildSearchFolderName(industryVal, cityVal, chosenMode, 'all', '');
-  activeWorkers = 0; results = []; resultsPage = 1; streamActive = true;
-  discoverTelemetry = {
-    queriesGenerated: 0, providersUsed: [], websitesDiscovered: 0,
-    websitesInspected: 0, platformsDetected: 0, businessesVerified: 0,
-    duplicatesRemoved: 0, errorsSkipped: 0
-  };
-  renderDiscoverTelemetryStrip();
-  currentScrapeStep = getUserTierLevel() >= 3
-    ? 'Launching Non-Stop 35s Multi-Stage Relay across all unlocked channels…'
-    : 'Connecting to Non-Stop Multi-Stage Local & Web relay…';
-  submit.disabled = true; report(); updateScrapeBanner();
-  $('#save-all').hidden = true;
-  if ($('#export-results-csv')) $('#export-results-csv').hidden = true;
-  if ($('#clear-results')) $('#clear-results').hidden = true;
-  $('#results-pagination').hidden = true;
-  $('#results-count').textContent = '';
-  $('#results').replaceChildren(empty(
-    'search',
-    currentScrapeStep,
-    'Runs in healthy 35-second auto-continuing relays with zero timeouts until every channel finishes or you click Stop Scraping.'
-  ));
-
-  let autoSavedCount = 0;
-  let currentStage = 0;
-  let totalStages = 1;
-  let relayToken = '';
-  let chunkNumber = 1;
-  let unexpectedDropRetries = 0;
-  const seenIdsSet = new Set();
-  const seenDomainsSet = new Set();
-
+let activeBackgroundRunId = '';
+let activeBackgroundOwner = '';
+let backgroundSearchTimer = null;
+let backgroundSearchPolling = false;
+let activeRunPhase = '';
+let popularSearchOwner = '';
+let popularSearchLoadedAt = 0;
+function backgroundRunStorageKey(owner) { return 'jobhunta.background-search.' + owner; }
+function setActiveBackgroundRun(id, owner = currentUser?.id) {
+  clearTimeout(backgroundSearchTimer);
+  activeBackgroundRunId = id || ''; activeBackgroundOwner = owner || '';
+  if (owner) try {
+    if (id) localStorage.setItem(backgroundRunStorageKey(owner), id);
+    else localStorage.removeItem(backgroundRunStorageKey(owner));
+  } catch {}
+}
+async function loadPopularSearches() {
+  const owner = currentUser?.id, row = $('#popular-chips-row');
+  if (!row || !owner || (popularSearchOwner === owner && Date.now() - popularSearchLoadedAt < 300000)) return;
+  popularSearchOwner = owner; popularSearchLoadedAt = Date.now();
   try {
-    while (generation === searchGeneration) {
-      const response = await fetch('/api/search', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          stream: '1',
-          industry: industryVal,
-          country: countryVal,
-          state: stateOrCityVal,
-          city: cityVal,
-          rankMode: chosenMode,
-          ecommerceRootMode,
-          sourceType: 'all',
-          nonStop: nonStopEnabled,
-          stage: currentStage,
-          relayToken,
-          totalFoundSoFar: results.length,
-          seenIds: [...seenIdsSet],
-          seenDomains: [...seenDomainsSet]
-        }),
-        signal: searchController.signal
-      });
-      if (generation !== searchGeneration) break;
-      if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.error || 'Search failed.');
+    const data = await api('/api/search/popular');
+    if (currentUser?.id !== owner) return;
+    const categories = Array.isArray(data?.industries) ? data.industries : [];
+    row.replaceChildren(); row.hidden = !categories.length;
+    if (categories.length) {
+      row.append(create('span','Popular searches:'));
+      for (const category of categories) {
+        const chip = create('button', category, 'chip-pill'); chip.type='button';
+        chip.onclick = () => { $('#industry-input').value=category; $('#city-input').focus(); };
+        row.append(chip);
       }
-      if (currentStage === 0 && currentUser?.usage) {
-        currentUser.usage.searchesToday = (currentUser.usage.searchesToday || 0) + 1;
-        syncDiscoverTierControls();
-        renderProfile();
-      }
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let chunkDisposition = ''; // 'continue' | 'done' | 'limit'
-      let lastCompletedStage = currentStage - 1;
-
-      const processNdjsonLine = line => {
-        if (!line.trim()) return;
-        let msg; try { msg = JSON.parse(line); } catch { return; }
-        if (msg.type === 'heartbeat') return;
-        if (msg.type === 'meta') {
-          if (msg.relayToken) relayToken = msg.relayToken;
-          if (msg.totalStages) totalStages = msg.totalStages;
-          if (msg.omnichannelCharged && currentStage === 0 && currentUser?.usage) {
-            currentUser.usage.advancedSearchesToday = (currentUser.usage.advancedSearchesToday || 0) + 1;
-            syncDiscoverTierControls();
-            renderProfile();
-          }
-        } else if (msg.type === 'status') {
-          const relayBadge = chunkNumber > 1 ? `Relay #${chunkNumber} · ` : '';
-          currentScrapeStep = `${relayBadge}${msg.message}`;
-          updateScrapeBanner();
-        } else if (msg.type === 'stage_done') {
-          if (typeof msg.completedStage === 'number') lastCompletedStage = msg.completedStage;
-          if (msg.relayToken) relayToken = msg.relayToken;
-          if (msg.totalStages) totalStages = msg.totalStages;
-          unexpectedDropRetries = 0;
-        } else if (msg.type === 'telemetry' && msg.telemetry) {
-          discoverTelemetry = msg.telemetry;
-          renderDiscoverTelemetryStrip();
-        } else if (msg.type === 'business_update' && msg.item) {
-          const idx = results.findIndex(x => x.id === msg.item.id || (x.website && x.website === msg.item.website));
-          if (idx >= 0) {
-            results[idx] = { ...results[idx], ...msg.item };
-            renderResults();
-          }
-        } else if (msg.type === 'business' && msg.item) {
-          seenIdsSet.add(msg.item.id);
-          const dKey = normalizeClientDomainKey(msg.item.website);
-          if (dKey && !msg.item.redditMeta) seenDomainsSet.add(dKey);
-          if (!results.some(x => x.id === msg.item.id)) {
-            msg.item.folder = activeSearchFolder;
-            results.push(msg.item);
-            if (upsertLeadIntoFolder(msg.item, activeSearchFolder)) autoSavedCount++;
-            scheduleAutoPersist(false);
-            scheduleDiscoveryPersist(false);
-            renderResults();
-            updateScrapeBanner();
-            triggerEnrichmentWorkers(generation);
-          }
-        } else if (msg.type === 'continue') {
-          chunkDisposition = 'continue';
-          currentStage = Number(msg.nextStage) || (lastCompletedStage + 1);
-          if (msg.relayToken) relayToken = msg.relayToken;
-          if (msg.totalStages) totalStages = msg.totalStages;
-        } else if (msg.type === 'done') {
-          chunkDisposition = 'done';
-        } else if (msg.type === 'limit') {
-          chunkDisposition = 'limit';
-          pushNotification({
-            icon: 'barChart',
-            tone: 'warn',
-            title: 'Search result limit reached',
-            sub: msg.message || 'Your daily search result allowance was reached.',
-            targetHash: '#profile'
-          });
-          report(msg.message || 'Daily search result limit reached.', true);
-        } else if (msg.type === 'quota_exceeded') {
-          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-          report(msg.message || 'Google Places quota reached.', true);
-        } else if (msg.type === 'error') {
-          throw new Error(msg.error);
-        }
-      };
-
-      while (generation === searchGeneration) {
-        const { value, done } = await reader.read();
-        if (generation !== searchGeneration) {
-          await reader.cancel().catch(() => {});
-          break;
-        }
-        if (done) {
-          if (buffer.trim()) processNdjsonLine(buffer);
-          break;
-        }
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-          processNdjsonLine(line);
-        }
-      }
-
-      if (generation !== searchGeneration) break;
-
-      if (chunkDisposition === 'continue' && currentStage < totalStages && relayToken) {
-        chunkNumber++;
-        currentScrapeStep = `35s Relay Handoff → Continuing Chunk #${chunkNumber} at Stage ${currentStage + 1}/${totalStages} (${results.length} businesses saved so far)…`;
-        updateScrapeBanner();
-        continue;
-      }
-
-      // Unexpected proxy/network drop recovery: if stream closed without 'done'/'limit'/'continue', auto-resume!
-      if (!chunkDisposition && relayToken && (lastCompletedStage + 1) < totalStages && unexpectedDropRetries < 3) {
-        unexpectedDropRetries++;
-        currentStage = Math.max(currentStage, lastCompletedStage + 1);
-        chunkNumber++;
-        currentScrapeStep = `Refreshing stream connection → Auto-resuming at Stage ${currentStage + 1}/${totalStages} (${results.length} saved)…`;
-        updateScrapeBanner();
-        await new Promise(r => setTimeout(r, 400));
-        continue;
-      }
-
-      break;
     }
-
-    if (generation === searchGeneration && !results.length) {
-      saveDiscoverySession();
-      $('#results').replaceChildren(empty('search', 'No matching businesses', 'Try a nearby city or another industry.'));
-    } else if (generation === searchGeneration && results.length) {
-      scheduleAutoPersist(true);
-      scheduleDiscoveryPersist(true);
-      triggerEnrichmentWorkers(generation);
-      const shopifyFound = results.filter(r => r.platform === 'Shopify').length;
-      pushNotification({
-        icon: 'search',
-        tone: '',
-        title: `Discovered ${results.length} business${results.length === 1 ? '' : 'es'}`,
-        sub: `Folder "${activeSearchFolder}"${shopifyFound ? ` · ${shopifyFound} Shopify` : ''} — click to open folder`,
-        targetHash: '#leads',
-        folder: activeSearchFolder
-      });
-      report(`Saved ${results.length} business${results.length === 1 ? '' : 'es'} into folder "${activeSearchFolder}" in Saved Leads.`);
+  } catch { row.hidden = true; }
+}
+function resumeBackgroundSearch() {
+  const owner=currentUser?.id;
+  if (!owner || activeBackgroundRunId) return;
+  let id; try { id=localStorage.getItem(backgroundRunStorageKey(owner)); } catch {}
+  if (id) { setActiveBackgroundRun(id,owner); pollBackgroundSearch(); }
+}
+function mergeBackgroundSearchLeads(items) {
+  let changed=false;
+  for (const item of items) {
+    if (!item?.id) continue;
+    const existing=leads.find(lead=>String(lead.id)===String(item.id));
+    if (!existing) { leads.unshift(item); markLeadSynced(item); changed=true; }
+    else if (workspaceSyncBaseline.leads.get(String(existing.id))===snapshotLead(existing) && snapshotLead(existing)!==snapshotLead(item)) {
+      Object.assign(existing,item); markLeadSynced(existing); changed=true;
     }
-  } catch (error) {
-    if (generation === searchGeneration && error.name !== 'AbortError') {
-      if (/limit|quota/i.test(error.message)) {
-        pushNotification({
-          icon: 'barChart',
-          tone: 'warn',
-          title: 'Daily search limit reached',
-          sub: error.message,
-          targetHash: '#profile'
-        });
-      }
-      if (!results.length && previousResults.length) {
-        results = previousResults;
-        activeSearchFolder = previousFolder;
-        resultsPage = previousPage;
-        renderResults();
-        updateScrapeBanner();
-        report(error.message, true);
-      } else if (!results.length) {
-        $('#results').replaceChildren(empty('search', 'Search unavailable', error.message));
-      } else {
-        scheduleAutoPersist(true);
-        scheduleDiscoveryPersist(true);
-        report(`${error.message} — kept all ${results.length} discovered businesses.`, true);
-      }
+  }
+  if (changed) {
+    writeLocalLeadCache(currentUser.id,leads); updateHeaderBadges(); renderLeads();
+    if (location.hash==='#dashboard') renderDashboard();
+    if (activeBusinessId && location.hash==='#business') renderBusinessPage();
+  }
+}
+async function pollBackgroundSearch() {
+  const owner=activeBackgroundOwner, id=activeBackgroundRunId;
+  if (!owner || !id || currentUser?.id!==owner || backgroundSearchPolling) return;
+  backgroundSearchPolling=true;
+  let continuePolling=false;
+  try {
+    let offset=0, state=null, items=[];
+    do {
+      const page=await api('/api/search/run?id='+encodeURIComponent(id)+'&offset='+offset);
+      if (currentUser?.id!==owner || activeBackgroundRunId!==id) return;
+      state=page; items.push(...(Array.isArray(page.leads)?page.leads:[])); offset=page.nextOffset;
+    } while (offset!=null);
+    await workspaceWrite.catch(()=>{});
+    if (currentUser?.id!==owner || activeBackgroundRunId!==id) return;
+    mergeBackgroundSearchLeads(items); results=items;
+    activeSearchFolder=state.folder||''; activeRunPhase=state.phase||'discover';
+    streamActive=['queued','running','continuing'].includes(state.status);
+    if (state.usage && currentUser.usage) currentUser.usage={...currentUser.usage,...state.usage};
+    syncDiscoverTierControls(); renderResults();
+    if (!items.length) {
+      const title=streamActive?'Finding businesses…':state.status==='cancelled'?'Search stopped':state.status==='failed'?'Search could not finish':state.status==='limited'?'Daily result limit reached':'No matching businesses';
+      const detail=streamActive?'Results appear here as they are found. You can leave this page.':state.status==='failed'?'Try again when you are ready.':'Try another niche or location.';
+      $('#results').replaceChildren(empty('search',title,detail));
+    }
+    updateScrapeBanner(); saveDiscoverySession();
+    const submit=$('#search-submit-btn'); if(submit)submit.disabled=streamActive;
+    continuePolling=streamActive;
+    if (!streamActive) {
+      setActiveBackgroundRun('',owner);
+      if (location.hash==='#discover' && items.length) report(state.status==='failed'?'Search ended early. The results found so far are saved.':state.status==='cancelled'?'Search stopped. Results found so far are saved.':items.length+' businesses saved to your leads.');
+    }
+  } catch(error) {
+    if (currentUser?.id===owner && activeBackgroundRunId===id) {
+      continuePolling=error?.status!==404 && error?.status!==401;
+      if (!continuePolling) { setActiveBackgroundRun('',owner); streamActive=false; updateScrapeBanner(); $('#search-submit-btn').disabled=false; }
+      if (location.hash==='#discover') report('Could not refresh search results. '+(continuePolling?'Your search may still be running; retrying shortly.':'Open Search history to check its status.'),true);
     }
   } finally {
-    if (generation === searchGeneration) {
-      streamActive = false; searchController = null;
-      if (autoSavedCount > 0) scheduleAutoPersist(true);
-      if (results.length > 0) scheduleDiscoveryPersist(true);
-      updateScrapeBanner();
-    }
-    submit.disabled = false;
+    backgroundSearchPolling=false;
+    if (continuePolling && activeBackgroundRunId===id && currentUser?.id===owner) backgroundSearchTimer=setTimeout(pollBackgroundSearch,7000);
+  }
+}
+$('#search').onsubmit = async event => {
+  event.preventDefault();
+  const owner=currentUser?.id, form=event.currentTarget, submit=$('#search-submit-btn');
+  if (!owner || activeBackgroundRunId || submit.disabled) return;
+  const data=new FormData(form),industry=String(data.get('industry')||'').trim(),country=String(data.get('country')||'').trim(),state=String(data.get('city')||'').trim();
+  if (!industry || !country || !state) return report('Enter an industry, country and region or city.',true);
+  const city=state.toLowerCase().includes(country.toLowerCase())?state:state+', '+country;
+  submit.disabled=true; report();
+  try {
+    const run=await api('/api/search/background',{industry,country,state,city});
+    if (currentUser?.id!==owner) return;
+    results=[];resultsPage=1;activeSearchFolder='';activeRunPhase='discover';
+    setActiveBackgroundRun(run.id,owner);streamActive=true;
+    renderResults();
+    $('#results').replaceChildren(empty('search','Finding businesses…','Results appear here as they are found. Your search continues if you leave this page.'));
+    updateScrapeBanner(); await pollBackgroundSearch();
+  } catch (error) {
+    if(currentUser?.id===owner) report(error.message||'Could not start the search.',true);
+  } finally {
+    if(currentUser?.id===owner) submit.disabled=Boolean(activeBackgroundRunId);
   }
 };
 
-$('#inspect-url').onsubmit = async event => {
+if ($('#inspect-url')) $('#inspect-url').onsubmit = async event => {
   event.preventDefault();
   const form = event.currentTarget;
   const submit = form.querySelector('button');
@@ -16006,12 +15816,54 @@ $('#results-filter').onchange = () => {
   renderResults();
   scheduleDiscoveryPersist(true);
 };
+$('#discovery-history')?.addEventListener('click', async event => {
+  const historyButton = event.currentTarget;
+  const owner = currentUser?.id;
+  if (!owner) return;
+  historyButton.disabled = true;
+  try {
+    const { history = [] } = await api('/api/search/history');
+    if (currentUser?.id !== owner) return;
+    const list = create('ul');
+    const states = {
+      running: 'In progress', continuing: 'Waiting to continue', completed: 'Completed',
+      limited: 'Result limit reached', interrupted: 'Interrupted', failed: 'Failed', queued: 'Queued', cancelled: 'Stopped'
+    };
+    for (const run of history) {
+      const place = run.city || [run.state, run.country].filter(Boolean).join(', ');
+      const item = create('li');
+      item.append(create('strong', [run.industry, place].filter(Boolean).join(' · ')),
+        create('p', `${new Date(run.created_at).toLocaleString()} · ${states[run.status] || run.status}`, 'small'));
+      if (Number.isInteger(run.savedCount)) {
+        item.append(create('p', String(run.savedCount)+' saved', 'small'));
+        item.append(button('View results',()=>{
+          dialog.close();
+          if (activeBackgroundRunId && activeBackgroundRunId!==run.id) return report('Wait for your current search to finish or stop it before viewing another run.',true);
+          setActiveBackgroundRun(run.id,owner);pollBackgroundSearch();
+        },'btn-soft'));
+      }
+      list.append(item);
+    }
+    show('Search history', history.length ? list : create('p', 'Search for businesses to start your history.'));
+  } catch (error) {
+    if (currentUser?.id === owner) report(error.message, true);
+  } finally {
+    historyButton.disabled = false;
+  }
+});
 for (const sel of ['#results-platform-filter', '#results-confidence-filter', '#results-contact-filter']) {
   const el = $(sel);
   if (el) el.onchange = () => {
     resultsPage = 1;
     renderResults();
   };
+}
+for (const id of ['#results-industry-filter', '#results-location-filter']) {
+  $(id)?.addEventListener('input', () => {
+    resultsPage = 1;
+    renderResults();
+    scheduleDiscoveryPersist();
+  });
 }
 
 function setMobileNav(open) {
@@ -16871,13 +16723,25 @@ async function renderAdminPanel(forceFetch = false) {
   container.replaceChildren(hero, tabsBar, body);
 }
 
+let lastWorkspacePage = '';
 function navigate() {
   setMobileNav(false);
-  const validPages = new Set(['dashboard', 'discover', 'leads', 'business', 'research', 'agents', 'inbox', 'broadcast', 'profile', 'settings', 'admin']);
-  const requested = location.hash.slice(1);
+  const validPages = new Set(['dashboard', 'discover', 'leads', 'business', 'agents', 'inbox', 'broadcast', 'profile', 'settings', 'admin']);
+  let requested = location.hash.slice(1);
+  if(requested==='research'){selectedAgentTab='scheduled';history.replaceState(null,'','#agents');requested='agents';}
   let page = validPages.has(requested) ? requested : 'dashboard';
   if (page === 'admin' && !currentUser?.isAdmin) page = 'dashboard';
-  for (const section of document.querySelectorAll('.page')) section.hidden = section.id !== page;
+  if (noticePage && noticePage !== page) report();
+  const changedPage = lastWorkspacePage !== page;
+  lastWorkspacePage = page;
+  for (const section of document.querySelectorAll('.page')) {
+    section.hidden = section.id !== page;
+    if (changedPage) section.classList.toggle('phase-one-enter', section.id === page && ['dashboard', 'discover', 'leads'].includes(page));
+  }
+  if (changedPage) {
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    document.querySelector('main')?.scrollTo({ top: 0, behavior: 'instant' });
+  }
   for (const link of document.querySelectorAll('aside nav a, .mobile-bottom-nav a')) {
     if (link.hash === '#' + page) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
@@ -16885,8 +16749,7 @@ function navigate() {
   if (page === 'dashboard') renderDashboard();
   if (page === 'discover' && results.length) { renderResults(); updateScrapeBanner(); }
   if (page === 'business') renderBusinessPage();
-  if (page === 'research') renderResearchQueue();
-  else clearInterval(researchPollTimer);
+  if(page!=='agents')clearInterval(researchPollTimer);
   if (page === 'agents') renderAgentStudio();
   else clearInterval(agentPollTimer);
   if (page === 'inbox') refresh();
@@ -17055,7 +16918,7 @@ function applyUserSession(user, serverLeads = [], serverSettings = {}, serverMai
   if (!isHydration) {
     leadsPage = 1; activeBusinessId = null; selectedInboxKey = null; messages.clear();
     inboxCopilotResults.clear();
-    inboxCopilotDrafts.clear();
+    inboxDrafts.clear();
     if (!streamActive) restoreDiscoverySession(user.id);
     persist();
   } else {
@@ -17098,7 +16961,7 @@ function showAuthScreen() {
   if (account) account.mailbox = null;
   currentUser = null; adminOverviewData = null; leads = []; results = []; resultsPage = 1; activeBusinessId = null; selectedInboxKey = null; messages.clear();
   inboxCopilotResults.clear();
-  inboxCopilotDrafts.clear();
+  inboxDrafts.clear();
   if ($('#nav-admin-link')) $('#nav-admin-link').hidden = true;
   renderEmptyDiscoverState();
   try { localStorage.removeItem('jobhunta.activeUser'); } catch {}

@@ -120,3 +120,44 @@ export function createAgentQueueWaker({
   };
   return wake;
 }
+
+// Scope the admission lock to a workspace. A reservation is persisted before
+// releasing it, so concurrent local worker and manual calls cannot over-admit.
+export function normalizeAgentConcurrency(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 && n <= 3 ? n : 2;
+}
+
+export function createAgentAdmissionGate() {
+  const locks = new Map();
+  return async function admit({userId, runId, repository, config, countStartedToday, clock = Date.now}) {
+    const prior = locks.get(userId) || Promise.resolve();
+    let unlock;
+    const current = new Promise(resolve => { unlock = resolve; });
+    locks.set(userId, current);
+    await prior.catch(() => {});
+    try {
+      const run = await repository.getRun(runId);
+      if (!run || !['queued', 'running'].includes(run.status)) return {run, outcome: run?.status || 'not_found'};
+      const concurrencyLimit = normalizeAgentConcurrency(config.maxConcurrentRuns);
+      if (run.status === 'queued') {
+        const active = (await repository.listRuns(500)).filter(item => item.status === 'running');
+        if (active.length >= concurrencyLimit) return {run, outcome: 'deferred_concurrency', concurrencyLimit};
+      }
+      if (!run.started_at && await countStartedToday() >= config.dailyRunLimit) {
+        return {run, outcome: 'deferred_daily_cap', dailyRunLimit: config.dailyRunLimit};
+      }
+      if (run.status === 'queued' || !run.started_at) {
+        const at = new Date(clock()).toISOString();
+        const reserved = await repository.updateRunIfStatus(run.id, [run.status], {
+          status: 'running', started_at: run.started_at || at, updated_at: at
+        });
+        return reserved ? {run: reserved, admitted: true} : {run: await repository.getRun(runId), outcome: 'superseded'};
+      }
+      return {run, admitted: true};
+    } finally {
+      unlock();
+      if (locks.get(userId) === current) locks.delete(userId);
+    }
+  };
+}

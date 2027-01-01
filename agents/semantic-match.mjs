@@ -2,6 +2,7 @@ import { GoogleGenAI } from '@google/genai';
 import { createHash } from 'node:crypto';
 import { resolveGeminiApiKey } from './model-adapter.mjs';
 import { resolveLocalEmbeddingConfig, embedLocalTexts } from './local-embeddings.mjs';
+import { HF_ROUTER_BASE, isHuggingFaceEmbeddingFallbackStatus } from './huggingface-adapter.mjs';
 
 export const EMBEDDING_MODEL = 'gemini-embedding-2';
 const MAX_CACHE_ENTRIES = 600;
@@ -122,7 +123,7 @@ async function embedSingleContent(ai, content) {
 }
 
 async function embedHuggingFaceTexts(texts, { token, model }) {
-  const response = await fetch('https://router.huggingface.co/v1/embeddings', {
+  const response = await fetch(`${HF_ROUTER_BASE}/embeddings`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -130,6 +131,11 @@ async function embedHuggingFaceTexts(texts, { token, model }) {
     },
     body: JSON.stringify({ model, input: texts }),
     signal: AbortSignal.timeout(20_000)
+  }).catch(cause => {
+    const timeout = cause?.name === 'TimeoutError' || cause?.name === 'AbortError';
+    throw Object.assign(new Error(timeout ? 'Hugging Face embeddings timed out.' : 'Hugging Face embeddings router is unreachable.', { cause }), {
+      provider: 'huggingface', httpStatus: timeout ? 408 : 0, status: 502
+    });
   });
   if (!response.ok) {
     const error = new Error(`Hugging Face embeddings request failed (${response.status}).`);
@@ -183,6 +189,7 @@ export async function rankLeadsBySemanticMatch({
   localPipelineFactory = null,
   providerOverride = '',
   localModelOverride = '',
+  hfEmbeddingModelOverride = '',
   fallbackToGeminiOverride = null,
   onTelemetry = null
 } = {}) {
@@ -200,7 +207,7 @@ export async function rankLeadsBySemanticMatch({
     ? (overrideProv === 'auto' ? '' : overrideProv)
     : String(process.env.EMBEDDING_PROVIDER || '').trim().toLowerCase();
   const hfToken = String(process.env.HF_TOKEN || '').trim();
-  const hfModel = String(process.env.HF_EMBEDDING_MODEL || '').trim();
+  const hfModel = String(hfEmbeddingModelOverride || process.env.HF_EMBEDDING_MODEL || '').trim();
   const fallbackRaw = String(process.env.HF_FALLBACK_TO_GEMINI ?? 'true').trim().toLowerCase();
   const fallbackToGemini = typeof fallbackToGeminiOverride === 'boolean'
     ? fallbackToGeminiOverride
@@ -366,8 +373,8 @@ export async function rankLeadsBySemanticMatch({
       );
     } catch (error) {
       const latencyMs = Date.now() - startedAt;
-      const errStatus = Number(error?.httpStatus || (error?.name === 'TimeoutError' || error?.name === 'AbortError' ? 408 : 0));
-      const canFallbackOn402 = errStatus === 402 && fallbackToGemini && hasGeminiFallback;
+      const errStatus = Number(error?.httpStatus ?? (error?.name === 'TimeoutError' ? 408 : 502));
+      const canFallback = fallbackToGemini && hasGeminiFallback && isHuggingFaceEmbeddingFallbackStatus(errStatus);
       error.provider = 'huggingface';
       emitTelemetry({
         provider: 'huggingface',
@@ -379,12 +386,12 @@ export async function rankLeadsBySemanticMatch({
         embeddedCount: toEmbed.length + 1,
         cachedCount,
         ok: false,
-        fallbackUsed: canFallbackOn402,
-        message: canFallbackOn402
-          ? `${hfModel}: HF credits required (HTTP 402) — falling back to Gemini ${EMBEDDING_MODEL}`
+        fallbackUsed: canFallback,
+        message: canFallback
+          ? `${hfModel}: ${error.message} Falling back to Gemini ${EMBEDDING_MODEL}.`
           : String(error?.message || 'Hugging Face embeddings failed.')
       });
-      if (canFallbackOn402) {
+      if (canFallback) {
         fallbackUsed = true;
       } else {
         throw error;

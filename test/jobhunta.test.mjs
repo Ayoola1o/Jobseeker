@@ -1079,6 +1079,7 @@ test('Non-Stop 35s Auto-Relay: stage planner, encrypted relay token, and multi-c
   // 1. Sealed Relay Continuation Token round-trips and enforces userId ownership
   const token = createScrapeContinuationToken({
     uid: 'user-777',
+    runId: 'search-fixture',
     industry: 'Dentists',
     city: 'Houston',
     rankMode: 'all',
@@ -1090,6 +1091,7 @@ test('Non-Stop 35s Auto-Relay: stage planner, encrypted relay token, and multi-c
   const verified = verifyScrapeContinuationToken(token, 'user-777');
   assert.ok(verified);
   assert.equal(verified.industry, 'Dentists');
+  assert.equal(verified.runId, 'search-fixture');
   assert.equal(verified.omnichannelAllowed, true);
   assert.equal(verifyScrapeContinuationToken(token, 'another-user'), null);
   assert.equal(verifyScrapeContinuationToken('tampered.token.value', 'user-777'), null);
@@ -1183,6 +1185,15 @@ test('Non-Stop 35s Auto-Relay: stage planner, encrypted relay token, and multi-c
   assert.deepEqual(chunk2Biz, ['lead-3']);
   const doneEvt = res2.lines.find(e => e.type === 'done');
   assert.ok(doneEvt, 'Expected Chunk #2 to finish with done event');
+  const limited = makeMockRes();
+  const outcomes = [];
+  await streamSearch(limited, 'Dentists', 'Houston', 'all', async () => 1, async () => {}, 4, {
+    overrideSubLocations: ['Houston'],
+    customStages: mockStages,
+    recordOutcome: (status, count) => outcomes.push({ status, count })
+  });
+  assert.equal(limited.lines.at(-1).type, 'limit');
+  assert.deepEqual(outcomes, [{ status: 'limited', count: 1 }]);
   assert.equal(doneEvt.totalFound, 3);
 });
 
@@ -1873,7 +1884,7 @@ test('Main webpage tracking resolves Etsy shops, landing pages, subdomains, mult
       };
     }
   });
-  assert.deepEqual(fetchedUrls, ['https://lp.acmeplumbing.com/free-quote', 'https://acmeplumbing.com']);
+  assert.deepEqual(fetchedUrls, ['https://lp.acmeplumbing.com/free-quote', 'https://acmeplumbing.com', 'https://acmeplumbing.com/contact', 'https://acmeplumbing.com/about']);
   assert.equal(inspected.mainWebpage, 'https://acmeplumbing.com');
   assert.equal(inspected.parentHomepageInspected, true);
   assert.equal(inspected.email, 'hello@acmeplumbing.com');
@@ -2950,7 +2961,7 @@ test('Deep root website inspection combs footer/contact emails and handles e-com
     rf(new URL('../server.mjs', import.meta.url), 'utf8')
   ]);
 
-  assert.ok(appHtml.includes('id="ecommerce-root-mode"'));
+  assert.ok(!appHtml.includes('id="ecommerce-root-mode"'), 'E-commerce coverage is automatic, not an optional user toggle');
   assert.ok(appJs.includes('ecommerceRootMode'));
   assert.ok(appJs.includes('isEcommerceSite'));
   assert.ok(serverMjs.includes('combRootWebsiteDetails'));
@@ -3049,6 +3060,7 @@ test('Hugging Face AI telemetry, diagnostics card, and INFO/WARNING/ERROR/CRITIC
       () => rankLeadsBySemanticMatch({
         query: 'roofing contractors',
         leads: [{ id: 'hf-lead-2', name: 'Peak Roofing', industry: 'Roofing' }],
+        fallbackToGeminiOverride: false,
         onTelemetry: ev => telemetryEvents.push(ev)
       }),
       err => err?.provider === 'huggingface' && err?.httpStatus === 429
@@ -3118,6 +3130,22 @@ test('Multi-model Hugging Face Router adapter supports chat/fast/embeddings role
   });
   assert.equal(cfgExplicit.fastModel, 'Qwen/Qwen2.5-7B-Instruct');
   assert.equal(cfgExplicit.fallbackToGemini, false);
+
+  const cfgAdmin = resolveHuggingFaceConfig({
+    HF_TOKEN: 'hf_tok', HF_EMBEDDING_MODEL: 'env/embedding', HF_CHAT_MODEL: 'env/chat'
+  }, { hfEmbeddingModel: 'admin/embedding', hfChatModel: 'admin/chat', fallbackToGemini: false });
+  const probedAdminModels = [];
+  await probeHuggingFaceModels({
+    token: cfgAdmin.token, embeddingModel: cfgAdmin.embeddingModel, chatModel: cfgAdmin.chatModel,
+    fastModel: cfgAdmin.explicitFastModel, fallbackToGemini: cfgAdmin.fallbackToGemini,
+    fetchFn: async (_url, options) => {
+      const { model } = JSON.parse(options.body);
+      probedAdminModels.push(model);
+      return Response.json({ data: [{ embedding: [1, 0] }], choices: [{ message: { content: 'ok' } }] });
+    }
+  });
+  assert.deepEqual(probedAdminModels.sort(), ['admin/chat', 'admin/embedding']);
+  assert.equal(cfgAdmin.fastModel, 'admin/chat');
 
   // Adapter success + telemetry
   const telemetry = [];
@@ -3408,6 +3436,33 @@ test('Hugging Face HTTP 402 falls back gracefully to Gemini chat/embeddings with
     assert.equal(fb402Res.fallbackUsed, true);
     assert.equal(fb402Tel[0].status, 402);
     assert.equal(fb402Tel[0].fallbackUsed, true);
+
+    for (const failure of [408, 429, 500, 502, 503, 504, 'timeout', 'network']) {
+      const telemetry = [];
+      globalThis.fetch = async (_url, options) => {
+        assert.equal(JSON.parse(options.body).model, 'admin/embedding');
+        if (failure === 'timeout') throw new DOMException('Deadline expired', 'TimeoutError');
+        if (failure === 'network') throw new TypeError('fetch failed');
+        return new Response(null, { status: failure });
+      };
+      const result = await rankLeadsBySemanticMatch({
+        query: 'roofers', leads: [{ id: 'l2', name: 'Summit Roofing' }],
+        hfEmbeddingModelOverride: 'admin/embedding', embedClient: mockEmbedClient,
+        onTelemetry: event => telemetry.push(event)
+      });
+      assert.equal(result.provider, 'gemini', String(failure));
+      assert.equal(result.fallbackUsed, true);
+      assert.equal(telemetry[0].status, failure === 'timeout' ? 408 : failure === 'network' ? 0 : failure);
+      assert.equal(telemetry[0].fallbackUsed, true);
+    }
+
+    for (const [status, fallbackToGeminiOverride] of [[401, true], [429, false]]) {
+      globalThis.fetch = async () => new Response(null, { status });
+      await assert.rejects(rankLeadsBySemanticMatch({
+        query: 'roofers', leads: [{ id: 'l2', name: 'Summit Roofing' }],
+        embedClient: mockEmbedClient, fallbackToGeminiOverride
+      }), { httpStatus: status });
+    }
   } finally {
     globalThis.fetch = prevFetch;
     if (prevEmbedProvider === undefined) delete process.env.EMBEDDING_PROVIDER; else process.env.EMBEDDING_PROVIDER = prevEmbedProvider;
@@ -3552,7 +3607,8 @@ test('aiRouting defaults to zero-credit local embeddings + Gemini chat, honors o
   assert.ok(adminJs.includes('Copy Render Checklist'));
   assert.ok(adminJs.includes('Per-User AI Usage & Cost Tracking'));
   assert.ok(adminJs.includes('Resolve Warning Noise'));
-  assert.ok(adminJs.includes('Send Daily Health Digest'));
+  assert.ok(adminJs.includes('Open Notifications'));
+  assert.ok(adminJs.includes('Test Daily Summary'));
 
   assert.ok(appJs.includes('Local AI · 0 Credits'));
   assert.ok(appJs.includes('Strong match'));

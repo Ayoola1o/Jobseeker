@@ -10,7 +10,7 @@ Open PowerShell in the Jobhunta folder. With Node.js 24 or newer installed, run:
 npm start
 ```
 
-Open [http://localhost:4173](http://localhost:4173). Search, website email scanning, and manual/CSV lead management are available before connecting Gmail.
+Open [http://localhost:3000](http://localhost:3000). Search, website email scanning, and manual/CSV lead management are available before connecting Gmail.
 
 To run the automated test suite:
 
@@ -21,7 +21,7 @@ npm test
 ## Connect Gmail
 
 1. In your Google Cloud project, enable the Gmail API. Configure the OAuth consent screen and add your Gmail address as a test user if the app is in testing.
-2. Create an OAuth client of type **Web application**. Add `http://localhost:4173/oauth/callback` as an authorized redirect URI.
+2. Create an OAuth client of type **Web application**. Add `http://localhost:3000/oauth/callback` as an authorized redirect URI, or use the local port set by `PORT`.
 3. Download the Web application client JSON and save it beside `server.mjs` as `.google-oauth.json`, or copy `.env.example` to `.env` and enter `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Keep credential files private.
 4. Restart the server, choose **Connect Gmail**, and grant both Gmail permissions. Your session tokens, leads, and outreach templates are persisted locally in `.jobhunta-data.json` across server restarts.
 
@@ -141,6 +141,10 @@ worker drains multiple independent tasks within each invocation, uses shorter re
 and limits per-invocation work to the available serverless time budget. A provider circuit breaker
 pauses further cron work for three minutes after repeated Gemini quota or overload errors.
 
+### Admin notifications
+
+Open **Admin → Notifications** to configure destinations, send labeled provider tests, or review recent deliveries. On Vercel, `/api/cron/notifications` checks Telegram digests and Slack activity every minute and sends only batches due under the channel settings. Set `CRON_SECRET` and the provider credentials on the deployment, and apply `20261231140000_notification_scheduler.sql` to enable the shared scheduler lease. The bundled one-minute schedule requires Vercel Pro or Enterprise. On Hobby, remove that cron entry and use the external scheduler described above to call the same protected route once per minute.
+
 The recurring scheduler remains required. For automatic continuation between scheduler ticks, set
 `QSTASH_TOKEN`, `AGENT_WORKER_URL` (the public app origin), and `CRON_SECRET`; the worker will enqueue
 a follow-up tick when its time budget is nearly exhausted. Without QStash, the next configured
@@ -165,14 +169,13 @@ service sleeps when idle; reliable low-latency worker calls need a paid, always-
 
 #### Optional Hugging Face Smart Match embeddings
 
-Smart Match uses Gemini embeddings by default, including for image and audio queries. To try a
-Hugging Face text embedding model, set `HF_TOKEN` to a Hugging Face token with Inference Providers
-permission and `HF_EMBEDDING_MODEL` to a model supported by the Hugging Face embeddings endpoint.
-Text-only Smart Match queries then use Hugging Face; image and audio queries continue to use Gemini.
-Leave either setting empty to keep the current Gemini behavior. Compare relevance, response time,
-and provider usage against a fixed set of saved-lead searches before enabling this in production.
-Hugging Face uses the OpenAI-compatible `https://router.huggingface.co/v1/embeddings` endpoint;
-available models and provider support can change, so verify the selected model in its model card.
+Text-only Smart Match defaults to local Transformers.js embeddings. Image and audio queries use Gemini.
+To use hosted Hugging Face for text, set a server-side `HF_TOKEN` with Inference Providers permission,
+choose Hugging Face under **Admin → AI Models**, and enter a supported embedding model there or set
+`HF_EMBEDDING_MODEL`. Admin model overrides also apply to the hosted health probe. With Gemini fallback
+enabled and a Gemini key configured, hosted embedding timeouts, rate limits, outages, and HTTP 402
+responses fall back to Gemini. To avoid hosted Hugging Face inference charges, keep text embeddings on
+**Local Transformers** and chat on **Gemini**.
 
 Agent Studio endpoints:
 

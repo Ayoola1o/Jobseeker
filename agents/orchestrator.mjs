@@ -54,6 +54,15 @@ async function skipFailedDependencies(repository, tasks, runId, at) {
   return changed ? repository.listTasks(runId) : tasks;
 }
 
+function progressKey(checkpoint={}) {
+  const {__resume,...data}=checkpoint || {};
+  if(data.crawl) {
+    const c=data.crawl;
+    return JSON.stringify({pages:c.pages?.length||0,visited:c.visitedUrls?.length||0,failed:c.failedUrls?.length||0,pending:c.pendingUrls?.length||0});
+  }
+  return JSON.stringify(data);
+}
+
 function canRunTask(task, completed, now, forceDue) {
   return (['pending', 'retrying'].includes(task.status) ||
       (task.status === 'running' && task.lease_until && Date.parse(task.lease_until) <= now)) &&
@@ -117,7 +126,7 @@ export async function advanceAgentRun({
     const status = allDone ? (failed ? 'failed' : 'complete') : 'running';
     const updated = await updateRunIfStatus(repository, runId, ['queued', 'running'], {
       status,
-      progress: { total: tasks.length, completed: currentCompleted.size, failed },
+      progress: { total: tasks.length, completed: currentCompleted.size, failed, ...(tasks.some(t=>t.task_key==='website_audit' && t.output?.partial) ? {partial:true} : {}) },
       updated_at: at,
       ...(allDone ? { completed_at: at } : {})
     });
@@ -142,6 +151,12 @@ export async function advanceAgentRun({
       await repository.appendActivity(runId, { type: 'task_failed', task_key: candidate.task_key, message: `${candidate.task_key} stopped after its worker lease expired.`, created_at: at });
       expiredFinalAttempt = true;
       continue;
+    }
+    // Older successful checkpoint yields consumed claim attempts. Recover only a
+    // due, retrying checkpoint with no actual error; never reset failed retries.
+    if (candidate.status==='retrying' && candidate.checkpoint && !candidate.last_error && Number(candidate.attempts)>=Number(candidate.max_attempts)) {
+      const reset = await updateTaskIfStatus(repository,candidate.id,['retrying'],{attempts:Math.max(0,Number(candidate.max_attempts)-1),updated_at:at},runId);
+      if (!reset) continue;
     }
     const claim = await repository.claimTask(candidate.id, { now: isoNow(clock), leaseUntil: new Date(clock() + 90_000).toISOString() });
     if (claim) claimedEntries.push({ candidate, claimed: { ...candidate, ...claim, attempts: Number(claim.attempts) || candidate.attempts + 1, status: 'running' } });
@@ -180,8 +195,14 @@ export async function advanceAgentRun({
       if (controlled) return { task: claimed, outcome: controlled.outcome };
       if (output.__checkpoint === true) {
         const checkpointAt = isoNow(clock);
+        const checkpoint=output.checkpoint || {};
+        const priorResume=claimed.checkpoint?.__resume || {};
+        const count=(Number(priorResume.count)||0)+1;
+        const stagnant=progressKey(claimed.checkpoint)===progressKey(checkpoint) ? (Number(priorResume.stagnant)||0)+1 : 0;
+        if (count>40 || stagnant>=4) throw new Error('Research stopped after repeated checkpoints without progress. Existing evidence was retained.');
         const saved = await updateClaimedTask(repository, claimed, {
-          status: 'retrying', checkpoint: output.checkpoint || {},
+          status: 'retrying', checkpoint: {...checkpoint,__resume:{count,stagnant}},
+          attempts:Math.max(0,Number(claimed.attempts)-1),last_error:null,
           available_at: output.availableAt || new Date(clock() + 60_000).toISOString(),
           lease_until: null, updated_at: checkpointAt
         });
@@ -238,7 +259,7 @@ export async function advanceAgentRun({
   const finalAt = isoNow(clock);
   run = await updateRunIfStatus(repository, runId, ['queued', 'running'], {
     status: allDone ? (failedCount ? 'failed' : 'complete') : 'running',
-    progress: { total: updatedTasks.length, completed: doneCount, failed: failedCount },
+    progress: { total: updatedTasks.length, completed: doneCount, failed: failedCount, ...(updatedTasks.some(t=>t.task_key==='website_audit' && t.output?.partial) ? {partial:true} : {}) },
     updated_at: finalAt,
     ...(allDone ? { completed_at: finalAt } : {})
   });

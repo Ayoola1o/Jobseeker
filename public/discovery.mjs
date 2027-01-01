@@ -645,6 +645,55 @@ function tokenizeBrandText(value = '') {
  * Ranks outbound links and canonical/og:url signals from a landing page, funnel page,
  * or link-in-bio page to identify the business's real standalone main website.
  */
+// A reachable outbound page is not sufficient proof of business identity.
+// Prefer an already verified homepage, not an inferred or merely suggested URL.
+export function confirmedAuditWebsite(lead = {}) {
+  const validRoot = value => {
+    const url=publicWebsite(String(value||''));
+    if(!url)return '';
+    const info=resolveMainWebpage(url.href);
+    if(!info||info.isLandingPage||info.isDeepPage||classifyRentedOrIntermediaryUrl(url.href).isIntermediary||isLandingPageBuilderHost(url.href).isLandingBuilder)return '';
+    return url.href;
+  };
+  const resolved=lead.mainWebsiteResolution;
+  if(resolved?.status==='verified'&&validRoot(resolved.toUrl))return validRoot(resolved.toUrl);
+  if(lead.channelMeta?.hasStandaloneSite===true&&validRoot(lead.channelMeta.resolvedStandaloneWebsite))return validRoot(lead.channelMeta.resolvedStandaloneWebsite);
+  if(lead.channelResolution?.hasStandaloneSite===true&&validRoot(lead.channelResolution.resolvedStandaloneWebsite))return validRoot(lead.channelResolution.resolvedStandaloneWebsite);
+  if(lead.parentHomepageInspected===true){
+    const src=resolveMainWebpage(lead.discoveredUrl||lead.website||'');
+    const root=validRoot(lead.mainWebpage);
+    if(root&&!src?.isSharedPlatform&&src?.rootDomain===resolveMainWebpage(root)?.rootDomain)return root;
+  }
+  return '';
+}
+export function selectAuditWebsite(lead={},requested='') {
+  const target=String(requested||lead.website||'').trim();
+  const norm=v=>publicWebsite(String(v||''))?.href.replace(/\/$/,'')||'';
+  const known=[lead.website,lead.discoveredUrl,lead.hostedLandingPageUrl,lead.mainWebsiteResolution?.fromUrl,lead.channelMeta?.listingUrl];
+  // Respect an explicitly corrected URL, but don't use the stored campaign when a verified site exists.
+  if(target&&!known.some(v=>norm(v)===norm(target)))return target;
+  return confirmedAuditWebsite(lead)||target;
+}
+
+export function credibleBusinessHomepage({ sourceUrl, destinationUrl, businessName = '', title = '', reasons = [] } = {}) {
+  const source = publicWebsite(sourceUrl);
+  const target = publicWebsite(destinationUrl);
+  if (!source || !target || classifyRentedOrIntermediaryUrl(target.href).isIntermediary || isLandingPageBuilderHost(target.href).isLandingBuilder) return false;
+  const dest = resolveMainWebpage(target.href);
+  if (!dest || dest.isLandingPage || dest.isDeepPage) return false;
+  const sourceInfo = resolveMainWebpage(source.href);
+  if (!sourceInfo?.isSharedPlatform && !dest.isSharedPlatform && sourceInfo?.rootDomain === dest.rootDomain && target.hostname.replace(/^www\./,'')===dest.rootDomain) return true;
+  const normalize = value => String(value || '').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g,'');
+  const omit = new Set(['the','inc','llc','ltd','limited','company','co','corporation','group','services','business']);
+  const words = String(businessName || '').toLowerCase().match(/[a-z0-9]+/g)?.filter(w=>w.length>=3&&!omit.has(w)) || [];
+  const brand = words.join('');
+  const hostname = normalize(target.hostname.replace(/^www\./,'').split('.')[0]);
+  const pageName = normalize(title);
+  const brandMatches = brand.length >= 5 && (hostname.includes(brand) || pageName.includes(brand));
+  const explicit = reasons.some(r=>['canonical_link','og_url','website_cta_label','header_nav_footer_or_logo','http_redirect'].includes(r));
+  return Boolean(brandMatches && explicit);
+}
+
 export function rankMainWebsiteCandidates(html = '', sourceUrl = '', options = {}) {
   const source = publicWebsite(sourceUrl);
   if (!source || !html) return { candidates: [], bestCandidate: null };

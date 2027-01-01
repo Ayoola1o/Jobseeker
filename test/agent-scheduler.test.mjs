@@ -58,3 +58,31 @@ test('scheduler creates exactly one authenticated five-minute job and verifies i
   assert.equal(result.action, 'created and verified');
   assert.equal(calls.length, 3);
 });
+
+test('investigation admission is workspace-wide, reserves slots before processing, and releases on completion', async () => {
+  const {createAgentAdmissionGate,normalizeAgentConcurrency}=await import('../agents/queue-scheduler.mjs');
+  assert.equal(normalizeAgentConcurrency(1),1); assert.equal(normalizeAgentConcurrency(3),3); assert.equal(normalizeAgentConcurrency(99),2);
+  const rows=[1,2,3,4].map(id=>({id:String(id),status:'queued',user_id:'owner'}));
+  const repository={
+    getRun:async id=>({...rows.find(x=>x.id===id)}),
+    listRuns:async()=>rows.map(x=>({...x})),
+    updateRunIfStatus:async(id,statuses,patch)=>{const row=rows.find(x=>x.id===id);if(!statuses.includes(row.status))return null;Object.assign(row,patch);return {...row};}
+  };
+  const admit=createAgentAdmissionGate();
+  const go=id=>admit({userId:'owner',runId:String(id),repository,config:{maxConcurrentRuns:2,dailyRunLimit:10},countStartedToday:async()=>rows.filter(x=>x.started_at).length});
+  const results=await Promise.all([go(1),go(2),go(3),go(4)]);
+  assert.equal(results.filter(r=>r.admitted).length,2);
+  assert.equal(results.filter(r=>r.outcome==='deferred_concurrency').length,2);
+  assert.equal(rows.filter(r=>r.started_at).length,2);
+  rows[0].status='complete';
+  assert.equal((await go(3)).admitted,true);
+  assert.equal((await go(4)).outcome,'deferred_concurrency');
+  assert.equal(rows.filter(r=>r.status==='running').length,2);
+  const drain=await admit({userId:'owner',runId:'4',repository,config:{maxConcurrentRuns:1,dailyRunLimit:10},countStartedToday:async()=>3});
+  assert.equal(drain.outcome,'deferred_concurrency');
+  assert.equal((await go(2)).admitted,true,'already running investigations can finish safely');
+  rows[1].status='complete';rows[2].status='complete';
+  const capped=await admit({userId:'owner',runId:'4',repository,config:{maxConcurrentRuns:1,dailyRunLimit:3},countStartedToday:async()=>3});
+  assert.equal(capped.outcome,'deferred_daily_cap');
+  assert.equal(rows[3].status,'queued');
+});

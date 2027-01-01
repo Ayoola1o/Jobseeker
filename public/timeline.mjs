@@ -177,6 +177,22 @@ export function buildLeadTimeline(lead, { threadMessages = [], sort = 'desc' } =
     });
   }
 
+  const activityTypes = new Set(['audit_completed','website_resolved','research_completed','call_logged']);
+  const seenEvents=new Set();
+  for(const item of Array.isArray(lead.dossierEvents)?lead.dossierEvents:[]){
+    if(!item||!activityTypes.has(item.type)||!item.id||seenEvents.has(item.id))continue;
+    seenEvents.add(item.id);
+    events.push({id:'dossier-'+item.id,type:item.type,title:String(item.title||'Activity'),detail:cleanSnippet(item.detail),timestamp:toEpochMs(item.createdAt)});
+  }
+  const auditAt=toEpochMs(lead.auditReport?.auditedAt||lead.serverMeta?.auditedAt);
+  if(auditAt&&!events.some(e=>e.type==='audit_completed'))events.push({id:'audit-'+auditAt,type:'audit_completed',title:'Website review completed',detail:lead.auditReport?.auditedWebsite||lead.website||'',timestamp:auditAt});
+  for(const item of Array.isArray(lead.touchpoints)?lead.touchpoints:[]){
+    if(item.type!=='note' || !item.text)continue;
+    if(events.some(e=>e.noteId===item.id))continue;
+    events.push({id:'touchpoint-'+item.id,type:'note',title:'Note added',detail:cleanSnippet(item.text),timestamp:toEpochMs(item.created_at||item.time)});
+  }
+  for(const call of Array.isArray(lead.callHistory)?lead.callHistory:[])events.push({id:'call-'+String(call.id||call.time),type:'call_logged',title:call.label||'Call logged',detail:cleanSnippet(call.notes),timestamp:toEpochMs(call.time)});
+
   // Lead saved milestone
   const savedTs = toEpochMs(lead.savedAt);
   if (savedTs > 0) {

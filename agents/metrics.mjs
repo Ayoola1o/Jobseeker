@@ -132,6 +132,7 @@ export function computeAgentStudioMetrics({
 
   let activeRuns = 0;
   let completedRuns = 0;
+  let partialRuns = 0;
   let failedRuns = 0;
   let cancelledRuns = 0;
   let draftReadyRuns = 0;
@@ -174,6 +175,7 @@ export function computeAgentStudioMetrics({
     const businessName = String(run.business?.name || run.business?.website || 'Business').slice(0, 120);
     const status = String(run.status || 'queued');
     if (ACTIVE_RUN_STATUSES.has(status)) activeRuns++;
+    else if (status === 'complete' && run.progress?.partial) partialRuns++;
     else if (status === 'complete') completedRuns++;
     else if (status === 'failed') failedRuns++;
     else if (status === 'cancelled') cancelledRuns++;
@@ -283,7 +285,7 @@ export function computeAgentStudioMetrics({
     const lead = findMatchingLead(run, leadLookup);
     const bizKey = normalizeBusinessKey(lead || run.business || {}) || (lead?.id ? `id:${lead.id}` : `run:${run.id}`);
     discoveredKeys.add(bizKey);
-    if (status === 'complete') analyzedKeys.add(bizKey);
+    if (status === 'complete' && !run.progress?.partial) analyzedKeys.add(bizKey);
 
     const hasLeadThread = Boolean(lead && Array.isArray(lead.threads) && lead.threads.length > 0);
     const isSent = draft?.status === 'sent' || hasLeadThread;
@@ -378,7 +380,7 @@ export function computeAgentStudioMetrics({
       key: 'analyzed',
       label: 'Analyzed',
       count: analyzedKeys.size,
-      detail: `${completedRuns} completed · ${activeRuns} active · ${failedRuns} failed`
+      detail: `${completedRuns} completed · ${partialRuns} partial · ${activeRuns} active · ${failedRuns} failed`
     },
     {
       key: 'drafts',
@@ -417,7 +419,7 @@ export function computeAgentStudioMetrics({
       key: 'analyzed',
       label: 'Completed',
       count: completedRuns,
-      detail: `${failedRuns} failed · ${percent(completedRuns, completedRuns + failedRuns) ?? '—'}% run success`
+      detail: `${failedRuns} failed · ${percent(completedRuns, completedRuns + partialRuns + failedRuns) ?? '—'}% run success`
     },
     {
       key: 'drafts',
@@ -619,9 +621,10 @@ export function computeAgentStudioMetrics({
       totalRuns: runs.length,
       activeRuns,
       completedRuns,
+      partialRuns,
       failedRuns,
       cancelledRuns,
-      successRate: percent(completedRuns, completedRuns + failedRuns),
+      successRate: percent(completedRuns, completedRuns + partialRuns + failedRuns),
       avgDurationMs: avg(runDurations),
       medianDurationMs: median(runDurations),
       maxDurationMs: runDurations.length ? Math.max(...runDurations) : null,
