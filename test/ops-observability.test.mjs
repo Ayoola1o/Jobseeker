@@ -1,0 +1,51 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { recordDiscoveryOperation,recordApplicationRequest,discoveryNotificationLine,claimTelegramTelemetry,acknowledgeTelegramTelemetry,newSupportInquiry,supportNotificationText } from '../ops-observability.mjs';
+import { collectSlackTelemetry, buildSlackTelemetryPayload,buildSlackErrorPayload } from '../slack-alerts.mjs';
+import { createDefaultOpsState,normalizeOpsState } from '../ops-guardrails.mjs';
+const now=1700000000000, ref='12345678-1234-1234-1234-123456789abc';
+test('discovery activity keeps user-specific usage internally but exports only safe run metadata',()=>{
+ const s=createDefaultOpsState();
+ const row=recordDiscoveryOperation(s,{runId:ref,userId:'private-user@example.test',outcome:'completed',savedCount:12,stage:3,quota:{searchesToday:1,dailySearchLimit:3,resultsToday:12,dailyResultLimit:20},now});
+ assert.equal(row.resultUsage.percent,60);assert.equal(row.searchUsage.percent,33);assert.equal(row.userId,'private-user@example.test');
+ assert.match(discoveryNotificationLine(row),/saved 12.*60%.*Ref 12345678/);
+ const log=collectSlackTelemetry(s,now-1000,now);
+ assert.equal(log.counts.info,1);
+ const payload=buildSlackTelemetryPayload(log).text;
+ assert.match(payload,/Discovery completed/);assert.doesNotMatch(payload,/private-user/);
+ assert.equal(recordDiscoveryOperation(s,{runId:'secret',outcome:'completed'}),null);
+ const unlimited=recordDiscoveryOperation(s,{runId:ref,outcome:'limited',quota:{resultsToday:100,dailyResultLimit:null},now});
+ assert.equal(unlimited.resultUsage.percent,null);
+});
+test('app request routes, admin actions and discovery failures are included without sensitive values',()=>{
+ const s=createDefaultOpsState();const time=new Date(now).toISOString();
+ s.auditLog=[{time,action:'create_user',actorEmail:'admin@example.test',details:'secret-token'}];
+ s.recentEvents=[{time,type:'searches',actor:'private@example.test',summary:'Sensitive search'}];
+ s.unusualUsageEvents=[{time,userEmail:'private@example.test'}];
+ recordApplicationRequest(s,{url:'/api/search/customer@example.test?token=secret',method:'POST',status:200,latencyMs:125,now});
+ recordApplicationRequest(s,{url:'/api/cron/notifications',method:'POST',status:200,now});
+ recordDiscoveryOperation(s,{runId:ref,outcome:'failed',phase:'enrich',stage:2,attempts:3,now});
+ const snap=collectSlackTelemetry(s,now-1000,now);
+ assert.equal(snap.counts.info,3);assert.equal(snap.counts.warn,1);assert.equal(snap.counts.error,1);
+ const payload=buildSlackTelemetryPayload(snap).text;
+ assert.match(payload,/create_user/);assert.match(payload,/Discovery failed/);assert.match(payload,/POST.*\/api\/search.*HTTP 200/);
+ assert.doesNotMatch(payload,/example.test|secret|Sensitive search|\/api\/cron/);
+ assert.match(buildSlackErrorPayload({operationRef:ref},{category:'application_error'}).text,/Operation reference: 12345678/);
+});
+test('support message is private, rate limited and notifications contain only category and reference',()=>{
+ const s=createDefaultOpsState();const row=newSupportInquiry(s,{userId:'private@example.test',category:'technical',message:'My private API request failed',now});
+ assert.equal(row.status,'open');assert.equal(row.message,'My private API request failed');assert.match(supportNotificationText(row),/New support inquiry/);
+ assert.doesNotMatch(supportNotificationText(row),/example.test|private API/);
+ assert.throws(()=>newSupportInquiry(s,{userId:'private@example.test',message:'Another inquiry',now:now+1000}),/wait a minute/);
+ assert.equal(collectSlackTelemetry(s,now-1000,now).counts.info,1);
+});
+test('Telegram telemetry has an independent delivery cursor and respects opt-out',()=>{
+ const s=createDefaultOpsState();normalizeOpsState(s);assert.equal(s.opsConfig.telegram.telemetryEnabled,true);
+ recordApplicationRequest(s,{url:'/api/search',method:'POST',status:200,now});
+ const config={enabled:true,ready:true,telemetryEnabled:true,telemetryIntervalSec:60};
+ assert.equal(claimTelegramTelemetry(s,{...config,telemetryEnabled:false},collectSlackTelemetry,now),null);
+ const snap=claimTelegramTelemetry(s,config,collectSlackTelemetry,now);assert.equal(snap.counts.info,1);
+ assert.equal(claimTelegramTelemetry(s,config,collectSlackTelemetry,now+1000),null);
+ acknowledgeTelegramTelemetry(s,snap);assert.equal(s.opsMeta.telegramTelemetryAckAt,now);assert.equal(s.opsMeta.slackTelemetryAckAt,undefined);
+ assert.equal(claimTelegramTelemetry(s,config,collectSlackTelemetry,now+60000),null);
+});

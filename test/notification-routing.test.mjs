@@ -91,7 +91,8 @@ test('admin notification settings and history use the actual authenticated API',
    slack:{enabled:true,activityEnabled:true,activityEvents:['signups'],activityIntervalSec:60},
    telegram:{enabled:true,apiAlertsEnabled:true,signupAlertsEnabled:false,anomalyAlertsEnabled:true,errorAlertsEnabled:true,errorDigestInterval:'30m',summaryAlertsEnabled:false,reportsEnabled:false}
  })).status,200);
- assert.equal((await post('/api/auth/signup',{name:'Second Fixture',email:'second-notify@example.test',password:'fixture-password'})).status,200);
+ const secondSignup=await post('/api/auth/signup',{name:'Second Fixture',email:'second-notify@example.test',password:'fixture-password'}); assert.equal(secondSignup.status,200);
+ const secondHeaders={Cookie:secondSignup.headers.getSetCookie().map(x=>x.split(';')[0]).join('; '),'Content-Type':'application/json'};
  assert.equal((await post('/api/client-errors',{route:'/app.js',message:'Synthetic ordinary error'})).status,200);
  assert.equal(slack.length,1);
  assert.match(slack[0],/Application error/i);
@@ -115,9 +116,23 @@ test('admin notification settings and history use the actual authenticated API',
  assert.match(slack[1],/New accounts: 1/);
  assert.match(telegram[1],/Error Digest/);
  assert.equal((await tick()).status,200);
- assert.equal(telegram.length,2,telegram.map(message=>message.split('\n')[0]).join(' | '));
+ assert.equal(telegram.length,3,telegram.map(message=>message.split('\n')[0]).join(' | '));
+ assert.deepEqual(tickResult.telegramTelemetry,{ok:true});
+ assert.match(telegram[2],/Live System Logs & Telemetry Feed/);
+ assert.doesNotMatch(telegram[2],/notify-qa@|second-notify@|fixture-password/);
  assert.equal(slack.length,3);
  const latest = await (await localFetch(base+'/api/admin/notifications/history',{headers})).json();
  assert.equal(latest.schedule.ok,true);
  assert.deepEqual(new Set(latest.notificationDeliveries.map(item=>item.kind)),new Set(['error','anomaly','activity','telemetry','error_digest']));
+ assert.equal((await localFetch(base+'/api/support/inquiries')).status,401);
+ const inquiry=await localFetch(base+'/api/support/inquiries',{method:'POST',headers:secondHeaders,body:JSON.stringify({category:'technical',message:'Private customer inquiry fixture'})});
+ assert.equal(inquiry.status,201);const ticket=await inquiry.json();
+ assert.match(slack.at(-1),new RegExp(ticket.id));assert.match(telegram.at(-1),new RegExp(ticket.id));
+ assert.doesNotMatch(slack.at(-1),/Private customer|second-notify/);assert.doesNotMatch(telegram.at(-1),/Private customer|second-notify/);
+ assert.equal((await (await localFetch(base+'/api/support/inquiries',{headers:secondHeaders})).json()).inquiries.length,1);
+ assert.deepEqual((await (await localFetch(base+'/api/support/inquiries',{headers})).json()).inquiries,[]);
+ assert.equal((await localFetch(base+'/api/admin/support/inquiries',{method:'POST',headers:secondHeaders,body:JSON.stringify({id:ticket.id,status:'resolved'})})).status,403);
+ const resolution=await post('/api/admin/support/inquiries',{id:ticket.id,status:'resolved'});assert.equal(resolution.status,200);
+ assert.equal((await (await localFetch(base+'/api/support/inquiries',{headers:secondHeaders})).json()).inquiries[0].status,'resolved');
+
 });

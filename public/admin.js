@@ -101,7 +101,7 @@ function buildSlackNotificationPanel({ slackCfg = {} } = {}) {
   telemetryInterval.value=String(slackCfg.telemetryIntervalSec||300);telemetryIntervalLabel.append(telemetryInterval);
   const telemetryInfo=el('p','','card-sub');
   const telemetryPanel=el('div','','tg-status-strip');
-  telemetryPanel.append(telemetry.row,el('small','Sends grouped INFO, WARNING, ERROR and CRITICAL records from the live feed to #admin-logs using a separate SLACK_ADMIN_LOGS_WEBHOOK_URL. Immediate warning/error alerts remain separate.'),telemetryIntervalLabel,telemetryInfo);
+  telemetryPanel.append(telemetry.row,el('small','Sends grouped INFO, WARNING, ERROR and CRITICAL records, admin actions and discovery operation references to #admin-logs using a separate SLACK_ADMIN_LOGS_WEBHOOK_URL. Immediate warning/error alerts remain separate.'),telemetryIntervalLabel,telemetryInfo);
   const eventChoices = [['signups','New accounts'],['searches','Searches started'],['results','Lead results granted'],['leadsSaved','Saved or updated leads'],['discoveryMatches','Discovery matches saved'],['emails','Outreach emails sent'],['audits','Website audits'],['aiBriefs','AI analyses']];
   const subscriptions = el('div', '', 'stack');
   subscriptions.append(el('strong', 'Product activity subscriptions'), el('p', 'Select which aggregate counts are routed to #jobhunta-activity.', 'card-sub'));
@@ -289,6 +289,7 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
   };
   const errCheck = makeCheck('System Errors & Exceptions', tgCfg.errorAlertsEnabled !== false);
   const apiErrCheck = makeCheck('Provider and API warnings/errors (including worker requests)', tgCfg.apiAlertsEnabled !== false);
+  const telemetryCheck=makeCheck('Live system telemetry: requests, admin actions, discovery and all severity levels',tgCfg.telemetryEnabled!==false);
   const threatCheck = makeCheck('🚨 Threats & Critical Errors — Send Immediately (bypass digest interval)', tgCfg.immediateThreatsEnabled !== false);
   const payCheck = makeCheck('Payment Webhooks (Charges & Refunds)', tgCfg.paymentAlertsEnabled !== false);
   const sigCheck = makeCheck('New User Registrations', tgCfg.signupAlertsEnabled !== false);
@@ -296,7 +297,7 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
   const anoCheck = makeCheck('Security & Rate-Limit Anomalies', tgCfg.anomalyAlertsEnabled !== false);
   const sumCheck = makeCheck('Scheduled Summary Digests', tgCfg.summaryAlertsEnabled !== false);
   const repCheck = makeCheck('Scheduled Performance Reports', tgCfg.reportsEnabled !== false);
-  eventsGrid.append(threatCheck.row, errCheck.row, apiErrCheck.row, payCheck.row, sigCheck.row, outCheck.row, anoCheck.row, sumCheck.row, repCheck.row);
+  eventsGrid.append(threatCheck.row, errCheck.row, apiErrCheck.row, telemetryCheck.row, payCheck.row, sigCheck.row, outCheck.row, anoCheck.row, sumCheck.row, repCheck.row);
   eventsWrap.append(eventsGrid);
 
   const threatPolicyNote = el('div', '', 'tg-status-strip');
@@ -345,7 +346,8 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
     ['monthly', 'Monthly'],
     ['yearly', 'Yearly']
   ]);
-  tgSchedGrid.append(errDigestIntSel.w, threatCooldownF, minSevSel.w, sumIntSel.w, repCadSel.w);
+  const telemetryIntervalSel=makeTgSel('Live telemetry digest interval',String(tgCfg.telemetryIntervalSec||300),[['60','1 minute'],['300','5 minutes'],['900','15 minutes'],['1800','30 minutes'],['3600','1 hour']]);
+  tgSchedGrid.append(errDigestIntSel.w, threatCooldownF, minSevSel.w, sumIntSel.w, repCadSel.w, telemetryIntervalSel.w);
 
   // Webhook URL & Registration Controls
   const defaultWebhookUrl = tgCfg.webhookUrlOverride || `${location.origin}/api/telegram/webhook`;
@@ -409,6 +411,8 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
         webhookUrlOverride: webhookUrlF.lastChild.value.trim(),
         errorAlertsEnabled: errCheck.inp.checked,
         apiAlertsEnabled: apiErrCheck.inp.checked,
+        telemetryEnabled:telemetryCheck.inp.checked,
+        telemetryIntervalSec:Number(telemetryIntervalSel.s.value),
         paymentAlertsEnabled: payCheck.inp.checked,
         signupAlertsEnabled: sigCheck.inp.checked,
         outageAlertsEnabled: outCheck.inp.checked,
@@ -525,6 +529,7 @@ function buildTelegramNotificationPanel({ tgCfg = {}, onReload = null } = {}) {
     btn('Test New User Signup', () => sendTgTest('signup', 'new user registration alert'), 'btn-secondary btn-sm', 'users'),
     btn('Test AI Worker Outage', () => sendTgTest('outage', 'AI worker outage alert'), 'btn-secondary btn-sm', 'activity'),
     btn('Test Security Anomaly', () => sendTgTest('anomaly', 'security anomaly alert'), 'btn-secondary btn-sm', 'shieldCheck'),
+    btn('Test Live Telemetry', () => sendTgTest('telemetry','live telemetry digest'), 'btn-secondary btn-sm','fileText'),
     btn('Test Daily Summary', () => sendTgTest('summary', 'daily summary digest'), 'btn-soft btn-sm', 'mail'),
     btn('Test Weekly Report', () => sendTgTest('report', 'weekly report'), 'btn-soft btn-sm', 'fileText')
   );
@@ -3818,7 +3823,23 @@ function renderCurrentPage() {
     }
     activityCard.append(actHead, actFeed);
 
-    main.replaceChildren(head, kpis, eventsCard, activityCard);
+    const discoveryCard=el('section','','card stack');
+    discoveryCard.append(el('h2','Discovery operation history'),el('p','Run reference, workspace, progress, result counts and daily allowance. Only administrators see workspace identifiers.','card-sub'));
+    const operations=el('div','','feed-list');
+    for(const row of (d.discoveryOperations||[]).slice(0,100)){
+      const u=row.resultUsage;const item=el('div','','feed-row');
+      item.append(el('strong',row.outcome+' · '+row.phase+' · Stage '+row.stage),el('span','Saved '+row.savedCount+(u?' · Daily results '+u.used+'/'+(u.limit===null?'unlimited':u.limit)+(u.percent===null?'':' ('+u.percent+'%)'):'')),el('small','Run '+row.runId+' · Workspace '+row.userId+' · '+new Date(row.time).toLocaleString()));operations.append(item);
+    }
+    if(!operations.childNodes.length)operations.append(el('p','Discovery operations will appear here as users run searches.','card-sub'));
+    discoveryCard.append(operations);
+    const supportCard=el('section','','card stack');supportCard.append(el('h2','Support inquiries'),el('p','Private customer questions and feedback. Slack and Telegram receive the reference only.','card-sub'));
+    const supportRows=el('div','','feed-list');
+    for(const row of (d.supportInquiries||[])){
+      const item=el('div','','feed-row');item.append(el('strong',row.category+' · '+row.status),el('span',row.message),el('small','Ref '+row.id+' · Workspace '+row.userId+' · '+new Date(row.time).toLocaleString()));
+      item.append(btn(row.status==='open'?'Mark resolved':'Reopen',async()=>{try{const res=await api('/api/admin/support/inquiries',{id:row.id,status:row.status==='open'?'resolved':'open'});row.status=res.status;renderCurrentPage();}catch(error){toast(error.message,true);}},'btn-secondary btn-sm'));supportRows.append(item);
+    }
+    if(!supportRows.childNodes.length)supportRows.append(el('p','No support inquiries yet.','card-sub'));supportCard.append(supportRows);
+    main.replaceChildren(head, kpis, eventsCard, activityCard,discoveryCard,supportCard);
     return;
   }
 

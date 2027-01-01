@@ -14261,6 +14261,19 @@ function renderSettings() {
 
     const support = create('details', '', 'account-disclosure');
     support.append(create('summary', 'Support information'), kvItem('Workspace ID', currentUser?.id || '-'));
+    const category=create('select'); category.setAttribute('aria-label','Inquiry category');
+    for(const [value,label] of [['technical','Technical issue'],['billing','Billing'],['account','Account'],['feedback','Feedback'],['other','Other']]){
+      const opt=create('option',label);opt.value=value;category.append(opt);
+    }
+    const message=create('textarea');message.maxLength=2000;message.rows=4;message.placeholder='Tell us how we can help. Do not include passwords or API keys.';message.setAttribute('aria-label','Support message');
+    const supportStatus=create('p','','small');supportStatus.setAttribute('aria-live','polite');
+    const submit=btnWithIcon('mail','Submit inquiry',async()=>{
+      if(message.value.trim().length<10){supportStatus.textContent='Please provide at least 10 characters.';return;}
+      submit.disabled=true;
+      try{const result=await api('/api/support/inquiries',{category:category.value,message:message.value.trim()});message.value='';supportStatus.textContent='Inquiry received. Reference: '+result.id;}
+      catch(error){supportStatus.textContent=error.message||'Could not submit inquiry. Try again.';}finally{submit.disabled=false;}
+    },'btn-soft');
+    const supportForm=create('div','','stack');supportForm.append(create('p','Contact Jobhunta support. Only authorized admins can view your inquiry.','small'),category,message,submit,supportStatus);support.append(supportForm);
     panel.append(accCard, secCard, support);
   }
 

@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
+import { collectAdditionalTelemetry } from './ops-observability.mjs';
 
 const scope = new AsyncLocalStorage();
 export const DEFAULT_SLACK_CONFIG = Object.freeze({
@@ -52,9 +53,9 @@ export function normalizeSlackSeverity(value) {
   const sev = String(value || '').toLowerCase();
   return sev === 'warning' ? 'warn' : ['fatal', 'emergency', 'alert'].includes(sev) ? 'critical' : sev;
 }
-const knownServices = new Set(['python_worker','huggingface','gemini','ai','local_transformers','supabase','paystack','gmail','google','tavily','search','apify','bing','serper']);
+const knownServices = new Set(['app','python_worker','huggingface','gemini','ai','local_transformers','supabase','paystack','gmail','google','tavily','search','apify','bing','serper']);
 const knownSources = new Set(['server', 'client', 'worker', 'api', 'cron', 'huggingface', 'enrich']);
-const knownAreas = new Set(['admin', 'agents', 'agent', 'auth', 'analyze', 'search', 'enrich', 'cron', 'gmail', 'email', 'billing', 'webhooks', 'status', 'research', 'oauth', 'leads', 'workspace', 'copilot', 'client-error', 'errors']);
+const knownAreas = new Set(['account','discovery','inbox','calls','campaigns','paystack','visitor','other','client-errors','support','feedback','inquiries','admin', 'agents', 'agent', 'auth', 'analyze', 'search', 'enrich', 'cron', 'gmail', 'email', 'billing', 'webhooks', 'status', 'research', 'oauth', 'leads', 'workspace', 'copilot', 'client-error', 'errors']);
 const categoryLabels = {
   security_attack: 'Security threat', billing_critical: 'Billing error',
   database_outage: 'Database failure', credential_failure: 'Authentication or provider credential failure',
@@ -77,7 +78,7 @@ const actionLabels = {
   validation_warning: 'Review the failed request validation.'
 };
 const deliveryChannels = new Set(['slack-errors', 'slack-activity', 'slack-telemetry', 'telegram']);
-const deliveryKinds = new Set(['error', 'outage', 'activity', 'telemetry', 'test', 'threat', 'error_digest', 'payment', 'signup', 'anomaly', 'summary', 'report', 'manual']);
+const deliveryKinds = new Set(['inquiry','error', 'outage', 'activity', 'telemetry', 'test', 'threat', 'error_digest', 'payment', 'signup', 'anomaly', 'summary', 'report', 'manual']);
 export function recordNotificationDelivery(state, { channel, kind, result, severity, category, now = Date.now(), test = false } = {}) {
   if (!deliveryChannels.has(channel) || !deliveryKinds.has(kind)) return;
   const meta = state.opsMeta ||= {};
@@ -129,6 +130,7 @@ export function buildSlackErrorPayload(event = {}, threat = {}) {
     'Area: ' + [method, telemetryArea(event.route)].filter(Boolean).join(' '),
     ...(event.status === 0 ? ['HTTP status: Unreachable / timeout'] : Number.isInteger(status) && status >= 100 && status < 600 ? ['HTTP status: ' + status] : []),
     ...(id ? ['Error ID: ' + id] : []),
+    ...(/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(event.operationRef||'') ? ['Operation reference: '+event.operationRef] : []),
     'Time (UTC): ' + new Date().toISOString(),
     ...(Number.isFinite(Number(event.latencyMs)) && Number(event.latencyMs) >= 0 ? ['Latency: ' + Math.round(Number(event.latencyMs)) + ' ms'] : []),
     ...(Number(event.count) > 1 ? ['Occurrences: ' + Math.min(1000000000, Math.floor(Number(event.count)))] : []),
@@ -173,7 +175,9 @@ export function collectSlackTelemetry(state, since, until) {
       counts[level]++;
     }
   }
-  return { since, until, counts, groups:[...groups.values()].sort((a,b)=>telemetryLevels.indexOf(b.level)-telemetryLevels.indexOf(a.level)||b.count-a.count) };
+  const extra=collectAdditionalTelemetry(state,since,until);
+  for(const g of extra.groups){counts[g.level]+=g.count;groups.set(['additional',g.service,g.area,g.level].join('|'),g);}
+  return { since, until, counts, discovery:extra.discovery,discoveryCount:extra.discoveryCount, groups:[...groups.values()].sort((a,b)=>telemetryLevels.indexOf(b.level)-telemetryLevels.indexOf(a.level)||b.count-a.count) };
 }
 export function claimSlackTelemetry(state, now = Date.now(), env = process.env) {
   const cfg=publicSlackConfig(state.opsConfig.slack,env);
@@ -192,7 +196,7 @@ export function acknowledgeSlackTelemetry(state,snapshot) {
   if(snapshot && Number.isFinite(snapshot.until)) state.opsMeta.slackTelemetryAckAt=Math.max(Number(state.opsMeta.slackTelemetryAckAt)||0,snapshot.until);
 }
 export function buildSlackTelemetryPayload(snapshot,{test=false}={}) {
-  const {counts,groups,since,until}=snapshot;
+  const {counts,groups,since,until,discovery=[],discoveryCount=0}=snapshot;
   const sum=Object.values(counts).reduce((a,b)=>a+b,0);
   const lines=[
     ...(test?['Simulated telemetry only; no real incident.']:[]),
@@ -200,10 +204,15 @@ export function buildSlackTelemetryPayload(snapshot,{test=false}={}) {
     'Feed records: '+sum+' | INFO '+counts.info+' | WARNING '+counts.warn+' | ERROR '+counts.error+' | CRITICAL '+counts.critical,
     ...groups.slice(0,12).map(g=>[g.level==='warn'?'WARNING':g.level.toUpperCase(),g.service,g.method,g.area,g.http?'HTTP '+g.http:'', 'x'+g.count,g.maxLatency?'max '+g.maxLatency+'ms':''].filter(Boolean).join(' · ')),
     ...(groups.length>12?['+'+(groups.length-12)+' more groups; view the Admin feed.']:[]),
+    ...discovery,
+    ...(discoveryCount>discovery.length?['+'+(discoveryCount-discovery.length)+' more discovery operations; view Admin.']:[]),
     'API records and grouped application error records may describe the same incident.',
     'Admin > Status & Ops Guardrails > Live System Logs & Telemetry Feed for full details.'
   ];
-  return plainTextPayload(test?'Jobhunta | TEST Live System Logs & Telemetry Feed':'Jobhunta | Live System Logs & Telemetry Feed',lines);
+  // Keep Slack section and Telegram text within provider message limits.
+  const safeLines=[];let size=0;
+  for(const line of lines){if(size+line.length+1>2750){safeLines.push('Additional records: open the Admin feed.');break;}safeLines.push(line);size+=line.length+1;}
+  return plainTextPayload(test?'Jobhunta | TEST Live System Logs & Telemetry Feed':'Jobhunta | Live System Logs & Telemetry Feed',safeLines);
 }
 export function buildSlackOutagePayload(info = {}) {
   const service = ['Python Research Worker', 'Hugging Face AI Worker'].includes(info.service) ? info.service : 'System service';
